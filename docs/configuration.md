@@ -10,18 +10,30 @@ until a setting is first saved, which writes the file from its
 built-in copy ([assets/prospero.ini](../assets/prospero.ini)). The copy
 sets nothing, and documents every section and key: `[endpoint NAME]`,
 `[model NAME]`, `[role NAME]`, `[guard]`, `[tools]`, `[instructions]`,
-`[skills]`, `[sessions]`, `[ui]`, `[desktop]`, `[host]`, `[remote NAME]`
-and `[container]`. Changes take effect while it
+`[skills]`, `[sessions]`, `[ui]`, `[desktop]`, `[host]`, `[remote NAME]`,
+`[command NAME]` and `[container]`. Changes take effect while it
 runs. An unknown key or a bad value is reported in the diagnostics,
 and a bad value falls back to its default: nothing in the file keeps
 Prospero from starting. The settings window edits the file a line at a
 time, and its Open in editor opens the whole file in your editor, read
-again once the editor exits.
+again once the editor exits. That editor, `[ui] editor`, must open a
+window of its own for the configuration file and drafts; the Files
+pane's Open in editor, and Edit plan, run one that runs in a terminal (`vim`,
+`nano`, `emacs -nw`) in a Terminal tab instead, on Linux and macOS
+through the login shell (on Windows, found on PATH and run by cmd.exe),
+where a profile can test `PROSPERO_TAB` (`edit` there, `run` in a tab
+running a command) to skip what would keep the editor or command from
+starting, such as `exec tmux`. An ssh remote's file and plan open in
+it here when it reaches them over ssh itself (`gvim -f` by `scp://`,
+`emacsclient` by `/ssh:`), or in `[ui] editor_remote`'s command, which
+takes `editor_line`'s `{file}`, `{line}` and `{col}` and the remote's
+ssh destination as `{host}`.
 
 The agent can change the file too, through Prospero's own skill (see
 Skills). A write or edit of the file, or of a local file it includes,
 asks every time, with no "always", even inside an allowed directory
-(Bypass mode aside); once written, the configuration is read again at
+(Bypass mode aside), unless the file itself is granted for writes in
+the Permissions pane; once written, the configuration is read again at
 once, the agent is told of any problem in what it wrote, and the
 window takes up the change.
 
@@ -39,8 +51,12 @@ secrets and `file:` secrets, `[remote]`, `[container]` and `[desktop]`
 settings, an
 `[mcp]` section's `command`, `cwd`, `env.NAME` and `trust = yes`,
 `[web] ask = no`, `[tools] path_prepend` and `path_append`, a
-`[tools] shell` other than a keyword, and `[ui] editor` and `terminal`
-are ignored. It may define an MCP server by its url, and `[web]`, but
+`[tools] shell` other than a keyword (`auto`, `sh`, `powershell`,
+`cmd`, `builtin` or `bash (builtin)`, and `bash` except on Windows),
+`[tools] shells` and `git`, a `[shell]` section that your own file has
+no header for, every `[command]` setting, and
+`[ui] editor`, `editor_line`, `editor_remote` and `terminal` are
+ignored. It may define an MCP server by its url, and `[web]`, but
 cannot change a server your own file gives the `url` or `command` of,
 nor a `[web]` whose `search` or `url` your file sets. Your file may add
 to an included section instead, such as `key = file:PATH` for an
@@ -102,6 +118,15 @@ system prompt and the conversation carry cache breakpoints, so cache
 reads grow turn over turn. A `[model NAME]` section sets `thinking`
 (adaptive by default), `thinking_display`, `effort` and `max_tokens`.
 
+Tools that join a session after its first request (an MCP server ready
+late, a tool turned on) are defined in the conversation where they
+join, by the API's inline-tools beta, so the cache still reads all
+that came before them. `[model NAME] inline_tools` says when: `auto`
+(the default) at `api.anthropic.com`, directly or relayed by a
+computer that connects to it, for the models known to take it,
+`yes`, or `no`. Without it they are added to the tools, which rewrites
+the cache once, and so is a model that refuses them, from then on.
+
 `kind = responses` speaks OpenAI's Responses API (whose whole URL ends
 in `/responses`), with its key, at OpenAI or at a server that serves
 it, as llama-server does:
@@ -140,7 +165,9 @@ the kind's URL; changing the kind later moves a URL that is still
 another kind's own, but keeps one you typed.
 
 `kind = copilot` is GitHub Copilot, billed to your Copilot plan
-(Copilot Free included). It takes no key either: Sign in, or
+(Copilot Free included) by the tokens each request uses, at its
+model's rates. An agent's tool steps, compactions and subagents count
+like your own messages. It takes no key either: Sign in, or
 `prospero endpoint auth NAME`, shows a code to enter at GitHub's page,
 github.com/login/device, in any browser on any computer, so it suits
 an engine over ssh as well. The token is kept as ChatGPT's is, needs no
@@ -155,9 +182,7 @@ sign-in names (such as `api.individual.githubcopilot.com`); a URL you
 typed is used as it is. Copilot serves each model by one of three
 APIs, and Prospero speaks to each in the one its listing names:
 Anthropic's Messages API for Claude, the Responses API for newer GPT
-models, Chat Completions for the rest. Each request says whether you
-or the agent began it (a tool's results, compaction, a subagent), as
-Copilot bills only the first as a premium request.
+models, Chat Completions for the rest.
 
 GitHub gives each app that signs in its own set of models. Prospero
 signs in as its own GitHub app, which GitHub gives only its older
@@ -173,6 +198,33 @@ takes requests for the product (the integration) of the app signed in
 as, or of the request's `Copilot-Integration-Id`. `integration_id` in
 the endpoint's section sends that header, naming the product, likewise
 at your own risk. Prospero sends none of its own.
+
+`kind = builtin` is the built-in model, Gemma 4 E2B, which Prospero's
+desktop window runs itself, on this computer's processor. It has no
+URL, and no key:
+
+    [endpoint builtin]
+    kind = builtin
+
+Its file, 3.3 GB, is downloaded once, from Hugging Face, into the state
+directory's `models` folder (the first-run card's Download, or the
+endpoint's page in Settings), its SHA-256 checked. It is free and
+private, but slow, and far less capable than a service's models: for
+trying Prospero. It takes a processor with AVX2 (x86-64) or the dot
+product instructions (arm64, every Apple processor), and 6 GB of
+memory. The engine relays its calls to the window, as it relays a thin
+remote's to this computer, so a session on it waits, paused, while no
+window is open (Prospero in the background, or `prospero run`). It runs
+one request at a time (`max_concurrent` is 1): another session's turn
+waits in line, a thin remote's too. A thin remote is offered it as any
+other endpoint here, and its calls come to this computer's engine, which
+passes them to the window: its sessions run while the window is open. It takes no images. Its context window is 65536 tokens,
+and the prompts of the last few sessions stay cached in memory, up to
+2 GB, so each turn computes only what is new. A session on it, unless
+its role or its caller names tools, gets only read, write, edit, shell,
+grep and glob, which halves the prompt the model must read before it
+answers, and its system prompt asks it to test its work before it
+replies: a small model did best so in `tests/bench/starter`.
 
 For an OpenAI-compatible server, `template.NAME = VALUE` in a
 `[model NAME]` section is an argument of the model's chat template,
@@ -223,6 +275,31 @@ variants above, with effort:
 A `template.NAME` set by hand for the same argument (`reasoning_effort`,
 or effort_as's NAME) wins over `effort`.
 
+The effort list after the model list on the Prompt's status line, or
+`/effort LEVEL`, picks a session's effort without a section, from its
+next request, for the rest of the session and its subagents on the same
+model. Its first item, Default, is the model's `effort`, or none sent
+where it has none, for the server's own; the rest are the levels the
+endpoint takes: `low` to `max` on Anthropic, `none` to `xhigh` on the
+Responses API, and on an OpenAI-compatible server effort_map's words,
+else `none`, `low`, `medium` and `high`, each sent as `effort` would
+send it. A pick the next model cannot carry goes back to Default.
+Changing it mid-session can cost a cache miss, as Anthropic renders the
+effort into the prompt.
+
+A top-level `effort`, next to `model`, is the pick a new session starts
+with, where its model takes that level; else it starts at Default.
+Subagents still take their parent's, as above.
+
+A top-level `role` is the role a new session you start is in: the New
+session dialog's Role starts at it (None still picks none), each
+host's from its own configuration, and a session made without the
+dialog, with no folder or by `prospero DIR`, and `prospero run`
+without `-r` (`-r ''` for none) are in it too. Subagents, side chats
+and imports are not. A name that is neither a `[role NAME]` nor a
+built-in role (`explore`, `general`) is warned of, and sessions start
+in none.
+
 A `[model NAME]` section applies wherever an endpoint lists NAME. Where
 two endpoints list the same model, `[model ENDPOINT/MODEL]` sets it on
 one of them only, each of its settings winning over `[model MODEL]`'s:
@@ -238,6 +315,44 @@ variant with `like = gpu/large` is `gpu`'s alone: the model picker
 offers it there only, and it takes those settings wherever it is used.
 ENDPOINT must be a configured endpoint with a URL: otherwise the name
 is a model's own, as for `Qwen/Qwen3-8B`.
+
+`context` is the model's window in tokens, which the gauge shows and
+compaction works from: it begins at the window less max(15%, 16384).
+A server that reports no window needs it to compact before the server
+refuses a prompt. Where the server reports one (Anthropic's listing, a
+model llama.cpp has loaded), a smaller `context` caps it, so that a
+model with a 1M window can compact as one with a 256k window would,
+and a larger one changes nothing.
+
+`price` is the model's price, for the cost estimate in a session's
+Info: `INPUT OUTPUT [CACHE_READ [CACHE_WRITE]]`, in US dollars per
+million tokens, in that order. An omitted cache read defaults to a
+tenth of input, and an omitted cache write to a quarter more than input
+(5-minute cache writes, as Anthropic and most others price them).
+`price = 0` is free and `price = none` is unpriced. Unset, a request is
+priced by these rules, the first that applies:
+
+- an endpoint of kind `builtin` is free;
+- kinds `chatgpt` and `copilot` have no price, since a plan pays for
+  them;
+- Anthropic's models have the list prices from
+  platform.claude.com/docs/en/about-claude/pricing (fetched 2026-11-21),
+  found by the model the response names, else by the id sent, on any
+  endpoint: the id is lowercased, cut to what follows its last `/`, and
+  stripped of a Bedrock region and `anthropic.` prefix, an `@` or `:`
+  suffix, a `-vN` version and a `-YYYYMMDD` date, with `.` as `-`, so
+  `us.anthropic.claude-sonnet-4-5-20250929-v1:0`,
+  `claude-opus-4-1@20250805` and `anthropic/claude-opus-4.1` are all
+  found;
+- anything else has no price. A server on this machine is not assumed
+  free, as it may be a proxy to a paid one.
+
+The engine prices each request as it logs it, in whole millionths of
+a dollar (`usage.microusd`), at the price its configuration gives the
+model then; a thin remote's models take the price its relaying
+computer offers. Haiku 5.5's higher price past 100,000 tokens of
+prompt applies per request, and an Anthropic web search adds $0.01 a
+search.
 
 A default `model` that names no endpoint, with no `endpoint` set, goes
 to the first endpoint whose listing has it. When others list it too, a
@@ -276,7 +391,9 @@ root of the repository, then in `[skills] paths`, then in each
 many as wanted), then in `~/.config/prospero/skills`, then in the same
 four under `~`; the nearest of a name wins. The user's own follow the
 default configuration file, even when `-c` names another. The agent is told each
-skill's name and description, loads one with its skill tool, which
+skill's name and description (up to 1024 bytes; when all of them pass
+16 KB, the longest are cut evenly, to no less than 300 bytes each),
+loads one with its skill tool, which
 also lets it read the skill's directory, and hears of skills added or
 changed as it works. `/NAME args` in the prompt box uses a skill
 directly, and one with `disable-model-invocation: true` is for that
@@ -285,7 +402,12 @@ alone. `[skills] enabled = false` turns them off. Without editing a
 the same way, and `[skills] disabled = NAME…` leaves them out
 altogether, from the agent and from `/NAME`; each takes names
 separated by blanks, and covers every skill of a name, so none further
-away takes its place. Either may name `prospero`.
+away takes its place. Either may name `prospero`. A thin remote's
+sessions also use the user's own skills of the computer relaying for
+it (never a project's, nor `prospero`), copied there as used;
+`[skills] share` says which: `yes` (the default), `no`, or names
+separated by blanks. An include can only narrow it, as the user's own
+file wins. See [remote.md](remote.md).
 
 One skill is built in: `prospero`, Prospero's Help and every setting,
 served by the engine itself, so that the agent can answer questions
@@ -320,7 +442,9 @@ directory's `mcp/logs`. `tools` keeps only some of a server's tools,
 read left to right (`-NAME` leaves one out, and a list beginning with
 one starts from all), which the server's page in Settings edits with a
 checkbox each, and `prospero mcp tools NAME` lists; a tool left out
-mid-session is refused. `trust = yes` runs them without asking, and a role with a tools list
+mid-session is refused, and one turned on, like a server ready after a
+session's first request, joins at its next request, the agent told
+(see `inline_tools` for what that costs the prompt cache). `trust = yes` runs them without asking, and a role with a tools list
 names them as `mcp__NAME` or `mcp__NAME__TOOL`. Otherwise each call
 asks first, with an "always" for all of that server's tools, which for
 a server over HTTP holds only while its url stays the same. An included
@@ -331,6 +455,14 @@ to an included server, a `token = file:PATH` say, or `trust = yes`,
 which for a url from a web include wait for your approval (see
 Includes).
 
+`lazy = yes` (or `[tools] mcp_lazy = yes`, for every server whose
+section doesn't say) keeps a server stopped and its tools out of
+sessions until the agent opens it with `open_mcp_server`, from a list
+in its prompt of such servers, each with its `description`. Its tools
+then join the session, and stay. A role that names the server has it
+from the start; subagents have those their parent opened. With many
+servers, this keeps each request to the tools of those in use.
+
 A project's `.mcp.json`, in Claude Code's format, with `${VAR}` and
 `${VAR:-default}` expanded, is read once as a session starts, from its
 folder up to the repository's root. Its servers start only once you
@@ -339,7 +471,8 @@ definitions change. A call to one may also trust its server in that
 project, from then on, under the same condition. Your own section of
 the same name wins if it has a `command` or `url`. One with neither
 adjusts projects' servers of that name instead, with `tools`,
-`enabled`, `timeout` and `startup_timeout` only: never `trust`, a
+`enabled`, `timeout`, `startup_timeout`, `lazy` and `description`
+only: never `trust`, a
 `token`, headers, `cwd`, `env.NAME` or the sign-in's client keys.
 
 A server over HTTP may take a bearer `token` (as `env:NAME`) or
@@ -355,6 +488,216 @@ is set (as "Prospero", or as `client_name`), and uses PKCE. The browser comes ba
 as some servers require, needs it. It keeps the tokens in the state directory's
 `mcp/auth`, mode 0600, and refreshes them when the server refuses
 one. `prospero mcp logout NAME`, or Sign out, forgets them.
+
+## Commands
+
+A `[command NAME]` section makes a program a tool of its own, named
+NAME, which the agent calls with one `args` array and which runs with
+no shell between. What it may be given is its usage, written as a man
+page's synopsis; the agent's words must match one of its forms, and
+the program gets them normalized, with every path checked by the
+guard first. A role without `shell`, such as the built-in `explore`,
+can still search code this way.
+
+    [command rg]
+    description = Search file contents with ripgrep
+    usage = rg {--no-config} [-inwFUvlco] [-A <n:int>] [-B <n:int>] [-C <n:int>] [-m <n:int>] [-g <glob>]... [-t <type>]... [--hidden] [--no-ignore] [--] <pattern> [<path:read>...]
+    usage.files = rg {--no-config} --files [-g <glob>]... [-t <type>]... [--hidden] [--no-ignore] [<path:read>...]
+
+`program` is the executable: a name found on PATH, or an absolute path
+(`~/` for the home directory), by default NAME. `description` is what
+the agent is told the command is for, followed by its forms. `timeout`
+is how many seconds a call may run (120 by default); then it becomes a
+background job where the session has `job_output` and `job_kill`, and
+is killed where it has not. A command's row in the transcript is a
+shell command's, with Stop and Run in background, its command line the
+program's name and the words it was given.
+
+A form is a `usage` key, or `usage.NAME` for each more, tried in file
+order; the first that matches runs, and NAME only tells them apart. A
+form begins with NAME or the program's name, then:
+- `-a` or `[-abc]` flags, required or not, and `--name` long ones;
+- `-m <n>` and `--name=<v>` options with values;
+- `[ ]` around what is optional, `( a | b )` a choice, and `...` after
+  what may repeat;
+- `<name>` a word the agent gives, the name being what it sees. A tag
+  says what it is: `<x:read>` a path the program reads, `<x:write>` one
+  it writes, `<x:int>` a whole number, and `<x:any>` any word at all
+  (see below). Untagged, it is passed as given;
+- `{words}`, passed where they stand but never shown to the agent nor
+  matched.
+
+Options are those listed, never any word beginning with `-`: leaving
+out `rg --pre`, `-z` and `-f`, `git -c` and `--output`, and `ctags
+--options` is what keeps such a program from running another. The
+agent's options may come in any order before the operands; they reach
+the program as the usage spells them, one to a word, an option's value
+a word of its own after it. A value given as its own word may not
+begin with `-`, nor may an untagged operand unless it follows `--`. A
+path a program reads inside the session's folder is passed relative to
+it (`./` in front where its first character could be read as an option
+or a response file), and every other path absolute, each just as the
+guard judged it.
+
+To give a program whatever the agent likes, tag an operand `any`. Its
+words go as given, those beginning with `-` too, so a form with one
+lists no options and no `--`. Fixed words and hidden words still
+stand where they are, and other placeholders are as strict as ever:
+
+    [command cymbal]
+    usage = cymbal [<args:any>...]
+
+    [command gitlog]
+    program = git
+    usage = git {-c core.fsmonitor=false} log [<rest:any>...]
+
+Nothing guards what such a form passes. The program reads every
+option it has, including those that run other programs or write
+files, and no path in its words is checked. Plan mode refuses such a
+form, and a call through one counts as a change. Use it for programs
+you would trust with the shell.
+
+`readonly` says whether a command changes nothing, which is what plan
+mode runs. By default its usage decides: a command whose forms have no
+write placeholder and no `any` placeholder is read-only. Set `readonly
+= yes` for a search tool given its words as given, so that plan mode
+runs its `any` forms; that is your word for it, and nothing checks it.
+Set `readonly = no` to keep a command out of plan mode altogether, as
+for `make`, which runs the project's code. A command with a write
+placeholder cannot also be `readonly = yes`.
+
+    [command cymbal]
+    usage = cymbal [<args:any>...]
+    readonly = yes
+
+Hidden words harden a program that reads its own configuration, some
+of which may lie in the workspace:
+
+    [command ctags]
+    usage = ctags {--options=NONE} [-a] -R -f <out:write> <src:read>...
+    usage.list = ctags {--options=NONE} -x <src:read>...
+
+    [command gitlog]
+    program = git
+    usage = git {-c core.fsmonitor=false} log {--no-textconv --no-ext-diff} [-n <n:int>] [--oneline] [--] [<path:read>...]
+
+Paths go through the guard as the file tools' do. A path in the
+workspace or another root needs no ask. Outside them a call asks, as
+"Allow rg to read PATH?", with an "always" as read and write have,
+and several such paths in one call ask one at a time. A write value
+that holds the configuration's files is asked about every time, with
+no "always". A path that holds one you denied is refused, since the
+program would be given all of it, and so is one that holds other
+sessions' worktrees (`.prospero/worktrees`) while one exists. In
+Bypass nothing asks, but denied paths are still refused, as is a write
+value holding the state directory. A program inside the workspace or
+any root the agent may write to is refused, and PATH directories there
+are skipped, as it could be the agent's own.
+
+In plan mode the commands are offered too. A read is checked as
+always; a write value only to the plan or the session's scratch
+directory runs, and any other is refused, as the write tool's path is.
+A form with an `any` placeholder runs only when the command sets
+`readonly = yes`, and one that sets `readonly = no` does not run.
+
+Commands come with roles, as MCP servers' tools do. A session with no
+role, or whose role has no tools list (as the built-in `general`), has
+every command; a built-in model's session with neither has none. A
+role's tools list names commands as it names tools: NAME for one, `*`
+for every one, and `-NAME` to take one away, while `default` gives
+none. The built-in `explore` role has a command only when `[role
+explore] tools` names it. A list that begins with `+NAME` or `-NAME`
+changes what the role has without one, so `tools = +rg` gives
+`explore` its usual tools and rg, and `tools = -shell` gives another
+role everything it has by default but the shell; for a subagent, a
+role with no list has its parent's commands and MCP tools, so such a
+list edits those. A subagent has its role's commands, or else its
+parent's.
+
+Only your own file's `[command]` sections count: anything an included
+file sets for one is ignored, as an included form would widen what may
+run. A change reaches only sessions started after it, and those that
+compact; a call to a command whose definition has changed, has gone,
+or whose program is now found elsewhere is refused, saying a new
+session has the new one. Settings shows on a command's page whether
+sessions are offered it, the program it runs, which roles have it, its
+forms as the agent sees them, and the warnings on its lines.
+
+On Windows a program is a `.exe` or `.com`, judged by its name and by
+the file it leads to: a `.bat` or `.cmd` would run through cmd.exe,
+which parses the words again. A name with no extension is looked for as
+NAME.exe, then NAME.com, and a program on a network path is refused.
+The words reach the program as one command line, quoted as
+CommandLineToArgvW reads them back, so a program that parses its own
+line differently may read them otherwise. A word beginning with `/`
+counts as one beginning with `-`, since Windows programs (findstr,
+robocopy) take their options so, and dash look-alikes such as U+2212
+count too. A word holding a character that a program reading its line
+in the ANSI code page gets as `"` or `\`, and a path value naming a
+device, a stream (`file:name`), a network path, a `*` or `?` (which no
+Windows file name holds), or a look-alike of `/`, `.` or `:`, are
+refused. A call is refused while its working directory holds a DLL,
+any file named `*.dll`: Windows looks for a program's DLLs there, after
+the program's own folder and the system's, before PATH, so one the
+agent wrote could be loaded in place of the program's own (see
+[Windows](windows.md)). Remove it, or start the session elsewhere.
+
+### Not a sandbox
+
+A command guards the paths the agent names, not what the program does
+with them:
+- Programs read their own configuration, some of it in the workspace,
+  which an agent that can write there can change: `.git/config` and
+  `.gitattributes` textconv drivers under `git log -p`, or `.ctags.d/`.
+  Harden each with hidden `{…}` words, as `{--no-config}` for rg,
+  `{--options=NONE}` for ctags, and `{--no-textconv --no-ext-diff}`
+  for git.
+- A write value hands the program the whole subtree under it, not
+  just the file it is meant for.
+- Links inside a directory a command is given are not judged: the
+  program follows them where they lead.
+- Plan mode still runs commands that execute the workspace's code,
+  such as `make`, `pytest`, or git's hooks; set `readonly = no` on
+  those, or leave them out of a role used to plan. `readonly = yes` is
+  taken on your word.
+- Tag every path with `:read` or `:write`: an untagged word goes to
+  the program as given, and the guard never sees it. An `<x:any>`
+  word is not checked at all, options included.
+- An option whose value is optional, as `--color[=WHEN]`, is written
+  `--color=<when>`, so that the next word is never taken as its value.
+- Single-dash long options, as `find -name`, are not supported.
+- A non-zero exit reads as an error, as for the shell, though some
+  programs exit non-zero for an ordinary outcome: `rg` exits 1 when
+  nothing matches.
+- In a session whose folder is the home directory, programs in
+  `~/.local/bin` and `~/.cargo/bin` are refused, being in a directory
+  the agent may write to; give such a program by a path outside it, or
+  start the session elsewhere.
+- Nothing checks that the program is executable before it runs; one
+  that is not fails to start.
+- Rewinding does not put back what commands wrote, as for the shell.
+- On Windows, the working directory is checked for DLLs when a call
+  starts, not while it runs: a program still running, as a job, that
+  loads a library later may load one written there since.
+- On Windows, look-alikes are refused as far as they are known, best
+  effort. A program that reads its command line through the ANSI
+  (narrow) API, as every MinGW C program built without `-municode`
+  does, gets characters its code page lacks converted to ASCII, some of
+  them metacharacters, so under a code page such as cp1252 it may split
+  or read a word otherwise than the guard judged it: look-alikes of
+  `"` add arguments, of `-` and `/` options, and of `:` and `.` file
+  streams and `..`. Prospero comes with no commands, so a program that
+  reads its arguments so is the user's choice and at their own risk.
+  Where the system code page is UTF-8, or the program reads its command
+  line as Unicode (wide), this does not arise.
+- On Windows, don't give untagged words to a program built with wildcard
+  expansion (MinGW's `_dowildcard`, MSVC's setargv): its runtime expands
+  a `*` or `?` even in quotes. A path value never holds one, but an
+  untagged word is passed as given. w64devkit's `busybox.exe` does not
+  expand them.
+- On Windows, quoting does not stop a program's own expansion of an
+  `@file` word as a response file: path words are passed with `.\` in
+  front, but an untagged word is passed as given.
 
 ## Web search
 

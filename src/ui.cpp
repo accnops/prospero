@@ -59,6 +59,39 @@ static void text(Str s)
     ImGui::TextUnformatted(s.cdata, s.cdata+s.len);
 }
 
+// A bullet's text, then a note in gray: on the same line where all of it
+// fits in what the text left of that line, else on a line of its own
+// under the text (#106). ImGui wraps a SameLine text in the width left
+// after the item before it, on every line it takes, and a text that
+// wrapped puts it beside its widest line, at its first line's height:
+// after a long path the note became a column of single letters.
+static void bulletnote(Str s, Str note)
+{
+    ImGui::Bullet();
+    f32 x = ImGui::GetCursorPosX();
+    text(s);
+    if (!note.len) {
+        return;
+    }
+    ImGuiWindow *w     = ImGui::GetCurrentWindow();
+    ImGuiStyle  &st    = ImGui::GetStyle();
+    f32          wrap  = w->DC.TextWrapPos;
+    f32          right = wrap<0  ? 0 :
+                         wrap==0 ? w->WorkRect.Max.x : wrap + w->Pos.x - w->Scroll.x;
+    ImVec2       lo    = ImGui::GetItemRectMin();
+    ImVec2       hi    = ImGui::GetItemRectMax();
+    f32          noted = ImGui::CalcTextSize(note.cdata, note.cdata+note.len).x;
+    b32          one   = hi.y - lo.y <= ImGui::GetTextLineHeight();
+    if (one && (wrap<0 || hi.x + st.ItemSpacing.x + noted <= right)) {
+        ImGui::SameLine();
+    } else {
+        ImGui::SetCursorPosX(x);
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, st.Colors[ImGuiCol_TextDisabled]);
+    text(note);
+    ImGui::PopStyleColor();
+}
+
 // Tooltips, as ImGui's SetItemTooltip and SetTooltip, but wrapped at
 // TIP_EMS: unwrapped, a long one spans the whole window. Tooltips built
 // by hand wrap at tipwrap too.
@@ -77,11 +110,58 @@ static void tipv(char const *fmt, __builtin_va_list ap)
     ImGui::EndTooltip();
 }
 
+// A tooltip's text is also the item's help for assistive tools, shown
+// or not (a11y_imgui.cpp)
+static void axtip(Str);
+static void axtipv(char const *fmt, __builtin_va_list ap);
+static void axkey(Gui *, u32);
+// Names and roles that a label and ImGui's flags can't give the last
+// item, and its context menu (a11y_imgui.cpp)
+static void axchecked(Gui *, b32 on);
+static void axselected(Gui *, b32 on);
+static void axnextname(Gui *, Str);
+static void axname(Gui *, Str);
+static void axrole(Gui *, AxRole);
+static void axmenu(Gui *);
+static void axfocusable(Gui *);
+static b32  axmenuasked(Gui *, u32);
+// A text field's context menu, after the field (defined below)
+static void fieldmenu(Gui *, Arena, char const *, b32 = 0);
+static void axexpanded(Gui *, b32 open);
+static void axlist(Gui *, u32 key, Str name);
+static void axlistend(Gui *);
+static void axitemtop(Gui *, f32 h);
+// The Metrics pane's section for them
+static void axmetrics(Gui *, Arena);
+
+// The last item clicked, or pressed by other means: the keyboard's Space
+// on it, or an assistive tool (ImGui's activation)
+static b32 uiclicked()
+{
+    ImGuiID id = ImGui::GetItemID();
+    return ImGui::IsItemClicked(ImGuiMouseButton_Left) || (id && GImGui->NavActivateId==id);
+}
+
+// The last item's context menu asked for, as ImGui's
+// BeginPopupContextItem takes it (a right click's release, or the Menu
+// key or Shift+F10 on the keyboard's item), or by an assistive tool:
+// open it then. Marks the item as having one.
+static b32 uirclicked(Gui *g)
+{
+    axmenu(g);
+    ImGuiID id = ImGui::GetItemID();
+    return ImGui::IsPopupOpenRequestForItem(ImGuiPopupFlags_MouseButtonRight, id) ||
+           axmenuasked(g, id);
+}
+
 static void itemtip(char const *fmt, ...) IM_FMTARGS(1);
 static void itemtip(char const *fmt, ...)
 {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    axtipv(fmt, ap);
+    __builtin_va_end(ap);
     if (ImGui::BeginItemTooltip()) {
-        __builtin_va_list ap;
         __builtin_va_start(ap, fmt);
         tipv(fmt, ap);
         __builtin_va_end(ap);
@@ -115,6 +195,19 @@ static void itemrect(Gui *g, i32 which)
     ImVec2 a = ImGui::GetItemRectMin();
     ImVec2 z = ImGui::GetItemRectMax();
     g->rects[which] = {a.x, a.y, z.x, z.y};
+}
+
+// While files are dragged over the window, remember where the last item
+// went as the place a drop to (DROPTO_*) would go, for drawdragover to
+// outline: never in the checklist's rects, which go stale whenever their
+// item is not drawn.
+static void dragplace(Gui *g, i32 to)
+{
+    if (g->drag.on) {
+        ImVec2 a = ImGui::GetItemRectMin();
+        ImVec2 z = ImGui::GetItemRectMax();
+        g->drag.place[to] = {a.x, a.y, z.x, z.y};
+    }
 }
 
 static b32 checkbox(char const *label, b32 *v)
@@ -322,6 +415,15 @@ static b32 contentmoves(ImGuiWindow *w)
     return x!=w->ContentSize.x || y!=w->ContentSize.y;
 }
 
+// A focus request waits for the next frame: SetKeyboardFocusHere resolves
+// on the next NewFrame, which activates the field, and ImGui drops the
+// characters that come in the frame a field is activated by nav.
+static b32 uifocusowed()
+{
+    ImGuiContext &c = *GImGui;
+    return c.NavMoveSubmitted || c.NavMoveForwardToNextFrame || c.NavNextActivateId;
+}
+
 // Reasons the frame just rendered needs a successor.
 static u32 uiscan()
 {
@@ -490,7 +592,19 @@ static void uideadlines(Gui *g, Sched *s)
 // Themes
 
 // ImGui's colors for a palette: its stock dark or light style, with the
-// palette's panels, text, fields, selected rows and bars.
+// palette's panels, text, fields, rows, buttons, bars, tabs, borders,
+// scrollbars and accent. What is left of the stock style is translucent
+// (dimming, table rows' stripes), so it suits any theme on its base.
+// The patched InputTextEx's side (imconfig.h): the theme's color for
+// selected text, which a field's selection takes as the transcript's
+// does (#64).
+extern "C" unsigned prospero_seltext(void)
+{
+    ImGuiContext *c = ImGui::GetCurrentContext();
+    Gui          *g = c ? (Gui *)c->IO.UserData : 0;
+    return g && g->pal ? g->pal->seltext : 0;
+}
+
 static void themestyle(ImGuiStyle *st, Palette *p)
 {
     if (p->dark) {
@@ -499,6 +613,43 @@ static void themestyle(ImGuiStyle *st, Palette *p)
         ImGui::StyleColorsLight(st);
     }
     ImVec4 *c = st->Colors;
+    auto    v = [](u32 x, f32 alpha = 1) {
+        ImVec4 r = ImGui::ColorConvertU32ToFloat4(x);
+        r.w = alpha;
+        return r;
+    };
+    c[ImGuiCol_FrameBgHovered]   = v(p->framehover);
+    c[ImGuiCol_FrameBgActive]    = v(p->frameactive);
+    c[ImGuiCol_CheckboxSelectedBg] = ImLerp(v(p->frame), v(p->framehover), 0.65f);
+    c[ImGuiCol_TitleBg]          = v(p->tabbar);
+    c[ImGuiCol_TitleBgActive]    = v(p->tabbaron);
+    c[ImGuiCol_MenuBarBg]        = v(p->menubar);
+    // The dimmed tabs, of panes without focus, as the stock styles have them
+    c[ImGuiCol_Tab]              = v(p->tab);
+    c[ImGuiCol_TabSelected]      = v(p->tabsel);
+    c[ImGuiCol_TabDimmed]        = ImLerp(v(p->tab),    v(p->tabbar), 0.80f);
+    c[ImGuiCol_TabDimmedSelected]= ImLerp(v(p->tabsel), v(p->tabbar), 0.40f);
+    c[ImGuiCol_TabSelectedOverline] = v(p->accent);
+    c[ImGuiCol_CheckMark]        = v(p->accent);
+    c[ImGuiCol_SliderGrab]       = v(p->accent);
+    c[ImGuiCol_SliderGrabActive] = v(p->accent);
+    c[ImGuiCol_NavCursor]        = v(p->accent);
+    // A drag's destinations, as faint as the stock style has them: its
+    // dark style's are 0.70 opaque, but its light style's only 0.31*0.70
+    c[ImGuiCol_DockingPreview]   = v(p->accent, p->dark ? 0.70f : 0.22f);
+    c[ImGuiCol_SeparatorHovered] = v(p->accent, 0.78f);
+    c[ImGuiCol_SeparatorActive]  = v(p->accent);
+    c[ImGuiCol_ResizeGrip]       = v(p->accent, 0.20f);
+    c[ImGuiCol_ResizeGripHovered]= v(p->accent, 0.67f);
+    c[ImGuiCol_ResizeGripActive] = v(p->accent, 0.95f);
+    c[ImGuiCol_Border]           = v(p->border);
+    c[ImGuiCol_Separator]        = v(p->border);
+    c[ImGuiCol_TreeLines]        = v(p->border);
+    c[ImGuiCol_ScrollbarGrab]    = v(p->scroll);
+    c[ImGuiCol_ScrollbarGrabHovered] = v(p->scrollhover);
+    c[ImGuiCol_ScrollbarGrabActive]  = v(p->scrollpress);
+    c[ImGuiCol_ScrollbarBg]      = v(p->scrolltrack);
+    c[ImGuiCol_TextSelectedBg]   = v(p->sel);
     c[ImGuiCol_WindowBg]      = ImGui::ColorConvertU32ToFloat4(p->panel);
     c[ImGuiCol_Text]          = ImGui::ColorConvertU32ToFloat4(p->paneltext);
     c[ImGuiCol_TextDisabled]  = ImGui::ColorConvertU32ToFloat4(p->paneldim);
@@ -513,63 +664,88 @@ static void themestyle(ImGuiStyle *st, Palette *p)
     c[ImGuiCol_PlotHistogram] = ImGui::ColorConvertU32ToFloat4(p->bar);
     c[ImGuiCol_TextLink]      = ImGui::ColorConvertU32ToFloat4(p->link);
     c[ImGuiCol_PopupBg]       = ImGui::ColorConvertU32ToFloat4(p->panel);
-    if (p->title) {
-        ImVec4 title = ImGui::ColorConvertU32ToFloat4(p->title);
-        ImVec4 clear = ImGui::ColorConvertU32ToFloat4(p->clear);
-        c[ImGuiCol_TitleBg]           = clear;
-        c[ImGuiCol_TitleBgCollapsed]  = clear;
-        c[ImGuiCol_TitleBgActive]     = title;
-        c[ImGuiCol_Tab]               = ImGui::ColorConvertU32ToFloat4(p->rowhover);
-        c[ImGuiCol_TabSelected]       = title;
-        c[ImGuiCol_TabDimmed]         = clear;
-        c[ImGuiCol_TabDimmedSelected] = ImGui::ColorConvertU32ToFloat4(p->frame);
-        c[ImGuiCol_FrameBgHovered]    = ImGui::ColorConvertU32ToFloat4(p->btn);
-        c[ImGuiCol_FrameBgActive]     = ImGui::ColorConvertU32ToFloat4(p->btnhover);
-    }
-    if (p->accent) {
-        ImVec4 accent = ImGui::ColorConvertU32ToFloat4(p->accent);
-        auto   alpha  = [&](f32 a) { return ImVec4{accent.x, accent.y, accent.z, a}; };
-        c[ImGuiCol_CheckMark]           = accent;
-        c[ImGuiCol_SliderGrab]          = alpha(0.8f);
-        c[ImGuiCol_SliderGrabActive]    = accent;
-        c[ImGuiCol_TabSelectedOverline] = accent;
-        c[ImGuiCol_SeparatorHovered]    = alpha(0.8f);
-        c[ImGuiCol_SeparatorActive]     = accent;
-        c[ImGuiCol_ResizeGrip]          = alpha(0.2f);
-        c[ImGuiCol_ResizeGripHovered]   = alpha(0.67f);
-        c[ImGuiCol_ResizeGripActive]    = alpha(0.95f);
-        c[ImGuiCol_DockingPreview]      = alpha(0.7f);
-        c[ImGuiCol_DragDropTarget]      = accent;
-        c[ImGuiCol_NavCursor]           = accent;
-        c[ImGuiCol_TextSelectedBg]      = ImGui::ColorConvertU32ToFloat4(p->sel);
-    }
 }
 
 // Put the theme in effect: the one configured, or the system's. A change
 // recolors everything in one presented frame, and the window's frame
 // follows where the platform can make it do so; no change, no frame.
+// The palette is a copy (palnow), since a configured theme's colors may
+// change in place.
 static void applytheme(Gui *g)
 {
-    Palette *p = themepalette(g->themeset, g->sysdark);
-    if (p == g->pal) {
+    Palette p = g->themehas ? g->themecustom : *themepalette(g->themeset, g->sysdark);
+    if (g->pal && !__builtin_memcmp(&p, g->pal, sizeof(p))) {
         return;
     }
-    g->pal = p;
-    themestyle(&g->basestyle, p);  // where a new DPI scale starts
+    g->palnow = p;
+    g->pal    = &g->palnow;
+    themestyle(&g->basestyle, g->pal);  // where a new DPI scale starts
     ImGuiStyle &st = ImGui::GetStyle();
     for (i32 i = 0; i < ImGuiCol_COUNT; i++) {
         st.Colors[i] = g->basestyle.Colors[i];
     }
-    g->titleok = os_guitheme(g->os, p->dark);
+    g->titleok = os_guitheme(g->os, g->pal->dark);
     g->woke |= WOKE_FORCE;
     schedforce(&g->sched);
 }
 
-// The configured theme: THEME_*, or -1 for an unknown name, which means
-// the system's.
-static void settheme(Gui *g, i32 theme)
+// A setting of a configured section as the configuration has it now, or
+// null if unset or not valid.
+static Str cfgrowval(Gui *g, Str kind, Str name, Str key)
 {
+    for (iz i = 0; i < g->cfgrows.len; i++) {
+        CfgRow *r = &g->cfgrows[i];
+        if (r->kind==kind && r->name==name && r->key==key) {
+            return r->valid ? r->value : Str{};
+        }
+    }
+    return {};
+}
+
+// Whether the configuration has a [theme NAME] of that name.
+static b32 themelisted(Gui *g, Str name)
+{
+    for (iz i = 0; name.len && i < g->cfgheads.len; i++) {
+        if (g->cfgheads[i].kind=="theme" && g->cfgheads[i].name==name) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether the configuration's header i is the first of a [theme NAME]
+// that may be picked: named, not as a built-in theme, and not again
+// after a header of the same theme in an earlier file.
+static b32 themehead(Gui *g, iz i)
+{
+    CfgHead *h = &g->cfgheads[i];
+    if (h->kind!="theme" || !h->name.len || themeparse(h->name)>=0) {
+        return 0;
+    }
+    for (iz k = 0; k < i; k++) {
+        if (g->cfgheads[k].kind=="theme" && g->cfgheads[k].name==h->name) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The configured theme by name: a built-in one, a [theme NAME] of the
+// configuration's, with its colors as they are now, or else the
+// system's.
+static void settheme(Gui *g, Str name)
+{
+    i32 theme   = themeparse(name);
     g->themeset = theme<0 ? THEME_SYSTEM : theme;
+    g->themehas = 0;
+    if (theme<0 && themelisted(g, name)) {
+        if (!(g->themename == name)) {
+            g->themename = clone(&g->perm, name);  // rarely changed
+        }
+        g->themecustom = themebuild(cfgrowval(g, "theme", name, "base"),
+                                    [&](Str key) { return cfgrowval(g, "theme", name, key); });
+        g->themehas    = 1;
+    }
     applytheme(g);
 }
 
@@ -604,6 +780,19 @@ static void setcount(Gui *g, i32 unit)
     unit = unit<0 ? COUNT_WORDS : unit;
     if (g->countset != unit) {
         g->countset = unit;
+        g->woke |= WOKE_FORCE;
+        schedforce(&g->sched);
+    }
+}
+
+// A tail's lines, as [ui] tail_lines says: 2 to 40, else 8. Each view
+// takes its window's height from it as it draws (viewpeekh).
+static void settaillines(Gui *g, Str value)
+{
+    Int n     = parseint(trim(value));
+    i32 lines = n.ok && n.val>=2 && n.val<=40 ? (i32)n.val : 8;
+    if (g->taillines != lines) {
+        g->taillines = lines;
         g->woke |= WOKE_FORCE;
         schedforce(&g->sched);
     }
@@ -714,8 +903,9 @@ static u32 fade(u32 col, f32 alpha)
     return (col & ~IM_COL32_A_MASK) | a<<IM_COL32_A_SHIFT;
 }
 
-// A piece's color, in a code block or elsewhere.
-static u32 piececolor(Palette *pal, Piece *p, b32 codeblock)
+// A piece's color, in a code block or elsewhere. In plain text, as a
+// tool's output is parsed, code is the output's, not a Markdown span's.
+static u32 piececolor(Palette *pal, Piece *p, b32 codeblock, b32 plain)
 {
     if (p->hl) {
         return pal->hl[p->hl];
@@ -726,7 +916,7 @@ static u32 piececolor(Palette *pal, Piece *p, b32 codeblock)
     } else if (p->style & STYLE_DIM) {
         return pal->reasoning;
     } else if (p->style & STYLE_CODE) {
-        return pal->code;
+        return plain ? pal->tooltext : pal->code;
     }
     return pal->text;
 }
@@ -768,6 +958,7 @@ static u32 livecolor(Palette *p, i32 state)
     case LIVE_ASK:
     case LIVE_QUEUED:
     case LIVE_RELAY:
+    case LIVE_PAUSED:
     case LIVE_BACKOFF: return p->amber;
     case LIVE_ERROR:   return p->bad;
     }
@@ -792,11 +983,14 @@ static Str livelabel(View *v, i32 state)
 {
     if (v && v->busy && state==LIVE_IDLE) {
         return "working";
+    } else if (v && v->paused && state==LIVE_IDLE) {
+        return "paused";  // as a restart, or a pause's own turn end, left it
     }
     return state==LIVE_TASK     ? Str("subagents") :
            state==LIVE_MCP      ? Str("starting MCP servers") :
            state==LIVE_WORKTREE ? Str("making the worktree") :
-           state==LIVE_RELAY    ? Str("paused: no relay") :
+           state==LIVE_RELAY    ? (v && v->relaywin ? Str("paused: no window")
+                                                    : Str("paused: no relay")) :
            state==LIVE_AUTH     ? Str("signing in again") : livenames[state];
 }
 
@@ -840,14 +1034,6 @@ enum : i32 {
     CH_COUNT,
 };
 
-// A message's find hits, in order, and which of them is current, -1
-// if none.
-struct Marks {
-    FindHit *h;
-    iz       n;
-    iz       cur;
-};
-
 // The part of a run a message's hits cover, highlighted behind its text:
 // the current hit stronger.
 static void drawmarks(Gui *g, ImDrawList *dl, Marks *mk, Piece *pieces, Run *r,
@@ -876,12 +1062,28 @@ static void drawmarks(Gui *g, ImDrawList *dl, Marks *mk, Piece *pieces, Run *r,
     }
 }
 
-// Draw one placed block of a message whose content starts at origin.
-static void namedrect(Gui *, Str, ImVec2, ImVec2);
+// A key cap from x0 to x1 on a line, under its text.
+static void drawkbd(Gui *g, ImDrawList *dl, f32 x0, f32 x1, f32 ly, f32 lh, f32 alpha)
+{
+    f32    sc  = g->scale;
+    ImVec2 a   = v2(x0, ly + 1*sc);
+    ImVec2 z   = v2(x1, ly + lh - 1*sc);
+    f32    rnd = 3*sc;
+    dl->AddRectFilled(a, z, fade(g->pal->codebg, alpha), rnd);
+    dl->AddRect(a, z, fade(g->pal->rule, alpha), rnd, 1*sc);
+    // Its lower edge thicker, as a key's
+    dl->AddLine(v2(a.x+rnd, z.y - 1*sc), v2(z.x-rnd, z.y - 1*sc), fade(g->pal->rule, alpha), 1*sc);
+}
 
-static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
+// Draw one placed block of a message whose content starts at origin.
+// Its inline code that names a file found from where the text is (from,
+// null for nowhere) is drawn as a link.
+static void namedrect(Gui *, Str, ImVec2, ImVec2);
+static b32  codelinkdrawn(Gui *, Arena, LinkFrom *, Str);
+
+static void drawblock(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
                       Doc *d, i32 msg, Placed *p, ImVec2 origin, Range sel,
-                      Marks *mk, f32 cliptop, f32 clipbot, f32 alpha)
+                      Marks *mk, f32 cliptop, f32 clipbot, f32 alpha, LinkFrom *from)
 {
     BlockLayout *bl     = p->bl;
     DocBlock    *b      = &d->blocks[p->block];
@@ -890,7 +1092,7 @@ static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
     f32          oy     = origin.y + p->y;
     Fonts       *f      = &g->fonts;
     Palette     *pal    = g->pal;
-    b32          code   = b->type == DOC_CODE;
+    b32          code   = b->type==DOC_CODE || b->type==DOC_LINE;
 
     for (iz i = 0; i < bl->decos.len; i++) {
         Deco *dc = &bl->decos[i];
@@ -927,6 +1129,9 @@ static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
     }
 
     b32 selected = !poseq(sel.beg, sel.end) && sel.beg.msg<=msg && msg<=sel.end.msg;
+    i32 candat   = -1;  // the last candidate piece looked up, and whether a link
+    b32 candlink = 0;
+    Str candref  = {};  // and the reference it is
     i32 s0 = sel.beg.msg<msg ? 0 : sel.beg.off;
     i32 s1 = sel.end.msg>msg ? 0x7fffffff : sel.end.off;
     for (iz li = 0; li < bl->lines.len; li++) {
@@ -934,6 +1139,31 @@ static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
         f32   ly = oy + l->y;
         if (ly+l->h<cliptop || ly>clipbot) {
             continue;
+        }
+        // Key caps, from the room before one to the room after, less
+        // their margins; one broken by the wrap, to the line's end
+        f32 margin = KBD_MARGIN * g->measure.font(g->measure.ctx, 0).lineh;
+        f32 cap0   = -1, cap1 = 0;
+        sp->SetCurrentChannel(dl, CH_BG);
+        for (i32 k = 0; k < l->nrun; k++) {
+            Run *r  = &bl->runs[l->run0+k];
+            b32  in = pieces[r->piece].style & STYLE_KBD;
+            if (cap0>=0 && (!in || r->flags&RUN_KBD0)) {
+                drawkbd(g, dl, ox+cap0, ox+cap1, ly, l->h, alpha);
+                cap0 = -1;
+            }
+            if (!in) {
+                continue;
+            }
+            cap0 = cap0>=0 ? cap0 : r->flags&RUN_KBD0 ? r->x+margin : r->x;
+            cap1 = r->flags&RUN_KBD1 ? r->x+r->w-margin : r->x+r->w;
+            if (r->flags & RUN_KBD1) {
+                drawkbd(g, dl, ox+cap0, ox+cap1, ly, l->h, alpha);
+                cap0 = -1;
+            }
+        }
+        if (cap0 >= 0) {
+            drawkbd(g, dl, ox+cap0, ox+cap1, ly, l->h, alpha);
         }
         for (i32 k = 0; k < l->nrun; k++) {
             Run   *r  = &bl->runs[l->run0+k];
@@ -960,11 +1190,18 @@ static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
             if (r->flags & RUN_NODRAW) {
                 continue;
             }
+            if (pc->flags&PIECE_CAND && candat!=r->piece) {
+                DocCand *c = from ? doccand(d, pc) : 0;
+                candat   = r->piece;
+                candlink = c && codelinkdrawn(g, scratch, from, c->text);
+                candref  = c ? c->text : Str{};
+            }
+            b32          cand = pc->flags&PIECE_CAND && candlink;
             ImFontBaked *bk   = stylebaked(f, pc->style);
             ImVec2       at   = v2(ox + r->x, ly + l->base - bk->Ascent);
             char const  *beg  = pc->text.cdata + r->b0;
             char const  *end  = pc->text.cdata + r->b1;
-            u32          col  = fade(piececolor(pal, pc, code), alpha);
+            u32          col  = fade(cand ? pal->link : piececolor(pal, pc, code, d->plain), alpha);
             ImFont      *font = stylefont(f, pc->style);
             f32          size = stylesize(f, pc->style);
             sp->SetCurrentChannel(dl, CH_TEXT);
@@ -982,15 +1219,21 @@ static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
             } else {
                 dl->AddText(font, size, at, col, beg, end);
             }
-            if (pc->style & (STYLE_STRIKE|STYLE_LINK)) {
+            if (pc->style&(STYLE_STRIKE|STYLE_LINK) || cand) {
                 f32 y = pc->style&STYLE_STRIKE ? ly + l->base - bk->Ascent*0.35f
                                                : ly + l->base + 1;
                 dl->AddLine(v2(ox+r->x, y), v2(ox+r->x+r->w, y), col, 1);
             }
             if (g->drive && pc->link>=0) {
                 // Where the checklist clicks a link: "link " and where to
-                Arena a = g->frame;
+                Arena a = scratch;
                 namedrect(g, concat(&a, "link ", d->links[pc->link]),
+                          v2(ox+r->x, ly), v2(ox+r->x+r->w, ly+l->h));
+            } else if (g->drive && cand) {
+                // Inline code, found a file: "codelink " and the
+                // reference it is
+                Arena a = scratch;
+                namedrect(g, concat(&a, "codelink ", candref),
                           v2(ox+r->x, ly), v2(ox+r->x+r->w, ly+l->h));
             }
         }
@@ -998,9 +1241,9 @@ static void drawblock(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp,
 }
 
 // Copy a view's selection to the clipboard.
-static void copyout(Gui *g, View *v, i32 how)
+static void copyout(Gui *g, Arena scratch, View *v, i32 how)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     Str   s = copysel(v, &a, how);
     if (s.len) {
         ImGui::SetClipboardText(cstr0(&a, s));
@@ -1038,21 +1281,24 @@ static void pen(Pen *p, Str s, i32 style, u32 col)
 
 // A button whose label is runs of text in styles, drawn as pen draws
 // them: a name in it in the code font, say. Returns whether pressed.
-static b32 penbutton(Gui *g, char const *id, Str *runs, i32 *styles, i32 n)
+static b32 penbutton(Gui *g, Arena a, char const *id, Str *runs, i32 *styles, i32 n)
 {
     ImGuiStyle &st   = ImGui::GetStyle();
     f32         size = ImGui::GetFontSize();
     f32         w    = 0;
+    Buf         name(&a, 256);  // its runs' text, its name to a tool
     for (i32 i = 0; i < n; i++) {
         Str s = runs[i];
         if (!s.len) {
             continue;  // may be null, which ImGui would strlen
         }
+        print(&name, s);
         w += stylefont(&g->fonts, styles[i])->CalcTextSizeA(size, 1e9f, 0, s.cdata,
                                                              s.cdata+s.len).x;
     }
     ImVec2 at   = ImGui::GetCursorScreenPos();
     b32    hit  = ImGui::InvisibleButton(id, v2(w + 2*st.FramePadding.x, ImGui::GetFrameHeight()));
+    axname(g, finish(&name));
     ImRect bb   = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
     i32    col  = ImGui::IsItemActive()  ? ImGuiCol_ButtonActive :
                   ImGui::IsItemHovered() ? ImGuiCol_ButtonHovered : ImGuiCol_Button;
@@ -1140,7 +1386,7 @@ static void printage(Gui *g, Buf *b, i64 ms)
     schedat(&g->sched, g->sched.now + (unit - ms%unit)*1000 + 1000, DUE_CLOCK);
 }
 
-static GuiSession *taskchild(Gui *, GuiSession *, ViewTool *);
+static GuiSession *taskchild(Gui *, Arena, GuiSession *, ViewTool *);
 static Str kidhost(Arena *, ViewTool *);
 static b32 kidnamed(Gui *, Arena, GuiSession *, Str);
 static Str kidlink(Gui *, Arena *, ViewTool *, i64);
@@ -1157,11 +1403,34 @@ static Str markwhat(Gui *g, Arena *a, ViewMsg *m)
     return m->text;
 }
 
-static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
+// What a foldable message's header says first, as drawheader pens it:
+// its toggle's name. A tool's has its summary too, cut short, else a
+// transcript's many are all "shell".
+static Str headername(Arena *a, View *v, ViewMsg *m)
+{
+    b32 live = v->busy && v->stream>=0 && &v->msgs[v->stream]==m &&
+               v->streamkind==VIEW_THINK && !m->faded;
+    switch (m->role) {
+    case VIEW_TOOL: {
+        ViewTool *t    = m->tool;
+        Str       name = t->name.len ? t->name : Str("call");
+        return t->summary.len ? concat(a, concat(a, name, ": "), utf8head(t->summary, 80)) : name;
+    }
+    case VIEW_COMPACT: return m->card && m->card->why=="plan" ? Str("Context cleared")
+                                                              : Str("Compacted");
+    case VIEW_THINK:   return live ? Str("Thinking\xe2\x80\xa6") : Str("Reasoning");
+    default:           return m->label.len ? m->label : rolename(m->role);
+    }
+}
+
+// Returns where a tool row's summary went along the line, x0 to x1, to
+// be a link to its file; empty for none.
+static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
 {
     Arena     a   = g->frame;
     ViewTool *t   = m->tool;
     Palette  *pal = g->pal;
+    ImVec2    sum = {};
     u32 dim = fade(pal->dim, m->faded ? 0.5f : 1);
     switch (m->role) {
     case VIEW_TOOL: {
@@ -1219,7 +1488,7 @@ static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             }
         }
         if (t->name=="task" && g->sess) {
-            GuiSession *k = taskchild(g, g->sess, t);
+            GuiSession *k = taskchild(g, a, g->sess, t);
             if (k && k->view && k->view->asks) {
                 pen(p, "  needs an answer", STYLE_BOLD, pal->amber);
             } else if (t->status==VTOOL_BACKGROUND && k && k->view &&
@@ -1228,12 +1497,15 @@ static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             }
         }
         pen(p, "  ", 0, dim);
+        sum.x = p->x<p->right ? p->x : p->right;
         pen(p, t->summary, STYLE_CODE, pal->summary);
+        sum.y = p->x<p->right ? p->x : p->right;
     } break;
     case VIEW_COMPACT: {
         ViewCard *c = m->card;
         Buf b(&a, 128);
-        pen(p, "Compacted", STYLE_BOLD, dim);
+        b32 plan = c->why == "plan";
+        pen(p, plan ? Str("Context cleared") : Str("Compacted"), STYLE_BOLD, dim);
         print(&b, "  ");
         printgrouped(&b, c->before);
         print(&b, " to ");
@@ -1241,7 +1513,13 @@ static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
         print(&b, " tokens");
         pen(p, finish(&b), STYLE_BOLD, pal->active);
         b.len = 0;
-        if (c->kind == "summary") {
+        if (plan) {
+            // A plan approved with a clean context: no summarizer
+            print(&b, "  ");
+            print(&b, (i64)c->count);
+            print(&b, c->count==1 ? Str(" message") : Str(" messages"));
+            print(&b, " gave way to the approved plan");
+        } else if (c->kind == "summary") {
             print(&b, "  summary of ");
             print(&b, (i64)c->count);
             print(&b, c->count==1 ? Str(" message") : Str(" messages"));
@@ -1266,6 +1544,14 @@ static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
                 print(&b, ", focused on \xe2\x80\x9c");
                 print(&b, shorten(&a, c->focus, 60));
                 print(&b, "\xe2\x80\x9d");
+            }
+        }
+        if (c->rebuilt) {
+            // Instructions, memory, skills and tools read again (#57)
+            print(&b, "; system prompt rebuilt");
+            if (c->changed.len) {
+                print(&b, ", new ");
+                print(&b, c->changed);
             }
         }
         pen(p, finish(&b), 0, dim);
@@ -1378,6 +1664,14 @@ static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             pen(p, "Send credentials to ", STYLE_BOLD, pal->amber);
             pen(p, t->path, STYLE_CODE, pal->summary);
             pen(p, "?  ", STYLE_BOLD, pal->amber);
+        } else if (t->use=="read" || t->use=="write") {
+            // A command's: what it would do with the path
+            pen(p, "Allow ", STYLE_BOLD, pal->amber);
+            pen(p, t->tool, STYLE_CODE, pal->summary);
+            pen(p, t->use=="write" ? Str(" to write ") : Str(" to read "),
+                STYLE_BOLD, pal->amber);
+            pen(p, t->path, STYLE_CODE, pal->summary);
+            pen(p, "?  ", STYLE_BOLD, pal->amber);
         } else {
             Buf b(&a, 256);
             print(&b, t->tool);
@@ -1458,18 +1752,19 @@ static void drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
     default:
         pen(p, m->label.len ? m->label : rolename(m->role), STYLE_BOLD, dim);
     }
+    return sum;
 }
 
 // A task's subagent: named by its report, or found by its parent and
 // call while it works.
-static GuiSession *taskchild(Gui *g, GuiSession *parent, ViewTool *t)
+static GuiSession *taskchild(Gui *g, Arena scratch, GuiSession *parent, ViewTool *t)
 {
     if (t->host.len) {
         // On another host, named by task.host: only one this window
         // reaches by that name, as the parent's engine shares its
         // configuration (kidnamed). In a container, once it is gone, its
         // copy here (ctrkeep), a subagent of its parent.
-        Arena       a   = g->frame;
+        Arena       a   = scratch;
         b32         own = parent->host->kind != GH_REMOTE;
         GuiHost    *h   = own ? findhost(g, GH_REMOTE, kidhost(&a, t)) : 0;
         GuiSession *k   = h && t->child.len ? findsess(g, h, t->child) : 0;
@@ -1555,6 +1850,7 @@ static void kidreach(Gui *g, Arena a, ViewTool *t, b32 user)
     t->opened = 1;
     if (t->want) {
         t->want = 0;
+        navjump(g);
         setcur(g, k);
     }
 }
@@ -1586,13 +1882,13 @@ static void kidsweep(Gui *g)
                     (t->opened && !t->want) || !kidnamed(g, a, s, name)) {
                 continue;
             } else if (t->want || t->status==VTOOL_RUNNING) {
-                kidreach(g, g->frame, t, t->want);
+                kidreach(g, a, t, t->want);
             } else if (t->status == VTOOL_BACKGROUND) {
                 GuiHost    *h = findhost(g, GH_REMOTE, name);
                 b32         up = h && h->r && !h->closing && h->up;
                 GuiSession *k = up ? findsess(g, h, t->child) : 0;
                 if (k && k->listed && k->state!=LIVE_IDLE && k->state!=LIVE_CLOSED) {
-                    kidreach(g, g->frame, t, 0);
+                    kidreach(g, a, t, 0);
                 }
             }
         }
@@ -1724,14 +2020,15 @@ struct MsgAction {
 
 static char const bglabel[] = "Run in background";
 static char const *cmdkey(Gui *, Arena *, Str);
+static Str termkey(Gui *, Arena *, b32);
 static void itemnamed(Gui *, Str);
 static b32  hostlive(Gui *, GuiSession *);
 
 // Whether a row's command can be stopped alone (call.stop): a shell call
-// running in the foreground, as its host can.
+// or a command tool's running in the foreground, as its host can.
 static b32 canstop(Gui *g, GuiSession *s, ViewTool *t)
 {
-    return s && s->view && !s->readonly && t->name=="shell" &&
+    return s && s->view && !s->readonly && (t->name=="shell" || t->direct) &&
            t->status==VTOOL_RUNNING && !t->job && !t->stopasked &&
            hostcap(s->host, "call.stop") && hostlive(g, s);
 }
@@ -1767,7 +2064,7 @@ static MsgAction msgaction(Gui *g, GuiSession *s, View *v, ViewMsg *m)
     MsgAction r = {};
     ViewTool *t = m->tool;
     if (m->role==VIEW_TOOL && t->name=="task" && s) {
-        r.child = taskchild(g, s, t);
+        r.child = taskchild(g, g->frame, s, t);
         Arena a = g->frame;
         Str   n = kidhost(&a, t);  // before a goes by value
         if (r.child || (t->child.len && kidnamed(g, a, s, n))) {
@@ -1894,6 +2191,7 @@ static void drawaction(Gui *g, GuiSession *s, ViewMsg *m, MsgAction *act)
                 !(act->child && act->child->host==s->host)) {
             kidopen(g, t);  // not one kept here from its container
         } else if (go) {
+            navjump(g);
             guiselect(g, act->child);
         }
         break;
@@ -1972,10 +2270,10 @@ static void whytip(Str);
 // A screenshot's thumbnail below its tool row, or an image's below the
 // user's message it was attached to, fetched as it first shows, which
 // opens the image whole in the Screenshot window.
-static void drawthumb(Gui *g, GuiSession *s, ImDrawList *dl, Str path, i32 w, i32 h,
+static void drawthumb(Gui *g, Arena scratch, GuiSession *s, ImDrawList *dl, Str path, i32 w, i32 h,
                       b32 user, ImVec2 p0, Thumb th, f32 top, f32 bot)
 {
-    Arena    a    = g->frame;
+    Arena    a    = scratch;
     f32      sc   = g->scale;
     ImVec2   p1   = v2(p0.x+th.w, p0.y+th.h);
     b32      in   = p1.y>=top && p0.y<=bot;
@@ -2002,6 +2300,7 @@ static void drawthumb(Gui *g, GuiSession *s, ImDrawList *dl, Str path, i32 w, i3
     if (ImGui::InvisibleButton("##thumb", v2(th.w, th.h))) {
         imgopen(g, s, path, w, h);
     }
+    axname(g, user || !path.len ? Str("Open pasted image") : concat(&a, "Open ", basename(path)));
     if (user) {
         itemnamed(g, "user image");
     } else {
@@ -2051,6 +2350,24 @@ static void drawcutundo(Gui *g, GuiSession *s, ViewMsg *m)
     }
 }
 
+// Continue, below the note of the last turn if it was cut short (Stop,
+// a restart, an error): the agent goes on, with no message to send.
+// Only here, never where the prompt's buttons are, which a turn ending
+// would change under a click.
+static void drawcontinue(Gui *g, GuiSession *s)
+{
+    Str why = pausewhy(g, s, 1);
+    ImGui::BeginDisabled(why.len > 0);
+    b32 go = ImGui::Button(ICON_CONTINUE " Continue");
+    itemnamed(g, "continue");
+    ImGui::EndDisabled();
+    whytip(why.len ? why : Str("The agent goes on from where the turn stopped, "
+                               "without a message from you (/continue)"));
+    if (go) {
+        guicontinue(g, s);
+    }
+}
+
 // The latest rewind's button, when it left files alone.
 static void drawforce(Gui *g, GuiSession *s, ViewMsg *m)
 {
@@ -2068,21 +2385,53 @@ static void drawforce(Gui *g, GuiSession *s, ViewMsg *m)
 }
 
 // Whether the plan of the session is out in the editor, for the ask req
-// (Approve held), or for none, which holds any.
+// (Approve held), or for none, which holds any; or in a Terminal tab
+// (plantabof), which holds whichever plan waits as it closes.
 static b32 planediting(Gui *g, GuiSession *s, Str req)
 {
+    if (s->plantab && s->view && plantabof(g, s, s->view->planpath)) {
+        return 1;
+    }
     return g->edsess==s && g->edplan && (!g->edreq.len || g->edreq==req);
 }
 
-// Why a session's plan file cannot go out to the editor, or empty: only
-// a plan on this computer does.
+// Whether the session's plan is being read again from its ssh remote, as
+// the editor left it, for the ask req (Approve held).
+static b32 planreading(Gui *g, GuiSession *s, Str req)
+{
+    return g->planread.s==s && g->planread.req==req;
+}
+
+// Why a session's plan file cannot go out to the editor, or empty: a
+// plan on this computer does, one on an ssh remote in an editor here
+// that reaches it itself (planfar), and, for an editor that runs in a
+// terminal, any in a Terminal tab where the plan is (plantab).
 static Str planeditwhy(Gui *g, GuiSession *s, Str path, Arena *a)
 {
-    if (s->host->kind == GH_REMOTE) {
-        return concat(a, "The plan is on ", concat(a, s->host->name,
-                      ": only a plan on this computer opens in the editor"));
+    if (!path.len) {
+        return "No plan file";
+    } else if (plantab(g, a, s, path)) {
+        if (s->host->kind==GH_REMOTE && g->planread.s && g->planread.s!=s) {
+            return "Another session's plan is being read again from its host, as the "
+                   "editor left it";
+        }
+        return plantabwhy(g, a, s, path);
+    } else if (s->host->kind != GH_REMOTE) {
+        return editorwhy(g, s, a);
     }
-    return !path.len ? Str("No plan file") : editorwhy(g, s, a);
+    EditHost eh = farhost(g, a, s->host);
+    if (!eh.ssh.len) {
+        return concat(a, "The plan is on ", concat(a, s->host->name,
+                      ": only a plan on this computer, or on an ssh remote, opens in "
+                      "the editor"));
+    } else if (g->planread.s && g->planread.s!=s) {
+        return "Another session's plan is being read again from its host, as the "
+               "editor left it";
+    }
+    // Plans need an editor that waits: [ui] editor's, unless
+    // [ui] editor_remote's is set, whose own why says if it cannot
+    Str why = trim(g->edremote).len ? editorbusy(g, s) : editorwhy(g, s, a);
+    return why.len ? why : planfar(g, a, s, path).why;
 }
 
 static Str planedittip = "Revise the plan file by hand in your editor before you approve "
@@ -2090,16 +2439,42 @@ static Str planedittip = "Revise the plan file by hand in your editor before you
 
 // The plan file in the editor (planedit), for the plan's ask req, else
 // none: its button, or while it is out, which editor and a Cancel.
-static void planeditbutton(Gui *g, GuiSession *s, Str path, Str req, char const *label,
-                           Str named, Str tip)
+static void planeditbutton(Gui *g, Arena scratch, GuiSession *s, Str path, Str req,
+                           char const *label, Str named, Str tip)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
+    if (g->planread.s == s) {
+        Str name = s->host->name;
+        ImGui::AlignTextToFramePadding();
+        if (g->planread.again && !hostlive(g, s)) {
+            ImGui::TextDisabled("reading the plan from %s once it is connected again...",
+                                cstr0(&a, name));
+        } else {
+            ImGui::TextDisabled("reading the plan from %s...", cstr0(&a, name));
+        }
+        itemnamed(g, "plan reading");
+        return;
+    }
+    TermTab *tt = s->plantab ? plantabof(g, s, path) : 0;
+    if (tt) {
+        Str name = termeditname(tt);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("editing in %s, in a Terminal tab...",
+                            name.len ? cstr0(&a, name) : "the editor");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Show##plantab")) {
+            plantabrun(g, a, s, path);
+        }
+        itemnamed(g, "show plan editor");
+        itemtip("Show its Terminal tab: Approve waits until the editor exits");
+        return;
+    }
     if (g->edsess==s && g->edplan) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled("editing in %s...", cstr0(&a, g->edname));
         ImGui::SameLine();
         if (ImGui::SmallButton("Cancel##planedit")) {
-            editcancel(g);
+            editcancel(g, a);
         }
         itemnamed(g, "cancel plan editor");
         itemtip("Stop the editor: the plan is as it left the file");
@@ -2237,7 +2612,10 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                 ImGui::PushID((i32)(i*8 + k));
                 ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
                 ImGui::BeginDisabled(off);
-                if (ImGui::InvisibleButton("##opt", v2(width, rowh))) {
+                b32 pick = ImGui::InvisibleButton("##opt", v2(width, rowh));
+                axname(g, q->header.len ? concat(&a, concat(&a, q->header, ": "), opt->label)
+                                        : opt->label);
+                if (pick) {
                     touched = 1;
                     if (q->multi) {
                         f->pick[i][k] = !on;
@@ -2248,6 +2626,8 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                         f->other[i] = 0;
                     }
                 }
+                axrole(g, q->multi ? AX_CHECKBOX : AX_RADIO);
+                axchecked(g, f->pick[i][k]);
                 ImGui::EndDisabled();
                 Buf nb(&a, 64);
                 print(&nb, "question ");
@@ -2307,13 +2687,17 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
             ImVec2 c   = v2(o.x + 11*sc, o.y + y + 2*sc + frame/2);
             ImGui::SetCursorScreenPos(v2(o.x, o.y+y+2*sc));
             ImGui::BeginDisabled(off);
-            if (ImGui::InvisibleButton("##otherpick", v2(indent, frame))) {
+            b32 pick = ImGui::InvisibleButton("##otherpick", v2(indent, frame));
+            axname(g, q->header.len ? concat(&a, q->header, ": Other") : Str("Other"));
+            if (pick) {
                 touched = 1;
                 f->other[i] = !f->other[i];
                 for (iz j = 0; j<4 && f->other[i] && !q->multi; j++) {
                     f->pick[i][j] = 0;
                 }
             }
+            axrole(g, q->multi ? AX_CHECKBOX : AX_RADIO);
+            axchecked(g, f->other[i]);
             if (q->multi) {
                 ImVec2 c0 = v2(c.x-6*sc, c.y-6*sc), c1 = v2(c.x+6*sc, c.y+6*sc);
                 if (f->other[i]) {
@@ -2336,6 +2720,7 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
             b32 typed = ImGui::InputTextWithHint("##own", "Other: answer in your own words",
                                                  f->own[i], FIELD_MAX);
             touched |= typed;
+            fieldmenu(g, a, f->own[i]);
             if (typed && f->own[i][0]) {
                 f->other[i] = 1;
                 for (iz j = 0; j<4 && !q->multi; j++) {
@@ -2359,7 +2744,7 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
         y += frame + 4*sc;
     }
 
-    // A note for the agent, then Submit and Skip
+    // A note for the agent, then Submit and Skip (or Send note instead)
     y += gap;
     if (draw) {
         ImGui::SetCursorScreenPos(v2(o.x, o.y+y));
@@ -2370,6 +2755,7 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
                                             f->note, FIELD_MAX);
         g->askactive |= ImGui::IsItemActive();
         itemnamed(g, "question note");
+        fieldmenu(g, a, f->note);
         ImGui::EndDisabled();
     }
     y += frame + gap;
@@ -2385,15 +2771,21 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
         if (latest) itemrect(g, RECT_ALLOW);
         whytip(f->sent ? Str("Sent: waiting for the agent") :
                need.len ? need : Str("Send your answers to the agent"));
+        // With a note, Skip sends it in place of answers, which the agent
+        // goes by instead of its recommendations (#127): it says so
+        b32 noted = trim(Str{(u8 *)f->note, (iz)__builtin_strlen(f->note)}).len > 0;
         ImGui::SameLine();
         ImGui::BeginDisabled(off);
-        if (ImGui::Button("Skip")) {
+        if (ImGui::Button(noted ? "Send note instead###qskip" : "Skip###qskip")) {
             guianswerq(g, s, t, f, 1);
         }
         ImGui::EndDisabled();
         if (latest) itemrect(g, RECT_DENY);
-        itemtip("Answer none of them: the agent goes with its "
-                              "recommendations, or with your note instead");
+        itemtip("%s", noted ? "Answer none of them: the agent reads your note "
+                              "instead, and does not assume its recommendations"
+                            : "Answer none of them: the agent goes with its "
+                              "recommendations. To correct the questions instead, "
+                              "write a note, or send a message and then skip");
     }
     y += frame;
     if (draw) {
@@ -2404,6 +2796,10 @@ static f32 questionform(Gui *g, GuiSession *s, ViewMsg *m, f32 width, b32 draw,
     }
     return y;
 }
+
+enum { DRAFT_NONE, DRAFT_MSG, DRAFT_OTHER, DRAFT_WAIT };
+static i32  draftkind(GuiSession *);
+static void promptsend(Gui *, Arena, GuiSession *, Str, Str);
 
 // An open ask's buttons, below its text. Always, where the ask offers
 // it and the host's engine can take it, stands apart from Allow, past a
@@ -2417,44 +2813,105 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
         // while the plan is out in the editor, nor once it is empty.
         b32 enter   = t->kind == "plan.enter";
         b32 editing = !enter && planediting(g, s, t->req);
+        b32 reading = !enter && planreading(g, s, t->req);
+        // A message in the Prompt goes with the approval, sent first and
+        // read with it (#46), as Send's goes with Keep planning: unless
+        // it is a command or a skill, which stays in the box. Not while
+        // the Prompt's text is out in the editor (Ctrl+G), nor while a
+        // message with attachments is still on its way (keepreq). Only
+        // where Send could send (drawprompt's can): else a plain
+        // approval, which leaves the draft be rather than lose it.
+        b32 cansend = s==g->sess && s->view && !s->readonly && !g->quitting &&
+                      (hostlive(g, s) || g->enginekind==ENGINE_FAKE);
+        i32 dk      = enter || !cansend ? DRAFT_NONE : draftkind(s);
+        b32 drafted = g->edsess==s && !g->edplan;
+        b32 with    = dk == DRAFT_MSG;
         Str nogo    = editing ? Str("The plan is open in the editor: close it first, "
                                     "and the plan as it saved it is the one approved") :
+                      reading ? concat(&a, concat(&a, "The plan is being read again from ",
+                                       s->host->name), ", as the editor left it") :
                       !enter && !trim(m->text).len
                               ? Str("The plan file is empty, or too long to show: write "
-                                    "the plan there, or keep planning") : Str{};
+                                    "the plan there, or keep planning") :
+                      !enter && s->keepreq.len
+                              ? Str("Your message is still being sent, with its "
+                                    "attachments: the plan is answered once it is") :
+                      !enter && drafted
+                              ? Str("The Prompt is open in the editor: close it first, "
+                                    "and what it saved goes with the approval") :
+                      dk == DRAFT_WAIT
+                              ? Str("The Prompt's message is not ready to send: wait "
+                                    "for it, and it goes with the approval") : Str{};
         ImGui::BeginDisabled(nogo.len != 0);
-        if (ImGui::Button(enter ? "Plan first" : "Approve plan")) {
-            guianswer(g, s, t->req, "allow", {});
+        if (ImGui::Button(enter ? "Plan first" : with ? "Approve with message###approve"
+                                                      : "Approve plan###approve")) {
+            if (with) {
+                promptsend(g, a, s, t->req, "allow");
+            } else {
+                guianswer(g, s, t->req, "allow", {});
+            }
         }
         ImGui::EndDisabled();
         if (latest) itemrect(g, RECT_ALLOW);
         whytip(nogo.len ? nogo :
                enter    ? Str("Plan mode: the agent explores and writes a plan, "
-                              "changing nothing else until you approve it")
-                        : Str("End plan mode: the agent carries out this plan"));
+                              "changing nothing else until you approve it") :
+               with     ? Str("End plan mode: your message in the Prompt is sent, "
+                              "and the agent carries out this plan, reading it with "
+                              "the approval") :
+               dk == DRAFT_OTHER
+                        ? Str("End plan mode: the agent carries out this plan. The "
+                              "command in the Prompt stays there, unsent")
+                        : Str("End plan mode: the agent carries out this plan. "
+                              "A message written in the Prompt goes with it"));
+        if (!enter && hostcap(s->host, "plan.clear")) {
+            // The same, its planning conversation cleared first (#109)
+            ImGui::SameLine();
+            ImGui::BeginDisabled(nogo.len != 0);
+            if (ImGui::Button(with ? "Approve with message, clear context###approveclear"
+                                   : "Approve, clear context###approveclear")) {
+                if (with) {
+                    promptsend(g, a, s, t->req, "clear");
+                } else {
+                    guianswer(g, s, t->req, "clear", {});
+                }
+            }
+            ImGui::EndDisabled();
+            itemnamed(g, "approve clear");
+            whytip(nogo.len ? nogo :
+                   with ? Str("End plan mode, and carry out this plan in a clean "
+                              "context, with your message in the Prompt, sent and "
+                              "read after the context is cleared: the conversation "
+                              "that planned it gives way to the plan and your own "
+                              "messages, which saves context, but the agent reads "
+                              "again what it needs")
+                        : Str("End plan mode, and carry out this plan in a clean "
+                              "context: the conversation that planned it gives way "
+                              "to the plan and your own messages, which saves "
+                              "context, but the agent reads again what it needs. "
+                              "A message written in the Prompt goes with it"));
+        }
         ImGui::SameLine();
         if (ImGui::Button(enter ? "Go ahead without" : "Keep planning\xe2\x80\xa6")) {
             if (enter) {
                 guianswer(g, s, t->req, "deny", {});
             } else {
-                g->denyreq   = t->req;
-                g->denysess  = s;
-                g->denytimed = t->deadline != 0;
-                g->denynote[0] = 0;
-                g->opendeny  = 2;
+                // What to change is written in the Prompt, whose Send
+                // keeps planning (planwith)
+                g->promptfocus = 1;
             }
         }
         if (latest) itemrect(g, RECT_DENY);
         itemtip(enter ? "No plan mode: the agent works as before"
-                                    : "Plan mode stays on: tell the agent what to change "
-                                      "in the plan");
+                                    : "Plan mode stays on: write what to change in the "
+                                      "plan in the Prompt, and send it");
         if (enter) {
             return;
         }
 
         // Edit plan: the plan file in the editor, on this machine
         ImGui::SameLine();
-        planeditbutton(g, s, t->path, t->req, "Edit plan", "edit plan", planedittip);
+        planeditbutton(g, a, s, t->path, t->req, "Edit plan", "edit plan", planedittip);
         return;
     }
     if (ImGui::Button("Allow")) {
@@ -2540,7 +2997,7 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
             runs[1] = dir;
             runs[2] = t->access=="write" ? Str(" (write)") : Str(" (read)");
         }
-        if (penbutton(g, "##always", runs, styles, countof(runs))) {
+        if (penbutton(g, a, "##always", runs, styles, countof(runs))) {
             guianswer(g, s, t->req, "always", {});
         }
         if (latest) itemrect(g, RECT_ALWAYS);
@@ -2584,7 +3041,7 @@ static void drawaskbuttons(Gui *g, GuiSession *s, ViewMsg *m, b32 latest)
         ImGui::SameLine();
         Str runs[3]   = {"Trust ", t->trust, " in this project"};
         i32 styles[3] = {0, STYLE_CODE, 0};
-        if (penbutton(g, "##trust", runs, styles, countof(runs))) {
+        if (penbutton(g, a, "##trust", runs, styles, countof(runs))) {
             guianswer(g, s, t->req, "trust", {});
         }
         itemtip("Allow this, and every call to a tool of %s from now on, "
@@ -2664,19 +3121,37 @@ static void inforow(char const *key, Str value)
     text(value.len ? value : Str("(none)"));
 }
 
-static b32  workrows(Arena, View *);
+static b32  workrows(Gui *, Arena, GuiSession *, View *);
+static void filelinkgo(Gui *, GuiSession *, u64, Str, b32, i32, i32, Str);
+
+// A path as the info shows it: below the session's folder relative to
+// it, else in its host's home with ~ for the home (#102).
+static Str infopath(Arena *a, GuiSession *s, View *v, Str path)
+{
+    Str rel = showpath(v, path);
+    return rel.len<path.len ? rel : homeshow(a, s->host, path);
+}
+
+// Where a skill is from, as the info groups them: Prospero, a computer
+// that shares it, or the directory of skills its own is in.
+static Str skillwhere(Arena *a, GuiSession *s, View *v, SkillItem *k)
+{
+    return k->builtin  ? Str("Built into Prospero") :
+           k->from.len ? concat(a, "From ", k->from) :
+           k->path.len ? infopath(a, s, v, parentdir(parentdir(k->path))) : Str("Elsewhere");
+}
 
 // The session's details: what it is, where it works, which model and
 // role, and the instruction files the agent was given.
-static void drawinfo(Gui *g, GuiSession *s, View *v)
+static void drawinfo(Gui *g, Arena scratch, GuiSession *s, View *v)
 {
-    Arena a  = g->frame;
+    Arena a  = scratch;
     f32   sc = g->scale;
     ImGui::PushTextWrapPos(560*sc);
     if (ImGui::BeginTable("##info", 2, ImGuiTableFlags_SizingFixedFit)) {
         inforow("Session", s->sid);
         inforow("Title", sesstitle(s));
-        inforow("Directory", v->nofolder ? Str("No folder") : v->cwd);
+        inforow("Directory", v->nofolder ? Str("No folder") : homeshow(&a, s->host, v->cwd));
         Str model = v->model;
         if (model.len && hostcan(s->host, "models")) {
             model = modelshown(&a, s->host, v->endpoint, model);  // ENDPOINT/MODEL
@@ -2693,6 +3168,10 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
         if (v->tools.len) {
             inforow("Tools", v->tools);
         }
+        if (v->cmds.len) {
+            inforow("Commands", v->cmds);
+        }
+        g->infocmds = find(v->cmds, "nap")>=0 && find(v->cmds, "lister")>=0;
         if (v->parent.len) {
             GuiSession *p = sessup(g, s);
             inforow("Parent", p ? sesstitle(p) : v->remote ? concat(&a, v->parent, " (on another host)")
@@ -2701,7 +3180,7 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
         if (s->host->kind != GH_ENGINE) {
             inforow("Host", hostlabel(g, &a, s->host));
         }
-        g->infowork = workrows(a, v);
+        g->infowork = workrows(g, a, s, v);
         ImGui::EndTable();
     }
     ImGui::Separator();
@@ -2719,16 +3198,13 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
                   Str(", from the start"));
         if (in->importer.len) {
             print(&b, ", imported by ");
-            print(&b, showpath(v, in->importer));
+            print(&b, infopath(&a, s, v, in->importer));
         }
-        ImGui::Bullet();
-        text(showpath(v, in->path));
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", cstr0(&a, finish(&b)));
+        bulletnote(infopath(&a, s, v, in->path), finish(&b));
         agents += endswith(in->path, "AGENTS.md");
     }
     for (iz i = 0; i < v->skipped.len; i++) {
-        ImGui::TextDisabled("Not loaded: %s", cstr0(&a, showpath(v, v->skipped[i])));
+        ImGui::TextDisabled("Not loaded: %s", cstr0(&a, infopath(&a, s, v, v->skipped[i])));
     }
     if (v->instrtext.len) {
         if (iconbutton(ICON_COPY "##instrcopy")) {
@@ -2739,7 +3215,9 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
                               "system prompt has it");
     }
 
-    // Skills, as its engine last listed them: /name invokes one
+    // Skills, as its engine last listed them: their /names on a line for
+    // each place they are from, each a link to its SKILL.md where it has
+    // one to show, its description its tooltip (#102)
     ImGui::Separator();
     ImGui::TextUnformatted("Skills");
     if (!hostcap(s->host, "skills")) {
@@ -2747,17 +3225,75 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
     } else if (!s->skills.len) {
         ImGui::TextDisabled("None: no SKILL.md in the project's skill directories, nor in yours.");
     }
+    b32 alone = 0;
     for (iz i = 0; i < s->skills.len; i++) {
-        SkillItem *k = &s->skills[i];
-        ImGui::Bullet();
-        text(concat(&a, "/", k->name));
-        if (k->desc.len) {
-            itemtip("%s", cstr0(&a, k->desc));
+        Str  where = skillwhere(&a, s, v, &s->skills[i]);
+        b32  seen  = 0;
+        for (iz j = 0; !seen && j < i; j++) {
+            seen = skillwhere(&a, s, v, &s->skills[j]) == where;
         }
-        ImGui::SameLine();
-        Str where = k->builtin ? Str("built into Prospero") : showpath(v, k->path);
-        ImGui::TextDisabled("%s%s", cstr0(&a, where),
-                            k->hidden ? ", for you alone: not offered to the agent" : "");
+        if (seen) {
+            continue;
+        }
+        // Its place on a line of its own, as text, not dimmed: dimmed
+        // is a skill for the user alone
+        text(where);
+        ImGui::Indent();
+        b32 first = 1;
+        for (iz j = i; j < s->skills.len; j++) {
+            SkillItem *k = &s->skills[j];
+            if (skillwhere(&a, s, v, k) != where) {
+                continue;
+            }
+            Str name = concat(&a, "/", k->name);
+            if (!first) {
+                ImGui::SameLine();
+                if (ImGui::GetCursorPosX()+ImGui::CalcTextSize(cstr0(&a, name)).x > 560*sc) {
+                    ImGui::NewLine();
+                }
+            }
+            first = 0;
+            Buf tip(&a, 256);
+            print(&tip, k->desc.len ? k->desc : Str("No description"));
+            if (k->hidden) {
+                print(&tip, "\n\nFor you alone: not offered to the agent");
+            }
+            if (k->path.len) {
+                print(&tip, "\n\nShow ");
+                print(&tip, infopath(&a, s, v, k->path));
+                print(&tip, " in Files");
+            }
+            alone |= k->hidden;
+            if (k->hidden) {
+                ImGui::PushStyleColor(ImGuiCol_TextLink, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            }
+            if (k->path.len) {
+                ImGui::PushID((int)j);
+                b32 click = ImGui::TextLink(cstr0(&a, name));
+                ImGui::PopID();
+                itemnamed(g, concat(&a, "skill ", k->name));
+                itemtip("%s", cstr0(&a, finish(&tip)));
+                if (click) {
+                    u64 uid = s->host->kind==GH_REMOTE ? s->host->uid : 0;
+                    navjump(g);
+                    filelinkgo(g, s, uid, k->path, hostwin(s->host), 0, 0, {});
+                    ImGui::CloseCurrentPopup();
+                }
+            } else if (k->hidden) {
+                ImGui::TextDisabled("%s", cstr0(&a, name));
+                itemtip("%s", cstr0(&a, finish(&tip)));
+            } else {
+                text(name);
+                itemtip("%s", cstr0(&a, finish(&tip)));
+            }
+            if (k->hidden) {
+                ImGui::PopStyleColor();
+            }
+        }
+        ImGui::Unindent();
+    }
+    if (alone) {
+        ImGui::TextDisabled("Dimmed: for you alone, not offered to the agent");
     }
 
     // Memory: the project's, its index as the agent knows it
@@ -2769,7 +3305,7 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
         ImGui::TextDisabled("None: memory is for your own sessions in a project, "
                             "while [memory] is on.");
     } else {
-        text(v->memdir);
+        text(homeshow(&a, s->host, v->memdir));
         ImGui::SameLine();
         Str why = s->host->kind==GH_REMOTE
                 ? concat(&a, "The memory is on ", concat(&a, s->host->name,
@@ -2777,7 +3313,8 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
                 : !v->mems.len ? Str("Nothing is saved yet") : Str{};
         ImGui::BeginDisabled(why.len != 0);
         if (iconbutton(ICON_FOLDER "##memreveal")) {
-            guishow(g, join(&a, v->memdir, "MEMORY.md"));
+            Str path = join(&a, v->memdir, "MEMORY.md");
+            guishow(g, a, path);
         }
         ImGui::EndDisabled();
         itemnamed(g, "memory reveal");
@@ -2790,12 +3327,7 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
         }
         for (iz i = 0; i < v->mems.len; i++) {
             ViewMem *m = &v->mems[i];
-            ImGui::Bullet();
-            text(m->name);
-            if (m->desc.len) {
-                ImGui::SameLine();
-                ImGui::TextDisabled("%s", cstr0(&a, m->desc));
-            }
+            bulletnote(m->name, m->desc);
         }
     }
     ImGui::PopTextWrapPos();
@@ -2806,11 +3338,19 @@ static void drawinfo(Gui *g, GuiSession *s, View *v)
 
 // The context gauge: a thin bar of the tokens the context holds, on the
 // scale of the model's window, with a tick where compaction begins, amber
-// from 90% of the way there. Nothing without the numbers.
+// from 90% of the way there. With no window known, a bar has no scale,
+// so the count alone (issue #43); nothing before there is a count.
+static b32 gaugescaled(View *v)
+{
+    return v->tokens>0 && (v->ctx>0 || v->compactat>0);
+}
+
+static char const gaugewidest[] = "999k tokens";
+
 static f32 gaugewidth(Gui *g, View *v)
 {
-    b32 any = v->tokens>0 && (v->ctx>0 || v->compactat>0);
-    return any ? 64*g->scale : 0;
+    return gaugescaled(v) ? 64*g->scale :
+           v->tokens>0    ? ImGui::CalcTextSize(gaugewidest).x : 0;
 }
 
 // The bar itself, bh high from (x, y), w wide: the session bar's, and
@@ -2845,7 +3385,123 @@ static void printwork(Buf *b, i64 ms)
 
 // The info pane's rows of it: the time, the tokens and the rate.
 // Returns whether there were any.
-static b32 workrows(Arena a, View *v)
+// Dollars from microusd, to the cent: under a cent says so.
+static void printusd(Buf *b, i64 microusd)
+{
+    if (microusd>0 && microusd<5000) {
+        print(b, "under $0.01");
+        return;
+    }
+    i64 cents = (microusd + 5000) / 10000;
+    print(b, "$");
+    printgrouped(b, cents/100);
+    putbyte(b, '.');
+    putbyte(b, (u8)('0' + cents%100/10));
+    putbyte(b, (u8)('0' + cents%10));
+}
+
+// What a session spent at the prices known, its subagents' too: for
+// each, the more of what its report said and what its own view says now,
+// for one at work or one that spent after it reported (send_message).
+struct GuiSpend {
+    i64 own;       // microusd, the session's requests
+    i64 kids;      // and its subagents', all the way down
+    i64 copied;    // the history a fork, side chat or import copied
+    i64 unpriced;  // requests with no price known
+    b32 priced;    // any request had a price
+};
+
+static GuiSpend viewcost(Gui *g, Arena scratch, GuiSession *gs, View *v, i32 depth = 0)
+{
+    GuiSpend r = {};
+    r.own      = v->work.usd;
+    r.copied   = v->work.copyusd;
+    r.unpriced = v->work.unpriced;
+    r.priced   = v->work.priced > 0;
+    if (depth > 16) {
+        return r;  // a loop, never a real tree (treeroot's bound)
+    }
+    for (iz i = 0; i < v->kids.len; i++) {
+        ViewKid *k = &v->kids[i];
+        if (k->copied) {
+            r.copied += k->usd;  // the original's subagents
+            continue;
+        }
+        i64 usd = k->usd;
+        i64 unp = k->unpriced;
+        r.priced |= k->reported && k->usd>0;
+        ViewTool t = {};
+        t.child = k->sid;
+        t.host  = k->host;
+        t.call  = k->call;
+        GuiSession *c = taskchild(g, scratch, gs, &t);
+        if (c && c!=gs && c->view) {
+            GuiSpend l = viewcost(g, scratch, c, c->view, depth+1);
+            usd = l.own+l.kids>usd ? l.own+l.kids : usd;
+            unp = l.unpriced>unp ? l.unpriced : unp;
+            r.priced |= l.priced;
+        }
+        r.kids     += usd;
+        r.unpriced += unp;
+    }
+    for (iz i = 0; i < v->msgs.len; i++) {
+        // Subagents at work, which have not reported
+        ViewTool *t = v->msgs[i].tool;
+        if (!t || t->ended || t->name!="task") {
+            continue;
+        }
+        GuiSession *c = taskchild(g, scratch, gs, t);
+        b32 known = 0;
+        for (iz k = 0; c && k<v->kids.len; k++) {
+            known |= v->kids[k].sid == c->sid;
+        }
+        if (c && c!=gs && c->view && !known) {
+            GuiSpend l = viewcost(g, scratch, c, c->view, depth+1);
+            r.kids     += l.own + l.kids;
+            r.unpriced += l.unpriced;
+            r.priced   |= l.priced;
+        }
+    }
+    return r;
+}
+
+// The Cost row's text: the total at list prices, and its parts.
+static Str costtext(Arena *a, View *v, GuiSpend *c)
+{
+    Buf b(a, 256);
+    if (!c->priced && !c->copied) {
+        print(&b, "no price known");
+        if (c->unpriced) {
+            print(&b, " (");
+            printgrouped(&b, c->unpriced);
+            print(&b, c->unpriced==1 ? Str(" request)") : Str(" requests)"));
+        }
+        return finish(&b);
+    }
+    printusd(&b, c->own + c->kids);
+    print(&b, " at list prices");
+    if (c->kids) {
+        print(&b, ": this session ");
+        printusd(&b, c->own);
+        print(&b, ", subagents ");
+        printusd(&b, c->kids);
+    }
+    if (c->copied) {
+        print(&b, "; ");
+        printusd(&b, c->copied);
+        print(&b, v->sideof.len       ? Str(" before the side chat") :
+                  v->importedfrom.len ? Str(" before the import")    :
+                                        Str(" before the fork"));
+    }
+    if (c->unpriced) {
+        print(&b, "; ");
+        printgrouped(&b, c->unpriced);
+        print(&b, c->unpriced==1 ? Str(" request unpriced") : Str(" requests unpriced"));
+    }
+    return finish(&b);
+}
+
+static b32 workrows(Gui *g, Arena a, GuiSession *s, View *v)
 {
     ViewWork *w = &v->work;
     if (!w->requests && worktotal(v)<1000) {
@@ -2898,6 +3554,9 @@ static b32 workrows(Arena a, View *v)
         print(&r, " tok/s, from the first token on");
         inforow("Output", finish(&r));
     }
+
+    GuiSpend c = viewcost(g, a, s, v);
+    inforow("Cost", costtext(&a, v, &c));
     return 1;
 }
 
@@ -2917,23 +3576,40 @@ static void gaugetip(Buf *b, View *v)
     if (v->ctx > 0) {
         print(b, "\nWindow: ");
         printgrouped(b, v->ctx);
+    } else if (v->compactat <= 0) {
+        print(b, "\nWindow: unknown, as the server does not report it, so "
+                 "compaction waits until it refuses a prompt as too long. Set "
+                 "the model's context in Settings to compact ahead of that.");
     }
     print(b, "\nCached in the last request: ");
     printgrouped(b, v->cached);
 }
 
-static void drawgauge(Gui *g, View *v, f32 w)
+static void drawgauge(Gui *g, Arena scratch, View *v, f32 w)
 {
-    Arena       a     = g->frame;
+    Arena       a     = scratch;
     f32         sc    = g->scale;
     f32         h     = ImGui::GetFrameHeight();
     ImVec2      p0    = ImGui::GetCursorScreenPos();
-    f32         bh    = 5*sc;
-    b32         near  = gaugebar(g, ImGui::GetWindowDrawList(), v, p0.x, p0.y + (h - bh)/2,
-                                 w, bh, 2*sc);
+    if (gaugescaled(v)) {
+        f32 bh   = 5*sc;
+        b32 near = gaugebar(g, ImGui::GetWindowDrawList(), v, p0.x, p0.y + (h - bh)/2,
+                            w, bh, 2*sc);
+        g->gaugeshown = 1 + near;
+    } else {
+        Buf b(&a, 32);
+        printcount(&b, v->tokens);
+        print(&b, " tokens");
+        Str    label = finish(&b);
+        ImVec2 ts    = ImGui::CalcTextSize((char *)label.data, (char *)label.data+label.len);
+        ImGui::GetWindowDrawList()->AddText(v2(p0.x + w - ts.x, p0.y + (h - ts.y)/2),
+                                            ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                                            (char *)label.data,
+                                            (char *)label.data+label.len);
+        g->gaugeshown = 3;
+    }
     ImGui::Dummy(v2(w, h));
     itemrect(g, RECT_GAUGE);
-    g->gaugeshown = 1 + near;
     if (ImGui::BeginItemTooltip()) {
         Buf b(&a, 256);
         gaugetip(&b, v);
@@ -2962,6 +3638,7 @@ static Str  sessparent(GuiSession *);
 static Str  sessside(GuiSession *);
 static b32  menuitem(Gui *, Arena, Str label, Str why, char const *key);
 static void whytip(Str);
+static Str  hostwhy(Gui *, GuiSession *, Str cap);
 static void itemnamed(Gui *, Str);
 static b32  planwaits(View *);
 static Str  modewhy(Gui *, GuiSession *, Str mode);
@@ -3008,7 +3685,7 @@ static void drawmodelpick(Gui *g, Arena a, GuiSession *s, View *v)
 
 static b32  cfghas(Gui *, Str, Str);
 static void cfgselect(Gui *, Str, Str);
-static void followlink(Gui *, Str);
+static void followlink(Gui *, Arena, Str, LinkFrom * = 0);
 
 // A list's last item, label: where its choices are set, in Settings,
 // at the section of kind named, else the kind's first section, else a
@@ -3019,11 +3696,13 @@ static void settingsitem(Gui *g, Arena a, Str label, Str kind, Str name)
     if (!menuitem(g, a, label, {}, 0)) {
         return;
     } else if (name.len && cfghas(g, kind, name)) {
+        navjump(g);
         cfgselect(g, kind, name);
         g->cfgshowsel = 1;
         setpane(g, PANE_SETTINGS, 1);
     } else {
-        followlink(g, concat(&a, "settings:", kind));
+        Str link = concat(&a, "settings:", kind);
+        followlink(g, a, link);
     }
 }
 
@@ -3107,6 +3786,84 @@ static b32 drawshellpick(Gui *g, Arena a, GuiSession *s, View *v)
     return 1;
 }
 
+// The session's effort, a list of the levels its model's requests can
+// carry (effort), at any time: the next request carries it. The first
+// is the model's own, its [model] effort if any, else none sent, shown
+// muted while it is the one. Whether it drew: only on hosts whose engine
+// can, once the session's effort record says what there is.
+static b32 draweffortpick(Gui *g, Arena a, GuiSession *s, View *v)
+{
+    if (!hostcap(s->host, "effort") || !v->effset) {
+        if (g->pickeffort == s) {
+            setnote(g, s, "/effort: this host's engine is too old for it", 1);
+            g->pickeffort = 0;
+        }
+        return 0;
+    }
+    Str why = g->enginekind==ENGINE_FAKE ? Str("No engine") :
+              sesswhy(g, s, "effort", 0, 0);
+    if (!why.len && v->effoff.len) {
+        why = concat(&a, "No effort to pick for this model: ", v->effoff);
+    } else if (!why.len && !v->efflevels.len) {
+        why = "No effort to pick for this model";
+    }
+    Str now   = v->effort.len ? v->effort : v->effdflt.len ? v->effdflt : Str("effort");
+    Str label = concat(&a, now, "  \xe2\x96\xbe##effortpick");  // a small down triangle
+    if (why.len) {
+        ImGui::BeginDisabled();
+    }
+    if (!v->effort.len) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetColorU32(ImGuiCol_TextDisabled));
+    }
+    b32 click = ImGui::Button(cstr0(&a, label));
+    if (!v->effort.len) {
+        ImGui::PopStyleColor();
+    }
+    if (why.len) {
+        ImGui::EndDisabled();
+    }
+    itemnamed(g, "effort picker");
+    Str tip = v->effort.len  ? concat(&a, "Effort picked for this session: ", v->effort) :
+              v->effdflt.len ? concat(&a, "Effort: the model's own, as its settings say, ",
+                                      v->effdflt)
+                             : Str("Effort: the model's own default, none sent");
+    whytip(why.len ? why : concat(&a, tip, ". How much the model thinks and writes, "
+                                  "from its next request. Changing it can cost a "
+                                  "prompt cache miss."));
+    if (click || (g->pickeffort==s && !why.len)) {
+        ImGui::OpenPopup("##effortpop");
+    }
+    if (g->pickeffort == s) {
+        if (why.len) {
+            setnote(g, s, concat(&a, "/effort: ", why), 1);
+        }
+        g->pickeffort = 0;
+    }
+    if (ImGui::BeginPopup("##effortpop")) {
+        Str dflt = v->effdflt.len ? concat(&a, concat(&a, "Default (", v->effdflt), ")")
+                                  : Str("Default");
+        if (ImGui::Selectable(cstr0(&a, dflt), !v->effort.len) && v->effort.len) {
+            guieffort(g, s, {});
+        }
+        itemnamed(g, "effort default");
+        itemtip("The model's own: as its settings say ([model] effort), else none "
+                "sent, for the server's default");
+        for (Cut c = {{}, v->efflevels, 1}; c.ok;) {
+            c = cut(c.tail, ' ');
+            if (!c.head.len) {
+                continue;
+            }
+            b32 cur = c.head == v->effort;
+            if (ImGui::Selectable(cstr0(&a, c.head), cur) && !cur) {
+                guieffort(g, s, c.head);
+            }
+            itemnamed(g, concat(&a, "effort ", c.head));
+        }
+        ImGui::EndPopup();
+    }
+    return 1;
+}
+
 // The session's mode, Build, Plan or Bypass, a list of them like the
 // model's and shell's: amber in Plan, where the list also shows the
 // plan, and red in Bypass, which only the user picks, trusted to know
@@ -3164,6 +3921,7 @@ static void drawmodepick(Gui *g, Arena a, GuiSession *s, View *v)
             if (ImGui::Selectable(cstr0(&a, modes[i].name), on) && !on) {
                 guimode(g, s, modes[i].mode);
             }
+            axselected(g, on);
             if (i == 2) {
                 ImGui::PopStyleColor();
             }
@@ -3174,6 +3932,7 @@ static void drawmodepick(Gui *g, Arena a, GuiSession *s, View *v)
         if (v->plan) {
             ImGui::Separator();
             if (ImGui::Selectable("Show the plan")) {
+                navjump(g);
                 setpane(g, PANE_PLAN, 1);
             }
             itemnamed(g, "show the plan");
@@ -3195,7 +3954,7 @@ static b32 drawbranch(Gui *g, Arena *a, GuiSession *s, f32 end, b32 lead)
     if (w->state!=GITW_REPO || !hostcap(s->host, "git")) {
         return 0;
     }
-    Str name = w->detached ? takehead(w->oid, 7) : w->branch;
+    Str name = w->detached ? utf8head(w->oid, 7) : w->branch;
     Buf op(a, 64 + w->op.len);
     if (w->op.len) {
         print(&op, "  ");
@@ -3263,6 +4022,9 @@ static b32 drawbranch(Gui *g, Arena *a, GuiSession *s, f32 end, b32 lead)
         ImGui::EndTooltip();
     }
     if (click) {
+        if (!open) {
+            navjump(g);
+        }
         setpane(g, PANE_CHANGES, !open);
     }
     return 1;
@@ -3282,6 +4044,7 @@ static void drawsesspicks(Gui *g, Arena a, GuiSession *s, View *v)
         // A chip that shows the plan
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
         if (ImGui::Button("Plan mode")) {
+            navjump(g);
             setpane(g, PANE_PLAN, 1);
         }
         ImGui::PopStyleColor();
@@ -3303,6 +4066,9 @@ static void drawsesspicks(Gui *g, Arena a, GuiSession *s, View *v)
     }
     drawmodelpick(g, a, s, v);
     ImGui::SameLine();
+    if (draweffortpick(g, a, s, v)) {
+        ImGui::SameLine();
+    }
     if ((!sessparent(s).len || sessside(s).len) && drawshellpick(g, a, s, v)) {
         ImGui::SameLine();
     }
@@ -3336,6 +4102,7 @@ static void goup(Gui *g, GuiSession *s)
 {
     UpTo u = uptoof(g, s);
     if (u.up.len && !u.far) {
+        navjump(g);
         guiselect(g, u.p ? u.p : addsess(g, s->host, u.up));
     }
 }
@@ -3359,7 +4126,7 @@ static void drawsessbar(Gui *g)
     char const *sl    = ICON_SHELL;      // Shell output
     char const *tl    = ICON_TOOLS;      // Tool output
     char const *rl    = ICON_LIGHTBULB;  // Reasoning
-    f32         rest  = (gw>0 ? gw + gap : 0) + 4*iconw() + 4*gap;
+    f32         rest  = (gw>0 ? gw + gap : 0) + 5*iconw() + 5*gap;
     b32         lead  = 0;  // something on the line before the branch
     f32         right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - rest;
     if (sessparent(s).len || sessside(s).len) {
@@ -3418,14 +4185,14 @@ static void drawsessbar(Gui *g)
     }
     g->gaugeshown = 0;
     if (gw > 0) {
-        drawgauge(g, v, gw);
+        drawgauge(g, a, v, gw);
         ImGui::SameLine();
     }
     if (togglebutton(g, sl, v->foldshell)) {
         setsessionshell(g, s, !v->foldshell);
     }
     itemrect(g, RECT_SHELLBTN);
-    itemtip("Shell output: %s\n\nFold every shell command's output in this session, "
+    itemtip("Shell output: %s\n\nFold every shell command's and grep's output in this session, "
             "or show it again as the settings say (%s)",
             v->foldshell ? "on, all of it folded" : "off, as the settings say",
             shortcutname(g, 2));
@@ -3447,15 +4214,38 @@ static void drawsessbar(Gui *g)
             "fold it again as the settings say (%s)",
             v->showthink ? "on, all of it shown" : "off, as the settings say",
             shortcutname(g, 1));
-    // Info opens a popup, not a toggle: apart from them, filled while open
+    // Apart from the toggles of what the transcript shows: the
+    // Permissions pane, shown and hidden as the branch shows Changes
     ImGui::SameLine(0, 2*gap);
+    Str  why  = hostwhy(g, s, "grants");
+    b32  open = g->panes[PANE_PERMISSIONS];
+    ImGui::BeginDisabled(why.len > 0);
+    b32 click = togglebutton(g, ICON_SHIELD "##perms", open);
+    ImGui::EndDisabled();
+    itemrect(g, RECT_PERMSBTN);
+    itemnamed(g, "permissions");
+    if (why.len) {
+        whytip(why);
+    } else {
+        itemtip("Permissions: what the agent may reach without asking, in this "
+                "session and its subagents");
+    }
+    if (click) {
+        if (!open) {
+            navjump(g);
+        }
+        setpane(g, PANE_PERMISSIONS, !open);
+    }
+    // Info opens a popup, not a toggle, filled while open: last, in the
+    // corner, which the popup opens from
+    ImGui::SameLine();
     if (togglebutton(g, ICON_INFO, ImGui::IsPopupOpen("##sessinfo"))) {
         ImGui::OpenPopup("##sessinfo");
     }
     itemrect(g, RECT_INFOBTN);
     itemtip("Info: the session's model, role and instruction files");
     if (ImGui::BeginPopup("##sessinfo")) {
-        drawinfo(g, s, v);
+        drawinfo(g, a, s, v);
         ImGui::EndPopup();
     }
 }
@@ -3486,11 +4276,8 @@ static void drawcut(Gui *g, GuiSession *s, View *v, Slice<ViewSnap> set)
         ImGui::BeginDisabled(!on);
         for (iz i = 0; i < set.len; i++) {
             ImGui::Indent();
-            ImGui::Bullet();
-            text(showpath(v, set[i].path));
-            ImGui::SameLine();
-            ImGui::TextDisabled(set[i].existed ? "put back as it was"
-                                               : "removed, as it did not exist then");
+            bulletnote(showpath(v, set[i].path), set[i].existed ? Str("put back as it was")
+                                                 : Str("removed, as it did not exist then"));
             ImGui::Unindent();
         }
         ImGui::EndDisabled();
@@ -3547,10 +4334,8 @@ static void drawrewind(Gui *g)
         ImGui::Text("Put back the files changed by write and edit from turn %d on:", g->rewturn);
     }
     for (iz i = 0; i < set.len; i++) {
-        ImGui::Bullet();
-        text(showpath(v, set[i].path));
-        ImGui::SameLine();
-        ImGui::TextDisabled(set[i].existed ? "put back as it was" : "removed, as it did not exist then");
+        bulletnote(showpath(v, set[i].path), set[i].existed ? Str("put back as it was")
+                                             : Str("removed, as it did not exist then"));
     }
     if (!set.len) {
         ImGui::TextDisabled("Nothing is left to rewind there.");
@@ -3589,21 +4374,74 @@ static Marks msgmarks(Gui *g, View *v, i32 msg)
     if (!g->findopen || s->v!=v || !s->hits.len) {
         return r;
     }
-    iz lo = searchfrom(s, msg, 0);
-    iz hi = searchfrom(s, msg+1, 0);
-    r.h   = s->hits.data + lo;
-    r.n   = hi - lo;
-    r.cur = s->cur>=lo && s->cur<hi ? s->cur-lo : -1;
+    return hitmarks(s->hits, s->cur, msg);
+}
+
+static b32 menutip(Gui *, Arena *, Str, Str, Str, char const *);
+
+// A code block of the shown session's transcript that the Run button
+// runs (termrunblock), and why it cannot now, if so.
+struct CodeRun {
+    i32 kind;   // RUN_NONE: no Run
+    Str lang;
+    Str text;
+    Str why;
+    u64 key;    // termrunkey
+};
+
+// Message msg's block as a Run: one of the agent's, committed, in the
+// shown session's transcript, a fenced block whose closing fence came,
+// of a shell's language, in a session that may change (not read-only,
+// archived or in the Trash).
+static CodeRun coderun(Gui *g, View *v, Arena *a, i32 msg, i32 block)
+{
+    CodeRun     r = {};
+    GuiSession *s = g->sess;
+    ViewMsg    *m = &v->msgs[msg];
+    if (!s || s->view!=v || m->role!=VIEW_ASSISTANT || m->prov || m->lines || !m->seq) {
+        return r;
+    } else if (s->readonly || s->trashed || s->gone || sessroot(g, s)->archived) {
+        return r;
+    }
+    Doc *d = msgdoc(v, msg);
+    if (block<0 || block>=d->blocks.len) {
+        return r;
+    }
+    DocBlock *k = &d->blocks[block];
+    if (k->type!=DOC_CODE || !k->fence || !termrunlang(k->lang)) {
+        return r;
+    } else if (blocklines(d, block).end <= lineend(d->src, k->off1)) {
+        return r;  // its fence not closed yet
+    }
+    TermRunBlock b = termrunblock(a, k->lang, copyblock(v, a, msg, block));
+    if (!b.kind) {
+        return r;
+    }
+    r.kind = b.kind;
+    r.lang = trim(k->lang);
+    r.text = b.text;
+    r.key  = termrunkey(s->sid, m->seq, block);
+    r.why  = b.why.len ? b.why : termrunwhy(g, s, b.kind, r.key);
     return r;
+}
+
+// Run's tooltip: where it goes (termruntip), else why it can't.
+static Str coderuntip(Gui *g, Arena *a, CodeRun *cr)
+{
+    if (cr->why.len) {
+        return concat(a, "Can't run it: ", cr->why);
+    }
+    return termruntip(g, a, g->sess, cr->kind, cr->lang, cr->key);
 }
 
 // A code block's Copy button, at its top right while the mouse is over
 // the block, which it overlaps as the headers' toggles overlap the text:
 // the code byte for byte, as selecting the block whole copies it. It
 // shows a check mark for a moment after, until a deadline. With aim, the
-// one the checklist chose is where it can find it.
-static void drawcodecopy(Gui *g, View *v, i32 msg, Placed *pl, ImVec2 origin, f32 top,
-                         b32 dragging, b32 aim)
+// one the checklist chose is where it can find it. Beside it, in the
+// transcript (runs), a block coderun takes has a Run button.
+static void drawcodecopy(Gui *g, Arena scratch, View *v, i32 msg, Placed *pl, ImVec2 origin, f32 top,
+                         b32 dragging, b32 aim, b32 runs)
 {
     BlockLayout *bl = pl->bl;
     Deco        *bg = 0;
@@ -3652,12 +4490,35 @@ static void drawcodecopy(Gui *g, View *v, i32 msg, Placed *pl, ImVec2 origin, f3
     }
     g->copiedshown |= copied;
     if (go) {
-        Arena t = g->frame;
+        Arena t = scratch;
         ImGui::SetClipboardText(cstr0(&t, copyblock(v, &t, msg, pl->block)));
         g->copiedview = v;
         g->copiedmsg  = msg;
         g->copiedblk  = pl->block;
         g->copiedat   = g->sched.now;
+    }
+
+    Arena   t  = scratch;
+    CodeRun cr = runs ? coderun(g, v, &t, msg, pl->block) : CodeRun{};
+    if (!cr.kind) {
+        return;
+    }
+    ImGui::SetCursorScreenPos(v2(z.x - 2*bw - 8*sc, by));
+    ImGui::PushID(pl->block);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, v2(st.FramePadding.x, 0));
+    ImGui::BeginDisabled(cr.why.len > 0);
+    b32 run = ImGui::Button(ICON_PLAY "###run", v2(bw, 0));
+    axname(g, "Run in Terminal");
+    ImGui::EndDisabled();
+    ImGui::PopStyleVar();
+    ImGui::PopID();
+    itemtip("%s", cstr0(&t, coderuntip(g, &t, &cr)));
+    itemnamed(g, "code run");
+    if (aimed) {
+        itemrect(g, RECT_CODERUN);
+    }
+    if (run) {
+        termrun(g, g->sess, cr.lang, cr.text, cr.key);
     }
 }
 
@@ -3678,6 +4539,11 @@ struct TextArea {
     f64    scrolly;
     b32   *dragging; // a selection is being dragged
     f64   *scrollto; // where a drag past an edge scrolls to, -1 if none
+    f32    padx;     // more left margin: a file's line numbers
+    f32    scrollx;  // scrolled right by, unwrapped
+    b32    margin;   // head is a top margin, over the message before's foot
+    LinkFrom *from;  // where its links to files are, else null: nowhere,
+    b32    permsg;   // or (the transcript) each message's own folder
 };
 
 struct TextHit {
@@ -3692,8 +4558,8 @@ struct TextHit {
 // double click a word, a triple click a block, with Shift extending)
 // and a drag extends it, scrolling past an edge toward the mouse,
 // faster the further. Right clicks are the caller's, on the button,
-// which stays the last item.
-static TextHit textmouse(Gui *g, TextArea *ta)
+// which stays the last item, named for the document (assistive tools).
+static TextHit textmouse(Gui *g, TextArea *ta, Str name)
 {
     View       *v     = ta->v;
     f32         sc    = g->scale;
@@ -3705,6 +4571,8 @@ static TextHit textmouse(Gui *g, TextArea *ta)
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##text", v2(ImGui::GetWindowWidth() - st.ScrollbarSize, ta->winh),
                            ImGuiButtonFlags_MouseButtonLeft|ImGuiButtonFlags_MouseButtonRight);
+    axrole(g, AX_GROUP);  // not a control: its text isn't a tool's yet, its menu is
+    axname(g, name);
     ImGuiIO &io = ImGui::GetIO();
     b32 hovered = ImGui::IsItemHovered();
     b32 active  = ImGui::IsItemActive();
@@ -3717,20 +4585,21 @@ static TextHit textmouse(Gui *g, TextArea *ta)
         f32 my = io.MousePos.y;
         my = my<top ? top : my>bot-1 ? bot-1 : my;
         f64 cy = ta->scrolly + (my - wpos.y);
-        i32 i  = viewfind(v, cy);
+        i32 i  = viewfind(v, ta->margin ? cy - ta->head : cy);
         if (i >= 0) {
             ViewMsg   *m  = &v->msgs[i];
             MsgLayout *ml = msglayout(v, i, &g->measure, ta->width, sc);
             f32 ly = (f32)(cy - m->top - ta->head);
             r.at.msg = i;
-            r.at.off = ly<0 || m->collapsed ? 0 :
-                       msghit(&g->measure, msgdoc(v, i), ml, io.MousePos.x - wpos.x - ta->pad, ly);
+            f32 lx = io.MousePos.x - wpos.x - ta->pad - ta->padx + ta->scrollx;
+            r.at.off = ly<0 || m->collapsed ? 0 : msghit(&g->measure, msgdoc(v, i), ml, lx, ly);
             if (ly > m->h) r.at.off = (i32)m->text.len;
             r.hit  = 1;
             r.body = ly>=0 && ly<=m->h && !m->collapsed;
         }
     }
 
+    // a11y: the mouse's selection, at the place under it
     if (r.hit && ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         i32 clicks = ImGui::GetMouseClickedCount(ImGuiMouseButton_Left);
         if (io.KeyShift && v->sel.active) {
@@ -3753,19 +4622,44 @@ static TextHit textmouse(Gui *g, TextArea *ta)
                 *ta->scrollto = ta->scrolly + step;
                 if (*ta->scrollto < 0) *ta->scrollto = 0;
             }
+            // And sideways, past the text's left edge or the right
+            f32 mx    = io.MousePos.x;
+            f32 left  = wpos.x + ta->pad + ta->padx;
+            f32 right = wpos.x + ImGui::GetWindowWidth() - st.ScrollbarSize;
+            f32 dx    = mx<left ? mx-left : mx>right ? mx-right : 0;
+            if (dx!=0 && ImGui::GetScrollMaxX()>0) {
+                f32 step = dx * 0.5f;
+                step = step<-60*sc ? -60*sc : step>60*sc ? 60*sc : step;
+                ImGui::SetScrollX(ImGui::GetScrollX() + step);
+            }
         }
     }
     return r;
 }
 
-// The text's context menu, if it opened on the last item: Copy and Copy
-// as Markdown, which the caller may follow with items of its own before
-// endtextmenu. With copyrect not negative, Copy is that RECT_*.
-static b32 begintextmenu(Gui *g, View *v, i32 copyrect)
+// Links to files (files.cpp)
+static LinkFrom filelinkfrom(GuiSession *, Str);
+static Str  termcwd(GuiSession *);
+static Str  filelinktip(Gui *, Arena *, Str, Dest *, LinkFrom *);
+static void filelinkopen(Gui *, Arena *, Dest *, LinkFrom *);
+static void filelinkmark(Gui *, Arena, Str, LinkFrom *);
+static Str  codelinkat(Gui *, Arena, View *, TextHit, LinkFrom *);
+static void codelinkhostend(Gui *, u64);
+static void filelinkitems(Gui *, Arena);
+
+// The text's context menu, if it opened on the last item, or asked
+// opens it: Copy and Copy as Markdown, which the caller may follow with
+// items of its own before endtextmenu. With copyrect not negative, Copy
+// is that RECT_*.
+static b32 begintextmenu(Gui *g, Arena scratch, View *v, i32 copyrect, b32 asked = 0)
 {
-    if (!ImGui::BeginPopupContextItem("##textmenu")) {
+    if (uirclicked(g) || asked) {
+        ImGui::OpenPopup("##textmenu");
+    }
+    if (!ImGui::BeginPopup("##textmenu")) {
         return 0;
     }
+    filelinkitems(g, scratch);
     b32 any  = !selempty(&v->sel);
     b32 copy = ImGui::MenuItem("Copy", g->mac ? "Cmd+C" : "Ctrl+C", false, any);
     itemnamed(g, "text copy");
@@ -3773,10 +4667,10 @@ static b32 begintextmenu(Gui *g, View *v, i32 copyrect)
         itemrect(g, copyrect);
     }
     if (copy) {
-        copyout(g, v, COPY_TEXT);
+        copyout(g, scratch, v, COPY_TEXT);
     }
     if (ImGui::MenuItem("Copy as Markdown", 0, false, any)) {
-        copyout(g, v, COPY_MARKDOWN);
+        copyout(g, scratch, v, COPY_MARKDOWN);
     }
     itemnamed(g, "text copy markdown");
     return 1;
@@ -3793,25 +4687,27 @@ static void endtextmenu(Gui *g, View *v)
 }
 
 // The selection's keys, while the window around the text has focus.
-static void textkeys(Gui *g, View *v)
+static void textkeys(Gui *g, Arena scratch, View *v)
 {
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
         if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_A)) {
             selall(v);
         }
         if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_C)) {
-            copyout(g, v, COPY_TEXT);
+            copyout(g, scratch, v, COPY_TEXT);
         }
         if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_C)) {
-            copyout(g, v, COPY_MARKDOWN);
+            copyout(g, scratch, v, COPY_MARKDOWN);
         }
     }
 }
 
 // A message's text, laid out in ml, from origin: its blocks within the
 // window's [top, bot], with the selection and its find hits, then its
-// code blocks' Copy buttons.
-static void drawmsgtext(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp, TextArea *ta,
+// code blocks' Copy buttons. A chunk of a file's lines has hundreds of
+// blocks, so the first on screen is found by its bottom, which grows
+// block by block, and none past the window's bottom is looked at.
+static void drawmsgtext(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp, TextArea *ta,
                         i32 i, MsgLayout *ml, ImVec2 origin, Range sel, Marks *mk,
                         f32 alpha, b32 aim)
 {
@@ -3819,12 +4715,36 @@ static void drawmsgtext(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp, TextArea
     Doc  *d   = msgdoc(v, i);
     f32   top = ta->wpos.y;
     f32   bot = ta->wpos.y + ta->winh;
-    for (iz k = 0; k < ml->blocks.len; k++) {
-        Placed *pl = &ml->blocks[k];
-        if (origin.y+pl->y > bot || origin.y+pl->y+pl->bl->h < top) {
-            continue;
+    iz    k0  = 0;
+    for (iz hi = ml->blocks.len; k0 < hi;) {
+        iz      mid = k0 + (hi - k0)/2;
+        Placed *pl  = &ml->blocks[mid];
+        if (origin.y+pl->y+pl->bl->h < top) {
+            k0 = mid + 1;
+        } else {
+            hi = mid;
         }
-        drawblock(g, dl, sp, d, i, pl, origin, sel, mk, top, bot, alpha);
+    }
+    LinkFrom  own  = {};
+    LinkFrom *from = 0;
+    if (d->cands.len && !v->msgs[i].prov) {
+        // Inline code that may name a file, once committed
+        if (ta->permsg) {
+            own  = filelinkfrom(g->sess, msgcwd(v, i));
+            from = &own;
+        } else {
+            from = ta->from;
+        }
+    }
+    for (iz k = k0; k < ml->blocks.len; k++) {
+        Placed *pl = &ml->blocks[k];
+        if (origin.y+pl->y > bot) {
+            break;
+        }
+        drawblock(g, scratch, dl, sp, d, i, pl, origin, sel, mk, top, bot, alpha, from);
+    }
+    if (v->msgs[i].lines) {
+        return;  // no code blocks, no Copy buttons
     }
     ImGui::PushID(i);
     for (iz k = 0; k < ml->blocks.len; k++) {
@@ -3833,9 +4753,50 @@ static void drawmsgtext(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp, TextArea
                 origin.y+pl->y+pl->bl->h < top) {
             continue;
         }
-        drawcodecopy(g, v, i, pl, origin, top, *ta->dragging, aim);
+        drawcodecopy(g, scratch, v, i, pl, origin, top, *ta->dragging, aim, ta->permsg);
     }
     ImGui::PopID();
+}
+
+// A message's tail: its last lines, in the window of height h under its
+// header at at, the whole of it laid out (ml) and drawn up from the
+// window's bottom, clipped to it. No selection, find hits or buttons,
+// as a folded message has none. What is cut off at the top fades into
+// the background (bg). Returns the window's height as drawn.
+static f32 drawtail(Gui *g, Arena scratch, ImDrawList *dl, ImDrawListSplitter *sp,
+                    TextArea *ta, i32 i, MsgLayout *ml, ImVec2 at, f32 h, u32 bg, f32 alpha)
+{
+    f32 top = ta->wpos.y;
+    f32 bot = ta->wpos.y + ta->winh;
+    f32 c0  = at.y>top ? at.y : top;
+    f32 c1  = at.y+h<bot ? at.y+h : bot;
+    if (c1 <= c0) {
+        return 0;
+    }
+    Doc   *d      = msgdoc(ta->v, i);
+    ImVec2 origin = v2(at.x, at.y + h - ml->h);
+    Range  none   = {};
+    Marks  mk     = {};
+    f32    right  = at.x + ta->width;
+    dl->PushClipRect(v2(ta->wpos.x, c0), v2(right + ta->pad, c1), true);
+    for (iz k = 0; k < ml->blocks.len; k++) {
+        Placed *pl = &ml->blocks[k];
+        f32     y  = origin.y + pl->y;
+        if (y > c1) {
+            break;
+        } else if (y+pl->bl->h >= c0) {
+            drawblock(g, scratch, dl, sp, d, i, pl, origin, none, &mk, c0, c1, alpha, 0);
+        }
+    }
+    sp->SetCurrentChannel(dl, CH_TEXT);
+    if (ml->h > h) {
+        f32 fh = (h<ta->v->peekh ? h : ta->v->peekh)/3;  // a waiting fold may be taller
+        u32 c  = bg | IM_COL32_A_MASK;
+        u32 cz = bg & ~IM_COL32_A_MASK;
+        dl->AddRectFilledMultiColor(v2(at.x, at.y), v2(right, at.y + fh), c, c, cz, cz);
+    }
+    dl->PopClipRect();
+    return h;
 }
 
 // Links in a view's text (help.cpp's helpdest says where each goes):
@@ -3844,8 +4805,9 @@ static void drawmsgtext(Gui *g, ImDrawList *dl, ImDrawListSplitter *sp, TextArea
 
 static void helppick(Gui *, i32);
 
-// Where a link goes, in the window's words.
-static Str linktip(Arena *a, Str link)
+// Where a link goes, in the window's words: a file's from where the
+// link is (from, null for nowhere).
+static Str linktip(Gui *g, Arena *a, Str link, LinkFrom *from)
 {
     Dest d = helpdest(a, link);
     switch (d.kind) {
@@ -3882,26 +4844,31 @@ static Str linktip(Arena *a, Str link)
                                      (iz)__builtin_strlen(panenames[d.pane])});
     case DEST_WEB:
         return link;
+    case DEST_FILE:
+        return filelinktip(g, a, link, &d, from);
     }
     return concat(a, link, " (Prospero does not open this link)");
 }
 
 // Go where a link goes. A settings: link waits in cfglink for the
 // configuration (drawsettings), a section of Help for its page's layout
-// (drawdoc). Under the checklist, a web link is only noted.
-static void followlink(Gui *g, Str link)
+// (drawdoc). Under the checklist, a web link is only noted. A file's
+// opens in Files, from where the link is (from, null for nowhere).
+static void followlink(Gui *g, Arena scratch, Str link, LinkFrom *from)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     Dest  d = helpdest(&a, link);
     switch (d.kind) {
     case DEST_HELP:
         if (d.page >= 0) {
+            navjump(g);
             helppick(g, d.page);
             g->helpsect = d.section.len ? clone(&g->perm, d.section) : Str{};
             setpane(g, PANE_HELP, 1);
         }
         break;
     case DEST_SETTINGS:
+        navjump(g);
         d.cfgkind = clone(&g->perm, d.cfgkind);
         d.cfgname = clone(&g->perm, d.cfgname);
         d.cfgkey  = clone(&g->perm, d.cfgkey);
@@ -3914,6 +4881,7 @@ static void followlink(Gui *g, Str link)
         break;
     case DEST_VIEW:
         if (d.pane >= 0) {
+            navjump(g);
             setpane(g, d.pane, 1);
         }
         break;
@@ -3924,27 +4892,56 @@ static void followlink(Gui *g, Str link)
             os_guiopenurl(g->os, a, link);
         }
         break;
+    case DEST_FILE:
+        filelinkopen(g, &a, &d, from);
+        break;
     }
     scheddirty(&g->sched);
+}
+
+// A link's tooltip, tip, shown now and, under the checklist, kept. The
+// arena is the one tip was made in, past it.
+static void linktipnow(Gui *g, Arena *a, Str tip)
+{
+    tipnow("%s", cstr0(a, tip));
+    if (g->drive) {
+        iz n = tip.len<countof(g->linktipped) ? tip.len : countof(g->linktipped);
+        copybytes(g->linktipped, tip.data, n);
+        g->linktippedlen = (i32)n;
+    }
 }
 
 // The link under the mouse in a view's text, right after textmouse made
 // its item: the hand cursor and the link's tooltip over it. Returns a
 // link to follow, let go of in the message and at the link it was
-// pressed on (press, a hash, and pressmsg keep which).
-static Str textlink(Gui *g, View *v, TextHit hit, u64 *press, i32 *pressmsg)
+// pressed on (press, a hash, and pressmsg keep which). A link to a
+// file is from where from says; right-clicked, the text's menu, opened
+// as the button is let go of, is for it (filelinkitems).
+static Str textlink(Gui *g, Arena scratch, View *v, TextHit hit, u64 *press, i32 *pressmsg, LinkFrom *from)
 {
-    Arena a    = g->frame;
+    Arena a    = scratch;
     Str   link = {};
     if (hit.hit && hit.body && ImGui::IsItemHovered()) {
         link = doclinkat(msgdoc(v, hit.at.msg), hit.at.off);
+        link = link.len ? link : codelinkat(g, a, v, hit, from);
     }
     if (link.len) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            tipnow("%s", cstr0(&a, linktip(&a, link)));
+            linktipnow(g, &a, linktip(g, &a, link, from));
         }
     }
+    // The release that opens the text's menu, even over a menu open
+    // already (which the press closed): what it is over is the menu's.
+    // a11y: a menu a tool opens is over no link, and has no file's items
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+            ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup)) {
+        Str at = hit.hit && hit.body ? doclinkat(msgdoc(v, hit.at.msg), hit.at.off) : Str{};
+        at = at.len ? at : codelinkat(g, a, v, hit, from);
+        filelinkmark(g, a, at, from);
+    }
+    // a11y: links are spans of the text, not items, until its text is a
+    // tool's: each would need its runs' rectangles, which only drawing has
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         b32 on = link.len && !ImGui::GetIO().KeyShift &&
                  ImGui::GetMouseClickedCount(ImGuiMouseButton_Left)==1;
@@ -3954,10 +4951,55 @@ static Str textlink(Gui *g, View *v, TextHit hit, u64 *press, i32 *pressmsg)
     Str r = {};
     if (*press && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         b32 same = link.len && (hash(link)|1)==*press && hit.at.msg==*pressmsg;
-        r = same && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left) ? link : Str{};
+        // Kept, as a code link is in this scratch, which the caller's
+        // scratch, given to followlink, would write over
+        r = same && !ImGui::IsMouseDragPastThreshold(ImGuiMouseButton_Left)
+          ? clone(&g->perm, link) : Str{};
         *press = 0;
     }
     return r;
+}
+
+// A tool row's file (toolfileref), its summary drawn along the header
+// from x0 to x1 (the header from top, h high; its text at y, size
+// high), made a link as one in the text is, from the folder the
+// session worked in then: the hand and an underline over it, its
+// tooltip, and a click opens it in Files. The rest of the header still
+// folds the row.
+static void toolpathlink(Gui *g, View *v, i32 i, f32 x0, f32 x1, f32 top, f32 h,
+                         f32 y, f32 size)
+{
+    Arena     a = g->frame;
+    ViewTool *t = v->msgs[i].tool;
+    ImGui::SetCursorScreenPos(v2(x0, top));
+    b32 go = ImGui::InvisibleButton("##path", v2(x1 - x0, h));
+    axname(g, concat(&a, "Open ", t->file.path));
+    if (g->drive) {
+        Buf b(&a, 32);
+        print(&b, "toolpath ");
+        print(&b, (i64)i);
+        itemnamed(g, finish(&b));
+        itemrect(g, RECT_TOOLPATH);
+        g->toolpathmsg = i;
+    }
+    LinkFrom from = filelinkfrom(g->sess, msgcwd(v, i));
+    Dest     d    = {};
+    d.kind = DEST_FILE;
+    d.file = t->file;
+    if (ImGui::IsItemHovered()) {
+        ImFont *font = stylefont(&g->fonts, STYLE_CODE);
+        f32     base = y + font->GetFontBaked(size)->Ascent + 1;
+        u32     col  = fade(g->pal->summary, v->msgs[i].faded ? 0.5f : 1);
+        ImGui::GetWindowDrawList()->AddLine(v2(x0, base), v2(x1, base), col, 1);
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            linktipnow(g, &a, filelinktip(g, &a, t->file.path, &d, &from));
+        }
+    }
+    if (go) {
+        filelinkopen(g, &a, &d, &from);
+        scheddirty(&g->sched);
+    }
 }
 
 // The text of a document's block, as shown.
@@ -3970,15 +5012,374 @@ static Str blocktext(Arena *a, Doc *d, DocBlock *b)
     return finish(&t);
 }
 
+// A file's lines (DocLines; files.cpp) in a child window, as drawdoc's
+// documents, but laid out a screen at a time around what is shown, in
+// the code font: numbered in a gutter on the left, the cited lines
+// banded, scrolled to them once (centered if they fit, else from a
+// third of the way down, and sideways to a column of the first if one
+// is asked for), or to where the view was, and wrapped at the
+// pane's width or else at FILES_COLS columns, scrolled sideways. Find
+// hits (dl->find) are marked, and one revealed is scrolled to only if
+// it is out of view, or under the bar covering the view's top. Until
+// the pane has settled its size (its first frame, a layout applied, a
+// height that changed) a jump or a restore is made again each frame,
+// and not reported done, nor the place recorded.
+static f32 linesy(View *v, Gui *g, f32 width, f32 pad, i32 line)
+{
+    i32 ci = line / FILES_CHUNK;
+    if (ci >= v->msgs.len) {
+        return 0;
+    }
+    MsgLayout *ml = msglayout(v, ci, &g->measure, width, g->scale);
+    i32        k  = line % FILES_CHUNK;
+    k = k<(i32)ml->blocks.len ? k : (i32)ml->blocks.len-1;
+    return (f32)v->msgs[ci].top + pad + (k>=0 ? ml->blocks[k].y : 0);
+}
+
+static f32 linesh(View *v, Gui *g, f32 width, i32 line)
+{
+    i32 ci = line / FILES_CHUNK;
+    if (ci >= v->msgs.len) {
+        return 0;
+    }
+    MsgLayout *ml = msglayout(v, ci, &g->measure, width, g->scale);
+    i32        k  = line % FILES_CHUNK;
+    return k<ml->blocks.len ? ml->blocks[k].bl->h : 0;
+}
+
+// Lay out the chunks from y0 to y1, then the tops again.
+static f64 lineslay(View *v, Gui *g, f32 width, f32 charw, f32 lineh, f64 y0, f64 y1)
+{
+    i32 i = viewfind(v, y0<0 ? 0 : y0);
+    for (; i>=0 && i<v->msgs.len && v->msgs[i].top<=y1; i++) {
+        msglayout(v, i, &g->measure, width, g->scale);
+    }
+    return viewtops(v, width, charw, lineh);
+}
+
+static Str drawlines(Gui *g, Arena scratch, DocView *d, char const *id, Str name, DocLines *dl)
+{
+    View       *v     = d->v;
+    f32         sc    = g->scale;
+    ImGuiStyle &st    = ImGui::GetStyle();
+    ImVec2      avail = ImGui::GetContentRegionAvail();
+    f32         pad   = 4*sc;
+    Palette    *pal   = g->pal;
+    FontMetrics fm    = fontmetrics(&g->fonts, STYLE_CODE);
+    f32         adv   = fontadvance(&g->fonts, STYLE_CODE, 'n');
+    v->extra = 0;
+    v->gap   = 0;
+
+    i32 digits = 1;
+    for (i32 n = dl->lines; n >= 10; n /= 10) {
+        digits++;
+    }
+    f32 gutter = (f32)(digits + 2)*adv;
+    f32 width  = 0;
+    if (dl->wrap) {
+        width = (f32)(i32)(avail.x - st.ScrollbarSize - 2*pad - gutter);
+        width = width<50*sc ? 50*sc : width;
+    } else {
+        width = ((f32)FILES_COLS + 0.5f)*adv;  // perline exactly FILES_COLS
+    }
+    f32 winh    = avail.y;
+    b32 pending = ImGui::IsWindowAppearing() || g->layoutpending || g->layoutnow ||
+                  winh!=dl->lasth;
+    dl->lasth    = winh;
+    dl->jumped   = 0;
+    dl->restored = 0;
+    dl->recorded = 0;
+
+    // A new width keeps the line at the top there
+    f64 want  = -1;
+    f32 wantx = -1;
+    f64 cur   = d->win ? d->win->Scroll.y : 0;
+    if (width != v->lastw) {
+        Anchor an = {-1, -1, 0};
+        if (v->lastw>0 && d->win) {
+            an = viewanchor(v, &g->measure, v->lastw, sc, pad, cur);
+        }
+        v->lastw     = width;
+        v->topsdirty = 1;
+        viewtops(v, width, adv, fm.lineh);
+        if (an.msg >= 0) {
+            msglayout(v, an.msg, &g->measure, width, sc);
+            viewtops(v, width, adv, fm.lineh);
+            want = anchory(v, an, &g->measure, width, sc, pad);
+        }
+    }
+    viewtops(v, width, adv, fm.lineh);
+
+    // Unwrapped, as wide as the widest line, as far as drawn, and so a
+    // horizontal scrollbar, which the height shown is less
+    f32 textw = (f32)(dl->cols<FILES_COLS ? dl->cols : FILES_COLS)*adv + adv;
+    textw = dl->seenw>textw ? dl->seenw : textw;
+    f32 contw = dl->wrap ? 0 : gutter + 2*pad + textw;
+    ImGuiWindowFlags wf = ImGuiWindowFlags_AlwaysVerticalScrollbar;
+    if (!dl->wrap && contw>avail.x-st.ScrollbarSize) {
+        wf |= ImGuiWindowFlags_AlwaysHorizontalScrollbar;
+    }
+    f32 vish = winh - (wf&ImGuiWindowFlags_AlwaysHorizontalScrollbar ? st.ScrollbarSize : 0);
+
+    if (dl->jump0>0 && v->msgs.len) {
+        i32 l0 = dl->jump0 - 1;
+        i32 l1 = (dl->jump1>=dl->jump0 ? dl->jump1 : dl->jump0) - 1;
+        f64 y0 = linesy(v, g, width, pad, l0);
+        lineslay(v, g, width, adv, fm.lineh, y0-winh, y0);
+        // A column on the first line (Go to line's N:C): its row, laid
+        // out, and its x
+        i32    k   = l0 / FILES_CHUNK;
+        b32    col = dl->jumpcol>0 && k<v->msgs.len;
+        MsgRow cr  = {};
+        if (col) {
+            Str        ch = v->msgs[k].text;
+            i32        lo = filelineoff(ch, l0 % FILES_CHUNK);
+            i32        at = lo + filecolbyte(cuthead(ch, lo), dl->jumpcol);
+            MsgLayout *ml = msglayout(v, k, &g->measure, width, sc);
+            viewtops(v, width, adv, fm.lineh);
+            cr = msgrowat(&g->measure, msgdoc(v, k), ml, at);
+        }
+        y0 = linesy(v, g, width, pad, l0);
+        f64 y1 = linesy(v, g, width, pad, l1) + linesh(v, g, width, l1);
+        y0 = linesy(v, g, width, pad, l0);  // tops as laid out
+        // Centered if they fit, else from a third of the way down: the
+        // first line, or the column's row
+        f64 yc = col ? v->msgs[k].top + pad + cr.y : y0;
+        want  = y1-y0 <= vish-2*pad ? (y0+y1)/2 - vish/2 : yc - vish/3;
+        want  = want<0 ? 0 : want;  // near the top: the top, not "stay put"
+        wantx = 0;
+        if (col && !dl->wrap) {
+            f32 vw = avail.x - st.ScrollbarSize - pad - gutter;
+            wantx = cr.x+adv <= vw ? 0 : cr.x - vw/3;
+        }
+        dl->jumped = !pending;
+    } else if (dl->reveal.len>0 && dl->reveal.msg<v->msgs.len) {
+        // The hit's first and last bytes, the last maybe in a later chunk
+        FindHit h  = dl->reveal;
+        i32     k0 = h.msg, o0 = h.off;
+        i32     k1 = h.msg, o1 = h.off + h.len - 1;
+        for (; k1+1<v->msgs.len && o1>=(i32)v->msgs[k1].text.len; k1++) {
+            o1 -= (i32)v->msgs[k1].text.len;
+        }
+        f64 ya = linesy(v, g, width, pad, v->msgs[k0].line0 - 1);
+        lineslay(v, g, width, adv, fm.lineh, ya-winh, ya+winh);
+        MsgLayout *ml0 = msglayout(v, k0, &g->measure, width, sc);
+        MsgLayout *ml1 = msglayout(v, k1, &g->measure, width, sc);
+        viewtops(v, width, adv, fm.lineh);
+        MsgRow r0 = msgrowat(&g->measure, msgdoc(v, k0), ml0, o0);
+        MsgRow r1 = msgrowat(&g->measure, msgdoc(v, k1), ml1, o1);
+        f64    y0 = v->msgs[k0].top + pad + r0.y;
+        f64    y1 = v->msgs[k1].top + pad + r1.y + r1.h;
+        f32    x0 = r0.x<r1.x ? r0.x : r1.x;
+        f32    x1 = (r0.x>r1.x ? r0.x : r1.x) + adv;
+        f32    cx = d->win ? d->win->Scroll.x : 0;
+        f32    vw = avail.x - st.ScrollbarSize - pad - gutter;
+        f32    up = dl->covered;
+        if (y0<cur+up || y1>cur+vish) {
+            want = y1-y0 <= vish-up ? (y0+y1)/2 - (up+vish)/2 : y0 - up - (vish-up)/3;
+            want = want<0 ? 0 : want;  // the first lines stay under the bar
+        }
+        if (!dl->wrap && (x0<cx || x1>cx+vw)) {
+            wantx = x1<=vw ? 0 : x0 - vw/3;
+        }
+        dl->jumped = !pending;
+    } else if (dl->restore && v->msgs.len) {
+        i32 line = dl->top<0 ? 0 : dl->top>=dl->lines ? dl->lines-1 : dl->top;
+        f64 y    = linesy(v, g, width, pad, line);
+        lineslay(v, g, width, adv, fm.lineh, y-winh, y);
+        want  = linesy(v, g, width, pad, line) + dl->dy;
+        wantx = dl->wrap ? 0 : dl->scrollx;
+        dl->restored = !pending;
+    }
+
+    // What is shown, and a screen each way, laid out, the top kept on
+    // the line it is on as heights above it settle
+    f64 at = want>=0 ? want : cur;
+    at = at<0 ? 0 : at;
+    Anchor an = viewanchor(v, &g->measure, width, sc, pad, at);
+    lineslay(v, g, width, adv, fm.lineh, at-winh, at+2*winh);
+    if (an.msg >= 0) {
+        f64 y = anchory(v, an, &g->measure, width, sc, pad);
+        if (y != at) {
+            want = y;
+        }
+    }
+    f64 total = viewtops(v, width, adv, fm.lineh);
+    f64 most  = total + 2*pad - vish;
+    most = most<0 ? 0 : most;
+    want = want<0 ? -1 : want>most ? most : want;
+    if (pending) {
+        scheddirty(&g->sched);
+    }
+
+    ImGui::SetNextWindowContentSize(v2(contw, (f32)total + 2*pad));
+    if (want>=0 || wantx>=0) {
+        ImGui::SetNextWindowScroll(v2(wantx, want>=0 ? (f32)want : -1));
+    }
+    if (d->scrollto >= 0) {
+        ImGui::SetNextWindowScroll(v2(-1, (f32)d->scrollto));
+        d->scrollto = -1;
+    }
+    ImGui::BeginChild(id, v2(0, 0), 0, wf);
+    d->win = ImGui::GetCurrentWindow();
+    ImVec2 wpos = ImGui::GetWindowPos();
+    f32    wh   = ImGui::GetWindowHeight() - (wf&ImGuiWindowFlags_AlwaysHorizontalScrollbar
+                                              ? st.ScrollbarSize : 0);
+    f32    ww   = ImGui::GetWindowWidth() - st.ScrollbarSize;
+    f32    sx   = dl->wrap ? 0 : ImGui::GetScrollX();
+    TextArea ta = {v, wpos, wh, width, pad, pad, ImGui::GetScrollY(), &d->dragging,
+                   &d->scrollto, gutter, sx, 1, 0, 0};
+    TextHit hit  = textmouse(g, &ta, name);
+    Str     link = textlink(g, scratch, v, hit, &d->press, &d->pressmsg, &d->from);
+    if (begintextmenu(g, scratch, v, -1)) {
+        endtextmenu(g, v);
+    }
+
+    ImDrawList         *dr   = ImGui::GetWindowDrawList();
+    ImDrawListSplitter *sp   = &g->splitter;
+    Range               sel  = selrange(&v->sel);
+    b32                 band = dl->band0>0 && poseq(sel.beg, sel.end);
+    b32                 drew = 0;
+    b32                 carried = 0;
+    f32                 ox   = wpos.x + pad + gutter - sx;
+    f32                 seen = dl->seenw;
+    Arena               a    = scratch;
+    ImFont             *font = stylefont(&g->fonts, STYLE_CODE);
+    f32                 size = stylesize(&g->fonts, STYLE_CODE);
+    sp->Split(dr, CH_COUNT);
+    dr->PushClipRect(v2(wpos.x + pad + gutter - adv/2, wpos.y), v2(wpos.x + ww, wpos.y + wh), 1);
+    i32 first = viewfind(v, ta.scrolly - pad);  // the last line above, its foot in view
+    for (i32 i = first; i>=0 && i<v->msgs.len; i++) {
+        ViewMsg *m = &v->msgs[i];
+        f32      y = wpos.y + (f32)(m->top - ta.scrolly) + pad;
+        if (y > wpos.y+wh) {
+            break;
+        }
+        MsgLayout *ml = msglayout(v, i, &g->measure, width, sc);
+        Marks      mk = {0, 0, -1};
+        if (dl->find && dl->find->text.data==v->body.data) {
+            b32 carry = 0;
+            mk = filemarks(&a, dl->find, i, m->text.data - v->body.data, &carry);
+            carried |= carry;
+        }
+        drawmsgtext(g, a, dr, sp, &ta, i, ml, v2(ox, y), sel, &mk, 1, 0);
+        for (iz k = 0; k < ml->blocks.len; k++) {
+            Placed *pl = &ml->blocks[k];
+            f32     ly = y + pl->y;
+            if (ly > wpos.y+wh) {
+                break;
+            } else if (ly+pl->bl->h < wpos.y) {
+                continue;
+            }
+            for (iz li = 0; li < pl->bl->lines.len; li++) {
+                Line *l = &pl->bl->lines[li];
+                if (l->nrun) {
+                    Run *r = &pl->bl->runs[l->run0 + l->nrun - 1];
+                    seen = r->x+r->w>seen ? r->x+r->w : seen;
+                }
+            }
+            i32 n = m->line0 + (i32)k;
+            if (band && n>=dl->band0 && n<=dl->band1) {
+                sp->SetCurrentChannel(dr, CH_BG);
+                dr->PushClipRect(v2(wpos.x, wpos.y), v2(wpos.x + ww, wpos.y + wh), 0);
+                dr->AddRectFilled(v2(wpos.x, ly), v2(wpos.x + ww, ly + pl->bl->h),
+                                  fade(pal->codetext, 0.08f));
+                dr->PopClipRect();
+                drew = 1;
+            }
+        }
+    }
+    dr->PopClipRect();
+
+    // The line numbers, right-aligned in the gutter, on the band brighter
+    sp->SetCurrentChannel(dr, CH_TEXT);
+    for (i32 i = first; i>=0 && i<v->msgs.len; i++) {
+        ViewMsg *m = &v->msgs[i];
+        f32      y = wpos.y + (f32)(m->top - ta.scrolly) + pad;
+        if (y > wpos.y+wh) {
+            break;
+        }
+        MsgLayout *ml = msglayout(v, i, &g->measure, width, sc);
+        for (iz k = 0; k < ml->blocks.len; k++) {
+            Placed *pl = &ml->blocks[k];
+            f32     ly = y + pl->y;
+            if (ly > wpos.y+wh) {
+                break;
+            } else if (ly+pl->bl->h<wpos.y || !pl->bl->lines.len) {
+                continue;
+            }
+            i32 n  = m->line0 + (i32)k;
+            Buf b(&a, 16);
+            print(&b, (i64)n);
+            Str num = finish(&b);
+            Line *l  = &pl->bl->lines[0];
+            f32   nx = wpos.x + pad + (f32)(digits - num.len)*adv;
+            ImFontBaked *bk = stylebaked(&g->fonts, STYLE_CODE);
+            b32 on = band && n>=dl->band0 && n<=dl->band1;
+            dr->AddText(font, size, v2(nx, ly + l->base - bk->Ascent),
+                        on ? pal->codetext : pal->paneldim, num.cdata, num.cdata+num.len);
+        }
+    }
+    sp->Merge(dr);
+    dl->seenw = seen;
+
+    // Where the view is, by its top line
+    f32 sy = ImGui::GetScrollY();
+    if (!pending && want<0 && v->msgs.len) {
+        f64 y  = sy - pad;
+        i32 ci = viewfind(v, y<0 ? 0 : y);
+        if (ci >= 0) {
+            ViewMsg   *m  = &v->msgs[ci];
+            MsgLayout *ml = msglayout(v, ci, &g->measure, width, sc);
+            f32        ry = (f32)(y - m->top);
+            iz         lo = 0, hi = ml->blocks.len;
+            while (hi-lo > 1) {
+                iz mid = lo + (hi - lo)/2;
+                if (ml->blocks[mid].y <= ry) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            dl->top      = m->line0 - 1 + (i32)lo;
+            dl->dy       = sy - linesy(v, g, width, pad, dl->top);
+            dl->scrollx  = sx;
+            dl->recorded = 1;
+        }
+    }
+
+    FileShown *fs = &g->fshown;
+    fs->v       = v;
+    fs->wpos    = wpos;
+    fs->winh    = wh;
+    fs->pad     = pad;
+    fs->gutter  = gutter;
+    fs->scrolly = sy;
+    fs->scrollx = sx;
+    fs->width   = width;
+    fs->hbar    = ImGui::GetScrollMaxX() > 0;
+    fs->band    = drew;
+    fs->carried = carried;
+    fs->winw    = ww;
+    ImGui::EndChild();
+    textkeys(g, a, v);
+    return link;
+}
+
 // A document (DocView) in a child window filling the rest of the window
 // at the cursor, or with fit, one fit wide and as tall as the document,
 // unscrolled: laid out at its width whole, as a document is short, its
 // text selectable, with the text's context menu, and its keys while the
 // window has focus, scrolled to its section heading named d->section
 // once laid out. Returns the destination of a link clicked, if any,
-// which is the caller's to follow.
-static Str drawdoc(Gui *g, DocView *d, char const *id, f32 fit = 0)
+// which is the caller's to follow. With dl, it is a file's lines,
+// drawn by drawlines.
+static Str drawdoc(Gui *g, Arena scratch, DocView *d, char const *id, Str name, f32 fit = 0,
+                   DocLines *lines = 0)
 {
+    if (lines) {
+        return drawlines(g, scratch, d, id, name, lines);
+    }
     View       *v     = d->v;
     f32         sc    = g->scale;
     ImGuiStyle &st    = ImGui::GetStyle();
@@ -4000,7 +5401,7 @@ static Str drawdoc(Gui *g, DocView *d, char const *id, f32 fit = 0)
 
     if (d->section.len && v->msgs.len && !ImGui::IsWindowAppearing()) {
         // The heading, whose letters and digits the section's are
-        Arena      a   = g->frame;
+        Arena      a   = scratch;
         Doc       *doc = msgdoc(v, 0);
         MsgLayout *ml  = msglayout(v, 0, &g->measure, width, sc);
         for (iz k = 0; k < doc->blocks.len; k++) {
@@ -4029,44 +5430,159 @@ static Str drawdoc(Gui *g, DocView *d, char const *id, f32 fit = 0)
     d->win = ImGui::GetCurrentWindow();
     ImVec2   wpos = ImGui::GetWindowPos();
     TextArea ta   = {v, wpos, ImGui::GetWindowHeight(), width, pad, pad,
-                     ImGui::GetScrollY(), &d->dragging, &d->scrollto};
-    TextHit hit  = textmouse(g, &ta);
-    Str     link = textlink(g, v, hit, &d->press, &d->pressmsg);
-    if (begintextmenu(g, v, -1)) {
+                     ImGui::GetScrollY(), &d->dragging, &d->scrollto, 0, 0, 0, &d->from, 0};
+    TextHit hit  = textmouse(g, &ta, name);
+    Str     link = textlink(g, scratch, v, hit, &d->press, &d->pressmsg, &d->from);
+    if (begintextmenu(g, scratch, v, -1)) {
         endtextmenu(g, v);
     }
 
     ImDrawList         *dl  = ImGui::GetWindowDrawList();
     ImDrawListSplitter *sp  = &g->splitter;
     Range               sel = selrange(&v->sel);
-    Marks               mk  = {0, 0, -1};
     sp->Split(dl, CH_COUNT);
-    for (i32 i = viewfind(v, ta.scrolly); i>=0 && i<v->msgs.len; i++) {
+    for (i32 i = viewfind(v, ta.scrolly - pad); i>=0 && i<v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
         f32      y = wpos.y + (f32)(m->top - ta.scrolly);
         if (y > wpos.y+ta.winh) {
             break;
         }
         MsgLayout *ml = msglayout(v, i, &g->measure, width, sc);
-        drawmsgtext(g, dl, sp, &ta, i, ml, v2(wpos.x + pad, y + pad), sel, &mk, 1, 0);
+        Marks      mk = d->find && d->find->v==v ? hitmarks(d->find->hits, d->find->cur, i)
+                                                 : Marks{0, 0, -1};
+        drawmsgtext(g, scratch, dl, sp, &ta, i, ml, v2(wpos.x + pad, y + pad), sel, &mk, 1, 0);
     }
     sp->Merge(dl);
     ImGui::EndChild();
-    textkeys(g, v);  // the window's, as its child's
+    textkeys(g, scratch, v);  // the window's, as its child's
     return link;
 }
 
-// The find bar, floating over the top right of the transcript (r0 to
-// r1) as the toasts do over its foot, so that opening and closing it
-// moves nothing: the text to find, the hits counted, and the buttons to
-// go between them. A new text or session searches again, a budget of
-// bytes a frame, and the first hit at or below the top of the screen
-// becomes the current one. Drawn after the transcript, to be over it,
-// so a jump it asks for lands next frame.
+// A find bar's chrome, the transcript's (drawfind) and the Files
+// pane's (filefindbar): a child floating over the top right of r0 to
+// r1, as the toasts do over the transcript's foot, so that opening and
+// closing it moves nothing. findbarbegin opens it, the cursor where its
+// field goes, fieldw wide; the caller draws the field and searches;
+// findbarend draws the arrows to go between the hits, their count, in a
+// column as wide as its widest so that the bar never changes width as
+// the count does, and the close button, and closes it.
+struct FindBar {
+    // In
+    char const  *child;     // the child's ID
+    Str          name;      // its controls' names, for the checklist
+    char const  *widest;    // the count at its widest
+    b32          arrows;    // the previous and next arrows, else the
+                            // field takes their room
+    i32          nextrect;  // RECT_* of the next arrow, else -1
+    char const  *closetip;  // the close button's tooltip, else the find's
+    // Out
+    f32          fieldw;
+    u8           drawn[48]; // the count as drawn, for the checklist
+    i32          drawnlen;
+    b32          prev;
+    b32          next;
+    b32          close;
+    b32          focused;   // the bar has the focus
+    f32          bottom;    // its foot, on screen
+    // Kept
+    ImGuiWindow *pw;
+    ImVec2       maxp;
+    f32          countw;
+};
+
+static void findbarbegin(Gui *g, FindBar *fb, ImVec2 r0, ImVec2 r1)
+{
+    f32         sc     = g->scale;
+    ImGuiStyle &st     = ImGui::GetStyle();
+    f32         pad    = 6*sc;
+    f32         fh     = ImGui::GetFrameHeight();
+    f32         sp     = st.ItemSpacing.x;
+    f32         countw = ImGui::CalcTextSize("No matches").x;
+    f32         countm = ImGui::CalcTextSize(fb->widest).x;
+    countw = countm>countw ? countm : countw;
+    f32 fieldw = 260*sc;
+    f32 arrows = 2*fh + 2*sp;
+    f32 rest   = arrows + countw + iconw() + 2*sp + 2*pad;
+    f32 room   = r1.x - r0.x - st.ScrollbarSize - 24*sc;
+    if (fieldw+rest > room) {
+        fieldw = room - rest;
+    }
+    if (fieldw < 60*sc) {
+        fieldw = 60*sc;  // narrower than this, let it overhang the left
+    }
+    f32 w = fieldw + rest;
+    f32 h = fh + 2*pad;
+    fb->fieldw = fb->arrows ? fieldw : fieldw + arrows;
+    fb->prev   = fb->next = fb->close = fb->focused = 0;
+    fb->countw = countw;
+    fb->pw     = ImGui::GetCurrentWindow();
+    fb->maxp   = fb->pw->DC.CursorMaxPos;
+    ImGui::SetCursorScreenPos(v2(r1.x - st.ScrollbarSize - 12*sc - w, r0.y + 8*sc));
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, g->pal->frame);
+    ImGui::PushStyleColor(ImGuiCol_Border, g->pal->rule);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6*sc);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, v2(pad, pad));
+    ImGui::BeginChild(fb->child, v2(w, h), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+                      ImGuiWindowFlags_NoSavedSettings);
+    ImGui::SetCursorPos(v2(pad, pad));
+    ImGui::SetNextItemWidth(fb->fieldw);
+}
+
+// count is in the caller's arena, a, which it was made from: a fresh
+// copy of the frame's would start where count is, and the names made
+// here would write over it (the count read "find previ")
+static void findbarend(Gui *g, FindBar *fb, Str count, Arena a)
+{
+    f32 sp = ImGui::GetStyle().ItemSpacing.x;
+    if (fb->arrows) {
+        ImGui::SameLine();
+        fb->prev = ImGui::ArrowButton("##findprev", ImGuiDir_Up);
+        axname(g, "Previous match");
+        itemnamed(g, concat(&a, fb->name, " previous"));
+        itemtip("The previous match (Shift+Enter)");
+        ImGui::SameLine();
+        fb->next = ImGui::ArrowButton("##findnext", ImGuiDir_Down);
+        if (fb->nextrect >= 0) {
+            itemrect(g, fb->nextrect);
+        }
+        axname(g, "Next match");
+        itemnamed(g, concat(&a, fb->name, " next"));
+        itemtip("The next match (Enter)");
+    }
+    ImGui::SameLine();
+    f32 x = ImGui::GetCursorPosX();
+    ImGui::AlignTextToFramePadding();
+    char *shown = cstr0(&a, count);
+    ImGui::TextDisabled("%s", shown);
+    fb->drawnlen = 0;
+    for (; shown[fb->drawnlen] && fb->drawnlen<countof(fb->drawn); fb->drawnlen++) {
+        fb->drawn[fb->drawnlen] = (u8)shown[fb->drawnlen];
+    }
+    ImGui::SameLine(x + fb->countw + sp);
+    fb->close = iconbutton(ICON_CLOSE "##findclose");
+    itemnamed(g, concat(&a, fb->name, " close"));
+    itemtip("%s", fb->closetip ? fb->closetip : "Close the find bar (Esc)");
+    fb->focused = ImGui::IsWindowFocused();
+    fb->bottom  = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+    fb->pw->DC.CursorMaxPos = fb->maxp;  // over the text, extending nothing
+}
+
+// The transcript's find bar (findbarbegin): the text to find, the hits
+// counted, and the buttons to go between them. A new text or session
+// searches again, a budget of bytes a frame, and the first hit at or
+// below the top of the screen becomes the current one, gone to for a new
+// text. Another session shown keeps its place, as the Files pane's find
+// does for another body: going back to one left at its end would
+// otherwise land on its first hit, wrapped around to. Drawn after the
+// transcript, to be over it, so a jump it asks for lands next frame.
 static void drawfind(Gui *g, View *v, f64 scrolly, ImVec2 r0, ImVec2 r1)
 {
     ViewSearch *s  = g->search;
-    f32         sc = g->scale;
     Arena       a  = g->frame;
     if (!g->findopen) {
         return;
@@ -4077,47 +5593,25 @@ static void drawfind(Gui *g, View *v, f64 scrolly, ImVec2 r0, ImVec2 r1)
     // it goes by last frame's.
     b32 held = g->findheld;
     g->findheld = 0;
-    ImGuiStyle &st     = ImGui::GetStyle();
-    f32         pad    = 6*sc;
-    f32         fh     = ImGui::GetFrameHeight();
-    f32         sp     = st.ItemSpacing.x;
-    f32         countw = ImGui::CalcTextSize("No matches").x;
-    f32         countm = ImGui::CalcTextSize("8888 of 8888+").x;
-    countw = countm>countw ? countm : countw;
-    f32 fieldw = 260*sc;
-    f32 rest   = 2*fh + countw + iconw() + 4*sp + 2*pad;
-    f32 room   = r1.x - r0.x - st.ScrollbarSize - 24*sc;
-    if (fieldw+rest > room) {
-        fieldw = room - rest;
-    }
-    if (fieldw < 60*sc) {
-        fieldw = 60*sc;  // narrower than this, let it overhang the left
-    }
-    f32 w = fieldw + rest;
-    f32 h = fh + 2*pad;
-
-    ImGuiWindow *pw   = ImGui::GetCurrentWindow();
-    ImVec2       maxp = pw->DC.CursorMaxPos;
-    ImGui::SetCursorScreenPos(v2(r1.x - st.ScrollbarSize - 12*sc - w, r0.y + 8*sc));
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, g->pal->frame);
-    ImGui::PushStyleColor(ImGuiCol_Border, g->pal->rule);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6*sc);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, v2(pad, pad));
-    ImGui::BeginChild("##findbar", v2(w, h), ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
-                      ImGuiWindowFlags_NoSavedSettings);
-    ImGui::SetCursorPos(v2(pad, pad));
+    FindBar fb = {};
+    fb.child    = "##findbar";
+    fb.name     = "find";
+    fb.widest   = "8888 of 8888+";
+    fb.arrows   = 1;
+    fb.nextrect = RECT_FINDNEXT;
+    findbarbegin(g, &fb, r0, r1);
 
     if (g->findfocus) {
         ImGui::SetKeyboardFocusHere();
         g->findfocus = 0;
     }
-    ImGui::SetNextItemWidth(fieldw);
     b32 enter = ImGui::InputTextWithHint("##find", "Find in the transcript", g->findbuf,
                                          FIELD_MAX, ImGuiInputTextFlags_EnterReturnsTrue|
                                                     ImGuiInputTextFlags_AutoSelectAll);
     itemrect(g, RECT_FINDFIELD);
-    b32 again = ImGui::IsItemEdited() || s->v!=v;
+    fieldmenu(g, a, g->findbuf);
+    b32 edited = ImGui::IsItemEdited();
+    b32 again  = edited || s->v!=v;
     b32 esc   = ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
                 (ImGui::IsItemDeactivated() || held);
     g->findactive = ImGui::IsItemActive();
@@ -4128,7 +5622,8 @@ static void drawfind(Gui *g, View *v, f64 scrolly, ImVec2 r0, ImVec2 r1)
     if (again) {
         Str q = {(u8 *)g->findbuf, (iz)__builtin_strlen(g->findbuf)};
         searchreset(s, v, q);
-        g->findfrom = viewfind(v, scrolly);
+        g->findfrom  = viewfind(v, scrolly);
+        g->findstill = !edited;
     }
     b32 done = searchstep(s, a, FIND_BUDGET);
     if (!done) {
@@ -4144,18 +5639,10 @@ static void drawfind(Gui *g, View *v, f64 scrolly, ImVec2 r0, ImVec2 r1)
         } else if (done && s->hits.len) {
             s->cur = 0;
         }
-        g->findjump |= s->cur >= 0;
+        g->findjump |= s->cur>=0 && !g->findstill;
         g->findfrom  = done && s->cur<0 ? viewfind(v, scrolly) : g->findfrom;
     }
 
-    ImGui::SameLine();
-    b32 prev = ImGui::ArrowButton("##findprev", ImGuiDir_Up);
-    itemtip("The previous match (Shift+Enter)");
-    ImGui::SameLine();
-    b32 next = ImGui::ArrowButton("##findnext", ImGuiDir_Down);
-    itemrect(g, RECT_FINDNEXT);
-    itemtip("The next match (Enter)");
-    ImGui::SameLine();
     Buf b(&a, 64);
     if (s->q.len && !s->hits.len && done) {
         print(&b, "No matches");
@@ -4165,26 +5652,16 @@ static void drawfind(Gui *g, View *v, f64 scrolly, ImVec2 r0, ImVec2 r1)
         print(&b, (i64)s->hits.len);
         print(&b, done ? Str("") : Str("+"));
     }
-    // In a column as wide as its widest, so that the bar never changes
-    // width as the count does
-    f32 x = ImGui::GetCursorPosX();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("%s", cstr0(&a, finish(&b)));
-    ImGui::SameLine(x + countw + sp);
-    b32 close = iconbutton(ICON_CLOSE "##findclose");
-    itemnamed(g, "find close");
-    itemtip("Close the find bar (Esc)");
-    g->findheld = ImGui::IsWindowFocused();
+    Str count = finish(&b);
+    findbarend(g, &fb, count, a);
+    copybytes(g->findshown, fb.drawn, fb.drawnlen);
+    g->findshownlen = fb.drawnlen;
+    g->findheld = fb.focused;
 
-    ImGui::EndChild();
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(2);
-    pw->DC.CursorMaxPos = maxp;  // over the transcript, extending nothing
-
-    if (esc || close) {
+    if (esc || fb.close) {
         gui_find_close(g);
-    } else if (enter || next || prev) {
-        gui_find_next(g, enter ? (ImGui::GetIO().KeyShift ? -1 : 1) : prev ? -1 : 1);
+    } else if (enter || fb.next || fb.prev) {
+        gui_find_next(g, enter ? (ImGui::GetIO().KeyShift ? -1 : 1) : fb.prev ? -1 : 1);
     }
     if (g->findjump) {
         scheddirty(&g->sched);  // the layout, before the child, goes there
@@ -4196,7 +5673,7 @@ static void drawfind(Gui *g, View *v, f64 scrolly, ImVec2 r0, ImVec2 r1)
 // The transcript's menu's fork at a message: a user's prompt forks the
 // turns before it, the prompt left in the new session's box to edit and
 // send again; anything else, the conversation to the end of its turn.
-static b32 forkitem(Gui *g, ViewMsg *m)
+static b32 forkitem(Gui *g, Arena scratch, ViewMsg *m)
 {
     GuiSession *s      = g->sess;
     b32         prompt = 0;
@@ -4204,7 +5681,7 @@ static b32 forkitem(Gui *g, ViewMsg *m)
     if (!s || turn<0) {
         return 0;
     }
-    Arena a   = g->frame;
+    Arena a   = scratch;
     Str   why = sesswhy(g, s, "fork", 1, 1);
     ImGui::Separator();
     if (menuitem(g, a, prompt ? Str("Fork before this prompt") : Str("Fork after this turn"),
@@ -4274,10 +5751,10 @@ static void wtdialog(Gui *g, GuiSession *s, Str quote)
 // The transcript's menu's side chat: a copy of the whole session, at
 // work or not, the selection quoted in its box (sidequote). And the
 // same in a worktree of its own.
-static void sideitem(Gui *g, View *v, b32 sep)
+static void sideitem(Gui *g, Arena scratch, View *v, b32 sep)
 {
     GuiSession *s   = g->sess;
-    Arena       a   = g->frame;
+    Arena       a   = scratch;
     Str         why = sidewhy(g, s);
     if (sep) {
         ImGui::Separator();
@@ -4344,11 +5821,11 @@ static QueueShow queueshow(Arena *a, ViewQueued *q, f32 width, f32 pad)
 
 // The tail's bubbles, as measured (shows), from y in the transcript's
 // coordinates.
-static void drawqueue(Gui *g, GuiSession *s, Slice<QueueShow> shows, f64 y,
+static void drawqueue(Gui *g, Arena scratch, GuiSession *s, Slice<QueueShow> shows, f64 y,
                       ImVec2 wpos, f32 scrolly, f32 winh, f32 width, f32 pad)
 {
     View       *v  = s->view;
-    Arena       a  = g->frame;
+    Arena       a  = scratch;
     f32         sc = g->scale;
     ImDrawList *dl = ImGui::GetWindowDrawList();
     f32         lh = ImGui::GetTextLineHeight();
@@ -4419,11 +5896,11 @@ struct ToastOut {
 // or -1, as the child window id. With fit, it is only as wide as its
 // text needs, at the right. The button pressed, or -1, also when there
 // is no room.
-static i32 toastbtns(Gui *g, char const *id, Str text, u32 color, u32 edge,
+static i32 toastbtns(Gui *g, Arena scratch, char const *id, Str text, u32 color, u32 edge,
                      Slice<ToastBtn> btns, i32 which, ImVec2 r0, ImVec2 r1,
                      b32 fit = 0, ToastOut *out = 0)
 {
-    Arena       a    = g->frame;
+    Arena       a    = scratch;
     f32         sc   = g->scale;
     ImGuiStyle &st   = ImGui::GetStyle();
     f32         pad  = 8*sc;
@@ -4495,11 +5972,11 @@ static i32 toastbtns(Gui *g, char const *id, Str text, u32 color, u32 edge,
 }
 
 // One with a single button, as most are: true when it is pressed.
-static b32 toastbox(Gui *g, Str text, u32 color, u32 edge, Str btn, Str name,
+static b32 toastbox(Gui *g, Arena scratch, Str text, u32 color, u32 edge, Str btn, Str name,
                     char const *tip, i32 which, ImVec2 r0, ImVec2 r1, b32 fit = 0)
 {
     ToastBtn b = {btn, name, tip};
-    return toastbtns(g, "##toast", text, color, edge, {&b, 1}, which, r0, r1, fit) == 0;
+    return toastbtns(g, scratch, "##toast", text, color, edge, {&b, 1}, which, r0, r1, fit) == 0;
 }
 
 // The session's note, what the latest command from the box came to, or
@@ -4516,17 +5993,35 @@ static void drawtoast(Gui *g, GuiSession *s, ImVec2 r0, ImVec2 r1)
     if (s->note.len && !s->noteerr && fresh) {
         schedat(&g->sched, s->noteat + TOAST_LIFE, DUE_CLOCK);
     }
+    // Esc left the box mid-turn (drawprompt): while the turn runs, a few
+    // seconds, after an error note, which waits on the user
+    g->eschintshown = 0;
+    b32 hint = g->eschint==s && s->view && s->view->busy &&
+               g->sched.now-g->eschintat<TOAST_LIFE && !(s->note.len && s->noteerr);
+    if (g->eschint==s && !hint) {
+        g->eschint = 0;
+    } else if (hint) {
+        schedat(&g->sched, g->eschintat + TOAST_LIFE, DUE_CLOCK);
+    }
     if (editing) {
         // In the frame itself: toastbtns takes its scratch from there
         Str text = concat(&g->frame, concat(&g->frame, "Editing in ", g->edname), "...");
-        if (toastbox(g, text, g->pal->paneltext, g->pal->rule, "Cancel", "",
+        if (toastbox(g, g->frame, text, g->pal->paneltext, g->pal->rule, "Cancel", "",
                      "Stop the editor, leaving the draft as it was",
                      RECT_EDITCANCEL, r0, r1)) {
-            editcancel(g);
+            editcancel(g, g->frame);
         }
         g->editshown = 1;
+    } else if (hint) {
+        if (toastbox(g, g->frame, "Esc again stops the turn", g->pal->paneltext, g->pal->rule,
+                     "Stop", "esc stop", "Stop: cancel the turn, killing any command it runs",
+                     -1, r0, r1)) {
+            g->eschint = 0;
+            guicancel(g, s);
+        }
+        g->eschintshown = 1;
     } else if (s->note.len && fresh) {
-        if (toastbox(g, s->note, s->noteerr ? g->pal->bad : g->pal->paneldim,
+        if (toastbox(g, g->frame, s->note, s->noteerr ? g->pal->bad : g->pal->paneldim,
                      s->noteerr ? g->pal->bad : g->pal->rule,
                      "\xc3\x97", "dismiss", "Dismiss", -1, r0, r1)) {  // a multiplication sign
             s->note = {};
@@ -4542,7 +6037,7 @@ static void drawtoast(Gui *g, GuiSession *s, ImVec2 r0, ImVec2 r1)
 // want of an engine there offers to deploy one. The pane's window
 // scrolls as a whole, so its content keeps the extent it had without the
 // toast. Its height, if drawn here, for a toast above it.
-static f32 drawhosttoast(Gui *g, i32 pane)
+static f32 drawhosttoast(Gui *g, i32 pane, f32 lift = 0)
 {
     GuiHost *h = 0;
     for (GuiHost *k = g->hosts; k && g->htoasthost; k = k->next) {
@@ -4560,12 +6055,13 @@ static f32 drawhosttoast(Gui *g, i32 pane)
     ImGuiWindow *w    = ImGui::GetCurrentWindow();
     ImVec2       maxp = w->DC.CursorMaxPos;
     ImVec2       r0   = ImGui::GetWindowPos();
-    ImVec2       r1   = v2(r0.x + ImGui::GetWindowWidth(), r0.y + ImGui::GetWindowHeight());
+    ImVec2       r1   = v2(r0.x + ImGui::GetWindowWidth(),
+                           r0.y + ImGui::GetWindowHeight() - lift);
     ToastBtn     btns[2] = {};
     iz           n       = 0;
     b32          deploy  = h->kind==GH_REMOTE && h->state==RS_FAILED && h->deploys &&
                            !h->deployfail && !h->r && !remoteset(g, h->name, "path").len &&
-                           !deploywhy(g, h, h->name).len;
+                           !deploywhy(g, g->frame, h, h->name).len;
     if (deploy) {
         // In the frame itself: toastbtns takes its scratch from there
         btns[n++] = {"Deploy engine", concat(&g->frame, "toast deploy ", h->name),
@@ -4574,7 +6070,7 @@ static f32 drawhosttoast(Gui *g, i32 pane)
     }
     btns[n++] = {"\xc3\x97", "host dismiss", "Dismiss"};  // a multiplication sign
     ToastOut out = {};
-    i32      b   = toastbtns(g, "##toast", g->htoasttext, g->pal->bad, g->pal->bad,
+    i32      b   = toastbtns(g, g->frame, "##toast", g->htoasttext, g->pal->bad, g->pal->bad,
                              {btns, n}, -1, r0, r1, 0, &out);
     if (b>=0 && deploy && b==0) {
         guideploy(g, h->name);
@@ -4595,12 +6091,14 @@ static GuiSession *dragged();
 // while, but not while hovered, nor while a session is dragged.
 static void drawtrashtoast(Gui *g, i32 pane, f32 lift)
 {
-    TrashToast *t = &g->trashtoast;
-    GuiHost    *h = 0;
+    TrashToast *t   = &g->trashtoast;
+    b32         any = 0;  // a host of theirs is still here
     for (GuiHost *k = g->hosts; k && t->host; k = k->next) {
-        h = k->uid==t->host ? k : h;
+        for (iz i = 0; !any && i < t->hosts.len; i++) {
+            any = k->uid == t->hosts[i];
+        }
     }
-    if (!h || g->sched.now>=t->until) {
+    if (!any || g->sched.now>=t->until) {
         t->host = 0;
         return;
     }
@@ -4620,23 +6118,96 @@ static void drawtrashtoast(Gui *g, i32 pane, f32 lift)
         {"\xc3\x97", "trash dismiss", "Dismiss: they stay in the Trash"},  // a multiplication sign
     };
     ToastOut out = {};
-    i32      b   = toastbtns(g, "##trashtoast", t->text, g->pal->paneltext, g->pal->rule,
+    i32      b   = toastbtns(g, g->frame, "##trashtoast", t->text, g->pal->paneltext, g->pal->rule,
                              {btns, countof(btns)}, -1, r0, r1, 0, &out);
     if (out.hovered && t->until-g->sched.now < 2*1000*1000) {
         t->until = g->sched.now + 2*1000*1000;  // kept while the mouse is on it
     }
     for (iz i = 0; b>=0 && b<2 && i < t->sids.len; i++) {
-        GuiSession *s = findsess(g, h, t->sids[i]);
+        GuiHost *h = 0;
+        for (GuiHost *k = g->hosts; k && !h; k = k->next) {
+            h = k->uid==t->hosts[i] ? k : 0;
+        }
+        GuiSession *s = h ? findsess(g, h, t->sids[i]) : 0;
         if (s && !s->gone && b==0) {
-            guitrash(g, s, 0);
+            guitrash(g, g->frame, s, 0);
         } else if (s && !s->gone) {
-            guidelete(g, s);
+            guidelete(g, g->frame, s);
         }
     }
     if (b >= 0) {
         t->host = 0;
     }
     w->DC.CursorMaxPos = maxp;
+}
+
+static void addsection(Gui *, Str);
+
+// The Add endpoint dialog, from a Set up a model... button, over the
+// Settings pane, which floats wide if its place would be cramped, as
+// setpane floats it while nothing is set up (#67).
+static void setupmodel(Gui *g)
+{
+    addsection(g, "endpoint");
+}
+
+// Nothing to run a session with: this computer's configuration, as
+// loaded, has no endpoint, and no remote, whose own it would use (#67).
+static b32 nosetup(Gui *g)
+{
+    if (!g->cfg) {
+        return 0;  // not yet known
+    }
+    for (iz i = 0; i < g->cfgrows.len; i++) {
+        Str k = g->cfgrows[i].kind;
+        if (k=="endpoint" || k=="remote") {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// In an empty transcript while nothing is set up (nosetup), in place of
+// any greeting: what is missing, and a button to the Add endpoint
+// dialog. Someone just starting needs that before anything else.
+static void drawsetup(Gui *g, ImVec2 wpos, f32 winh, f32 width)
+{
+    f32   sc   = g->scale;
+    f32   wrap = width<480*sc ? width : 480*sc;
+    Arena a    = g->frame;
+    if (!g->setupdoc) {
+        Str md = concat(&a, concat(&a,
+            "**Prospero needs a model to work with.**\n\n"
+            "Set up an endpoint, a server of models: llama.cpp or another "
+            "server on this computer, or a service such as OpenAI's or "
+            "Anthropic's API, ChatGPT or GitHub Copilot. Then start a "
+            "session with Session \xe2\x86\x92 New session... (<kbd>",
+            g->mac ? Str("Cmd+N") : Str("Ctrl+N")),
+            "</kbd>). [First-time setup](help:start#first-time-setup), in "
+            "Help, says more.");
+        g->setupdoc = newdocview(&g->perm, g->os, g->vcache);
+        docset(g->setupdoc, clone(&g->perm, md));
+    }
+    f32 x = wpos.x + (width - wrap)/2;
+    ImGui::SetCursorScreenPos(v2(x, wpos.y + winh/3));
+    Str link = drawdoc(g, a, g->setupdoc, "##setup", "Set up", wrap);
+    if (link.len) {
+        followlink(g, a, link);
+    }
+    ImGui::SetCursorScreenPos(v2(x + 4*sc, ImGui::GetCursorScreenPos().y + 4*sc));
+    if (ImGui::Button("Set up a model...")) {
+        setupmodel(g);
+    }
+    itemnamed(g, "setup model");
+    itemtip("Add an endpoint in the settings: the API it speaks, then its "
+            "URL and key on its page");
+    // Its lines at x too, as a group keeps them
+    ImGui::SetCursorScreenPos(v2(x, ImGui::GetCursorScreenPos().y));
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + wrap);
+    bldrawcard(g, a);
+    ImGui::PopTextWrapPos();
+    ImGui::EndGroup();
 }
 
 #if !PROSPERO_ITCH
@@ -4664,12 +6235,27 @@ static void drawgreeting(Gui *g, ImVec2 wpos, f32 winh, f32 width)
         docset(g->greeting, {(u8 *)greetingmd, countof(greetingmd)});
     }
     ImGui::SetCursorScreenPos(v2(wpos.x + (width - wrap)/2, wpos.y + winh/3));
-    Str link = drawdoc(g, g->greeting, "##greeting", wrap);
+    Str link = drawdoc(g, g->frame, g->greeting, "##greeting", "Welcome", wrap);
     if (link.len) {
-        followlink(g, link);
+        followlink(g, g->frame, link);
     }
 }
 #endif
+
+// A message folded or opened by hand: kept where it is on screen, the
+// end of the transcript not followed for it (the stick below), and,
+// folded, outlined for a moment where its header is left (at y now).
+static const f32 FLASH_MS = 1200;
+
+static void foldflash(Gui *g, View *v, i32 i, f32 y)
+{
+    v->foldkeep  = 2;
+    g->flashview = v;
+    g->flashmsg  = i + 1;
+    g->flashms   = os_time(g->os);
+    g->flashy0   = y;
+    g->flashy    = y;
+}
 
 static void drawtranscript(Gui *g)
 {
@@ -4691,9 +6277,15 @@ static void drawtranscript(Gui *g)
     } else if (gs->readonly) {
         g->bannershown = 1;
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
-        ImGui::TextWrapped("Read-only: another Prospero process has this "
-                           "session open. Its changes show after it lets go "
-                           "and the session is opened again.");
+        if (gs->released) {
+            ImGui::TextWrapped("Read-only: the other Prospero process has let "
+                               "go of this session. Open it again to take it "
+                               "over.");
+        } else {
+            ImGui::TextWrapped("Read-only: another Prospero process has this "
+                               "session open. Its changes show here as it "
+                               "makes them.");
+        }
         ImGui::PopStyleColor();
         if (ImGui::Button("Open again")) {
             guiopen(g, gs);
@@ -4713,6 +6305,12 @@ static void drawtranscript(Gui *g)
         gui_find_next(g, 1);
     }
     if (g->findopen && ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_G)) {
+        gui_find_next(g, -1);
+    }
+    if (g->findopen && ImGui::Shortcut(ImGuiKey_F3)) {
+        gui_find_next(g, 1);
+    }
+    if (g->findopen && ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_F3)) {
         gui_find_next(g, -1);
     }
 
@@ -4737,6 +6335,15 @@ static void drawtranscript(Gui *g)
     v->foot  = foot;
     v->head  = head;
     v->gap   = 6*sc;
+    viewpeekh(v, (f32)(g->taillines ? g->taillines : 8) * fm.lineh);
+    {
+        // Folds the view made by itself fold once their moment passes
+        i64 nowms = os_time(g->os);
+        i64 next  = viewsettle(v, nowms);
+        if (next) {
+            schedat(&g->sched, g->sched.now + (next - nowms)*1000 + 1000, DUE_CLOCK);
+        }
+    }
     f32 thumbw = (f32)IMG_THUMBW*sc<width ? (f32)IMG_THUMBW*sc : width;
     f32 thumbh = (f32)IMG_THUMBH*sc;
     if (v->thumbw!=thumbw || v->thumbh!=thumbh || v->thumbpad!=pad/2 ||
@@ -4781,14 +6388,16 @@ static void drawtranscript(Gui *g)
     // coordinates): what was at the top edge stays there. Its place is
     // found with the old width's heights and layouts, before the new
     // width discards them, and put back with the new.
+    b32 sized = gs->sizeview==v && gs->sizeat.msg<v->msgs.len;
     if (width != v->lastw) {
         Anchor an = {-1, -1, 0};
-        if (v->lastw>0 && last && !bottom) {
+        if (v->lastw>0 && last && !bottom && !sized) {
             viewtops(v, v->lastw, charw, fm.lineh);
             an = viewanchor(v, &g->measure, v->lastw, sc, head, scrolly);
         }
         v->topsdirty = 1;
         v->lastw     = width;
+        v->slack     = 0;  // the place is the anchor's now
         if (an.msg >= 0) {
             viewtops(v, width, charw, fm.lineh);
             msglayout(v, an.msg, &g->measure, width, sc);
@@ -4796,12 +6405,24 @@ static void drawtranscript(Gui *g)
             scrolly = (f32)anchory(v, an, &g->measure, width, sc, head);
         }
     }
+    // A new text size (fontsize, sizekeep): the place found in the old
+    // size's layouts put back in the new ones, the same way
+    if (sized && !bottom) {
+        v->slack = 0;
+        msglayout(v, gs->sizeat.msg, &g->measure, width, sc);
+        viewtops(v, width, charw, fm.lineh);
+        scrolly = (f32)anchory(v, gs->sizeat, &g->measure, width, sc, head);
+        scrolly = scrolly<0 ? 0 : scrolly;
+    }
+    gs->sizeview = 0;
     viewtops(v, width, charw, fm.lineh);
 
     // Going to a find hit: its message and the screen above it laid out
     // first, so that it lands a third of the way down
     ViewSearch *srch = g->search;
-    if (g->findjump && g->findopen && srch->v==v && srch->cur>=0) {
+    if (g->findjump && g->findopen && srch->v==v && srch->cur>=0 &&
+            srch->cur<srch->hits.len && srch->hits[srch->cur].msg<v->msgs.len) {
+        // A hit searchstep has yet to revalidate: messages may have gone
         FindHit *h = &srch->hits[srch->cur];
         msglayout(v, h->msg, &g->measure, width, sc);
         viewtops(v, width, charw, fm.lineh);
@@ -4820,10 +6441,42 @@ static void drawtranscript(Gui *g)
         g->findjump = 0;
     }
 
+    // Back or Forward to a place in this view (navapply): its message
+    // laid out and the place put back, as a new width does. Another
+    // session's place, or another view's, is let go.
+    NavTo *nt = &g->navto;
+    if (nt->sess && (nt->sess!=gs || nt->view!=v || nt->an.msg>=v->msgs.len)) {
+        *nt = {};
+    } else if (nt->sess) {
+        msglayout(v, nt->an.msg, &g->measure, width, sc);
+        viewtops(v, width, charw, fm.lineh);
+        scrolly     = (f32)anchory(v, nt->an, &g->measure, width, sc, head);
+        scrolly     = scrolly<0 ? 0 : scrolly;
+        bottom      = 0;
+        gs->stick   = 0;
+        g->findjump = 0;
+        g->scrollto = -1;
+        *nt = {};
+    }
+
     // Anchor on the first visible message, so that height corrections
     // above it do not move what is on screen.
     i32 anchor   = viewfind(v, scrolly);
     f64 anchordy = anchor>=0 ? scrolly - v->msgs[anchor].top : 0;
+    // A fold, though, has already moved the tops by the time they are
+    // read here: all of a toggle's rows are estimated again at once,
+    // above the screen too. Its place is the one last drawn, unless the
+    // view has moved since (more than the window's rounding of it), so
+    // that folds above it no longer leave room past the end. A
+    // message there that folded under the top edge puts its header there.
+    if (v->foldkeep && !bottom && scrolly-v->keepy<1 && v->keepy-scrolly<1 &&
+            v->keepmsg>=0 && v->keepmsg<v->msgs.len) {
+        ViewMsg *m   = &v->msgs[v->keepmsg];
+        f64      ext = msghidden(v, m) ? 0 : v->extra + m->h + msgfoot(v, m);
+        anchor   = v->keepmsg;
+        anchordy = v->keepdy>ext ? 0 : v->keepdy;
+        scrolly  = (f32)(m->top + anchordy);
+    }
 
     // Lay out what is visible, plus a screen of margin each way.
     i32 i0 = viewfind(v, scrolly - winh);
@@ -4879,10 +6532,30 @@ static void drawtranscript(Gui *g)
         want = g->scrollto;  // a benchmark or a drag past the edge
         g->scrollto = -1;
     }
-    want = want>total+pad-winh ? total+pad-winh : want;
+    // A fold keeps what is on screen where it was, though less is left
+    // below it than a screen: room past the end, as much as that takes
+    // (slack). Coming back up to the end, by scrolling or by output
+    // filling it, uses it up, and none is ever added but by a fold, so
+    // the view never otherwise shows room past the end. While some is
+    // left, the view is not at the end, so it does not follow it.
+    f64 end  = total + pad - winh;
+    f64 past = want - end;
+    past = past<0 || bottom ? 0 : past;
+    if (v->foldkeep) {
+        v->slack = past;
+    }
+    v->slack    = v->slack<past ? v->slack : past;
+    v->foldkeep = 0;
+    end += v->slack;
+    want = want>end ? end : want;
     want = want<0 ? 0 : want;
 
-    ImGui::SetNextWindowContentSize(v2(0, (f32)total + pad));
+    // The place as drawn, for the next fold
+    v->keepy   = want;
+    v->keepmsg = viewfind(v, want);
+    v->keepdy  = v->keepmsg>=0 ? want - v->msgs[v->keepmsg].top : 0;
+
+    ImGui::SetNextWindowContentSize(v2(0, (f32)(total + pad + v->slack)));
     if ((f32)want != scroll0) {
         ImGui::SetNextWindowScroll(v2(-1, (f32)want));
     }
@@ -4897,23 +6570,43 @@ static void drawtranscript(Gui *g)
 
     // Mouse: an invisible button over the visible area, which the
     // headers' toggles and the asks' buttons, made later, overlap.
-    TextArea ta  = {v, wpos, winh, width, pad, head, scrolly, &g->dragging, &g->scrollto};
-    TextHit  hit  = textmouse(g, &ta);
-    Str      link = textlink(g, v, hit, &g->linkpress, &g->linkmsg);
+    TextArea ta  = {v, wpos, winh, width, pad, head, scrolly, &g->dragging, &g->scrollto,
+                    0, 0, 0, 0, 1};
+    TextHit  hit  = textmouse(g, &ta, "Transcript");
+    LinkFrom from = filelinkfrom(g->sess, hit.hit ? msgcwd(v, hit.at.msg) : v->cwd);
+    Str      link = textlink(g, g->frame, v, hit, &g->linkpress, &g->linkmsg, &from);
     itemrect(g, RECT_TRANSCRIPT);
     if (link.len) {
-        followlink(g, link);
+        followlink(g, g->frame, link, &from);
     }
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-        g->menumsg = hit.hit ? hit.at.msg : -1;  // the popup takes the hover from here on
+    b32 asked = axmenuasked(g, ImGui::GetItemID());  // a11y: a tool's or the keyboard's, on no message
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) || asked) {
+        g->menumsg = hit.hit && !asked ? hit.at.msg : -1;  // the popup takes the hover from here on
+        g->menuoff = hit.hit && !asked ? hit.at.off : -1;
     }
-    if (begintextmenu(g, v, RECT_COPYITEM)) {
+    if (begintextmenu(g, g->frame, v, RECT_COPYITEM, asked)) {
         b32 onmsg = g->menumsg>=0 && g->menumsg<v->msgs.len;
         if (ImGui::MenuItem("Copy Message", 0, false, onmsg)) {
             copymessage(g, g->menumsg);
         }
-        b32 forked = forkitem(g, onmsg ? &v->msgs[g->menumsg] : 0);
-        sideitem(g, v, !forked);
+        // A right-click inside a code block the Run button runs
+        Arena   t  = g->frame;
+        CodeRun cr = {};
+        if (onmsg && g->menuoff>=0 && !v->msgs[g->menumsg].lines) {
+            Doc *d = msgdoc(v, g->menumsg);
+            i32  b = blockat(d, g->menuoff);
+            if (b>=0 && g->menuoff>=d->blocks[b].off0 && g->menuoff<=d->blocks[b].off1) {
+                cr = coderun(g, v, &t, g->menumsg, b);
+            }
+        }
+        if (cr.kind) {
+            if (menutip(g, &t, "Run in Terminal", cr.why, coderuntip(g, &t, &cr), 0)) {
+                termrun(g, g->sess, cr.lang, cr.text, cr.key);
+            }
+            itemnamed(g, "text run");
+        }
+        b32 forked = forkitem(g, t, onmsg ? &v->msgs[g->menumsg] : 0);
+        sideitem(g, t, v, !forked);
         endtextmenu(g, v);
     }
 
@@ -4933,7 +6626,7 @@ static void drawtranscript(Gui *g)
     }
     i32 latest[] = {RECT_USERMSG, RECT_TASKLINK, RECT_UNDO, RECT_REWINDTURN, RECT_FORCE,
                     RECT_CUTUNDO, RECT_COMPACTHDR,
-                    RECT_THINKHDR, RECT_ALWAYS, RECT_RAIL};
+                    RECT_THINKHDR, RECT_ALWAYS, RECT_RAIL, RECT_TOOLPATH};
     for (iz i = 0; i < countof(latest); i++) {
         g->rects[latest[i]] = {};  // the latest drawn, or none
     }
@@ -4943,9 +6636,11 @@ static void drawtranscript(Gui *g)
     g->rects[RECT_MSGLINK]   = {};
     g->rects[RECT_CODEBLOCK] = {};
     g->rects[RECT_CODECOPY]  = {};
+    g->rects[RECT_CODERUN]   = {};
     g->copiedshown = 0;
     g->clockshown  = 0;
     g->railseen    = 0;
+    g->tailsdrawn  = 0;
     g->bgshown     = 0;
     g->stopshown   = 0;
     sp->Split(dl, CH_COUNT);
@@ -4987,8 +6682,8 @@ static void drawtranscript(Gui *g)
         sp->SetCurrentChannel(dl, CH_TEXT);
         MsgAction act = msgaction(g, g->sess, v, m);
         f32       actw = act.kind ? actwidth(&act) + 8*sc : 0;
-        Pen p = {dl, &g->fonts, x, y + pad/4, x + width - actw, smallsize(&g->fonts)};
-        drawheader(g, &p, v, m, nowms);
+        Pen    p    = {dl, &g->fonts, x, y + pad/4, x + width - actw, smallsize(&g->fonts)};
+        ImVec2 path = drawheader(g, &p, v, m, nowms);
         if ((m->role==VIEW_USER || m->role==VIEW_ASSISTANT) && m->ts &&
                 ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(box0, box1)) {
             // When it was sent, or finished, at the header's right,
@@ -5008,15 +6703,34 @@ static void drawtranscript(Gui *g)
         }
         if (!m->collapsed) {
             Marks mk = msgmarks(g, v, i);
-            drawmsgtext(g, dl, sp, &ta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
+            drawmsgtext(g, g->frame, dl, sp, &ta, i, ml, v2(x, y + head), sel, &mk, alpha, 1);
+        } else if (m->peek && m->h>0) {
+            u32 bg = m->role==VIEW_TOOL ? g->pal->toolbg : g->pal->panel;
+            f32 th = drawtail(g, g->frame, dl, sp, &ta, i, ml, v2(x, y + head), m->h, bg, alpha);
+            g->tailsdrawn += th > 0;
+            g->tailh       = th>0 ? th : g->tailh;
         }
 
         ImGui::PushID(i);
+        if (m->role==VIEW_TOOL && m->tool->file.kind==FREF_PATH && m->tool->file.path.len &&
+                path.y > path.x) {
+            // Its file's path, before the header's toggle, which it is over
+            toolpathlink(g, v, i, path.x, path.y, y, head, p.y, p.size);
+        }
         if (m->fold || m->role==VIEW_TOOL || m->role==VIEW_THINK) {
             // The header toggles the body, but for its action
             ImGui::SetCursorScreenPos(v2(x, y));
-            if (ImGui::InvisibleButton("##toggle", v2(width - actw, head))) {
-                togglemsg(v, i);
+            b32   go = ImGui::InvisibleButton("##toggle", v2(width - actw, head));
+            Arena ha = g->frame;
+            axname(g, headername(&ha, v, m));
+            axexpanded(g, !m->collapsed);
+            if (go) {
+                // With Ctrl (Cmd on macOS), a row that streams shows
+                // its tail, or one that shows it folds
+                if (!ImGui::GetIO().KeyCtrl || !viewpeek(v, i)) {
+                    togglemsg(v, i);
+                }
+                foldflash(g, v, i, y);
             }
             if (m->role == VIEW_COMPACT) {
                 itemrect(g, RECT_COMPACTHDR);
@@ -5043,6 +6757,7 @@ static void drawtranscript(Gui *g)
         if (folds && r1-r0>=1) {
             ImGui::SetCursorScreenPos(v2(wpos.x, r0));
             b32 go  = ImGui::InvisibleButton("##rail", v2(x - wpos.x, r1 - r0));
+            axrole(g, AX_NONE);  // the header's toggle, at its side
             b32 hov = ImGui::IsItemHovered() || ImGui::IsItemActive();
             itemrect(g, RECT_RAIL);
             if (hov) {
@@ -5059,12 +6774,26 @@ static void drawtranscript(Gui *g)
                 if (box0.y < top) {
                     g->scrollto = m->top;  // its header at the top
                 }
-                togglemsg(v, i);
+                if (!ImGui::GetIO().KeyCtrl || !viewpeek(v, i)) {
+                    togglemsg(v, i);
+                }
+                foldflash(g, v, i, box0.y<top ? top : y);
                 g->railfold = i + 1;
             }
         }
         if (g->railfold==i+1 && y>=top && y+head<=bot) {
             g->railseen = 1;  // the message the rail folded, its header in view
+        }
+        if (g->flashview==v && g->flashmsg==i+1) {
+            g->flashy = y;  // where its header is drawn now
+            f32 t = (f32)(nowms - g->flashms) / FLASH_MS;
+            if (t < 1 && m->collapsed) {
+                // Folded: its outline for a moment, fading, so that the
+                // eye finds it where it is left
+                sp->SetCurrentChannel(dl, CH_TEXT);
+                dl->AddRect(box0, box1, fade(g->pal->active, 0.8f*(1 - t)), 4*sc, 1.5f*sc);
+                schedat(&g->sched, g->sched.now + 16000, DUE_APP);
+            }
         }
         if (act.bgw > 0) {
             MsgAction bg = {};
@@ -5077,7 +6806,7 @@ static void drawtranscript(Gui *g)
         Thumb th = msgthumb(v, m);
         if (th.h > 0) {
             sp->SetCurrentChannel(dl, CH_TEXT);
-            drawthumb(g, gs, dl, m->tool->image, m->tool->imgw, m->tool->imgh, 0,
+            drawthumb(g, g->frame, gs, dl, m->tool->image, m->tool->imgw, m->tool->imgh, 0,
                       v2(x, y + head + m->h + pad/4), th, top, bot);
         } else if (mfoot>0 && m->role==VIEW_USER) {
             sp->SetCurrentChannel(dl, CH_TEXT);
@@ -5085,7 +6814,7 @@ static void drawtranscript(Gui *g)
                 ViewImage *im = &m->images[k];
                 ThumbAt    t  = userthumbat(v, m, k);
                 ImGui::PushID((i32)k);
-                drawthumb(g, gs, dl, im->name, im->w, im->h, 1,
+                drawthumb(g, g->frame, gs, dl, im->name, im->w, im->h, 1,
                           v2(x + t.x, y + head + m->h + pad/4 + t.y), {t.w, t.h}, top, bot);
                 ImGui::PopID();
             }
@@ -5098,6 +6827,9 @@ static void drawtranscript(Gui *g)
         } else if (mfoot>0 && m->role==VIEW_REWIND && m->card->kind=="cut") {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawcutundo(g, gs, m);
+        } else if (mfoot>0 && m->role==VIEW_NOTE) {
+            ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
+            drawcontinue(g, gs);
         } else if (mfoot > 0) {
             ImGui::SetCursorScreenPos(v2(x, y + head + m->h + pad/4));
             drawforce(g, gs, m);
@@ -5105,17 +6837,24 @@ static void drawtranscript(Gui *g)
         ImGui::PopID();
     }
     sp->Merge(dl);
-    if (shows.len) {
-        drawqueue(g, g->sess, shows, tail0, wpos, scrolly, winh, width, pad);
+    if (shows.len && gs->view==v && gs->view->queue.len>=shows.len) {
+        // The session measured, which a click above may have made no
+        // longer the current one
+        drawqueue(g, g->frame, gs, shows, tail0, wpos, scrolly, winh, width, pad);
     }
+    if (!v->msgs.len && !shows.len && nosetup(g)) {
+        drawsetup(g, wpos, winh, width + 2*pad);
 #if !PROSPERO_ITCH
-    if (!v->msgs.len && !shows.len) {
+    } else if (!v->msgs.len && !shows.len) {
         drawgreeting(g, wpos, winh, width + 2*pad);
-    }
 #endif
-    textkeys(g, v);
+    }
+    textkeys(g, g->frame, v);
 
-    gs->stick = scrolly >= ImGui::GetScrollMaxY()-2 || total<=winh;
+    // A message folded by hand keeps its place even at the end, where
+    // following the end would carry it down
+    gs->stick = v->foldkeep!=2 && v->slack<=0 &&
+                (scrolly >= ImGui::GetScrollMaxY()-2 || total<=winh);
     ImGui::EndChild();
     ImGui::PopID();
     ImVec2 tr0 = ImGui::GetItemRectMin();
@@ -5127,25 +6866,25 @@ static void drawtranscript(Gui *g)
 
     if (g->opendeny) {
         ImGui::OpenPopup("##denynote");
-        g->denyplan = g->opendeny == 2;
         g->opendeny = 0;
         g->denytouch = 0;
     }
     if (ImGui::BeginPopup("##denynote")) {
-        ImGui::TextUnformatted(g->denyplan ? "Keep planning, and tell the agent:"
-                                           : "Deny, and tell the agent:");
+        ImGui::TextUnformatted("Deny, and tell the agent:");
         if (ImGui::IsWindowAppearing()) {
             ImGui::SetKeyboardFocusHere();
         }
         ImGui::SetNextItemWidth(360*sc);
         b32 go = ImGui::InputText("##note", g->denynote, FIELD_MAX,
                                   ImGuiInputTextFlags_EnterReturnsTrue);
+        axname(g, "Note for the agent");
+        fieldmenu(g, g->frame, g->denynote);
         // Opening the note, then writing it, starts the ask's clock over,
         // so its deadline cannot deny the call mid-sentence
         if (g->denytimed && (ImGui::IsWindowAppearing() || ImGui::IsItemEdited())) {
             guitouch(g, g->denysess, g->denyreq, &g->denytouch, "ask.deadline");
         }
-        go |= ImGui::Button(g->denyplan ? "Keep planning" : "Deny");
+        go |= ImGui::Button("Deny");
         if (go) {
             Str note = {(u8 *)g->denynote, (iz)__builtin_strlen(g->denynote)};
             guianswer(g, g->denysess, g->denyreq, "deny", trim(note));
@@ -5163,15 +6902,25 @@ static void drawtranscript(Gui *g)
 
 // Liveness strip and prompt
 
-// Esc cancels the shown session's turn, from inside the windows about
-// the session while one has focus: there it goes ahead of the prompt
-// box, which would otherwise take it to undo the typing, while a field
-// elsewhere (Settings) keeps Esc to abandon its edit, and so does the
-// find bar, where it closes the bar.
+// Esc cancels the shown session's turn, from the Transcript and the
+// Prompt while one has focus, once nothing is left for it to close:
+// a popup or menu, the find bar, a field of the agent's questions, the
+// box's lists, and the box itself, which Esc leaves first (drawprompt),
+// as a field elsewhere (Settings) keeps Esc to abandon its edit. Nor
+// while ImGui's keyboard navigation shows its cursor, or is in a menu
+// bar (Alt): that Esc is ImGui's, to end it. A Shortcut owns its key
+// from the next frame on, ahead of ImGui's own handling, so it is not
+// even asked for then.
 static void escapecancel(Gui *g)
 {
-    if (!ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !g->findactive && !g->findheld &&
-            !g->askactive && ImGui::Shortcut(ImGuiKey_Escape, ImGuiInputFlags_RouteFocused|ImGuiInputFlags_RouteOverActive)) {
+    ImGuiContext &c   = *GImGui;
+    ImGuiID       box = g->sess ? g->sess->draftid : 0;
+    b32 nav = (c.NavCursorVisible && c.NavId && c.NavId!=c.ActiveId && c.NavId!=box) ||
+              c.NavLayer!=ImGuiNavLayer_Main;
+    if (!nav && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) && !g->findactive &&
+            !g->findheld && !g->askactive &&
+            ImGui::Shortcut(ImGuiKey_Escape, ImGuiInputFlags_RouteFocused|ImGuiInputFlags_RouteOverActive)) {
+        g->eschint = 0;
         guicancel(g, g->sess);
     }
 }
@@ -5333,7 +7082,7 @@ static void stripdraw(Gui *g, Arena a, Strip *st, b32 picks)
     }
 }
 
-static void drawstrip(Gui *g)
+static void drawstrip(Gui *g, Arena scratch)
 {
     View *v  = g->view;
     f32   sc = g->scale;
@@ -5341,7 +7090,7 @@ static void drawstrip(Gui *g)
         ImGui::TextDisabled("No session: start one with New session.");
         return;
     }
-    Arena a     = g->frame;
+    Arena a     = scratch;
     i64   nowms = os_time(g->os);
     i64   now   = g->sched.now;
     b32   req   = v->state==LIVE_DISCOVER || v->state==LIVE_WAITING ||
@@ -5352,7 +7101,17 @@ static void drawstrip(Gui *g)
         drawsesspicks(g, a, g->sess, v);
     }
     Strip st = {};
-    stripadd(&st, livelabel(v, v->state), {}, livecolor(g->pal, v->state));
+    stripadd(&st, livelabel(v, v->state), {},
+             v->paused && !v->busy ? g->pal->amber : livecolor(g->pal, v->state));
+    if (v->paused && v->busy && v->state!=LIVE_PAUSED) {
+        StripItem *it = stripadd(&st, "pausing before its next request", "pausing",
+                                 g->pal->amber);
+        if (it) {
+            it->tip = "Paused: the reply it is writing and the commands it "
+                      "calls go on, then the agent waits before its next model "
+                      "request until Resume or your message";
+        }
+    }
 
     if (v->busy && g->sess->readonly) {
         // Its records go to the other process: nothing here would see
@@ -5500,7 +7259,21 @@ static void drawstrip(Gui *g)
         }
         stripadd(&st, full, brief, g->pal->amber);
     }
-    if (v->state == LIVE_RELAY) {
+    if (v->state==LIVE_RELAY && v->relaywin) {
+        // The built-in model's session, whose window is closed
+        Buf b(&a, 128);
+        print(&b, "until Prospero's window opens");
+        if (v->relayuntil > nowms) {
+            print(&b, ", for up to ");
+            printsecs(&b, (v->relayuntil - nowms + 59999)/60000*60);
+        }
+        StripItem *it = stripadd(&st, finish(&b), "until the window opens");
+        if (it) {
+            it->tip = "Prospero's window runs the built-in model. Its turn "
+                      "resumes once the window opens, or ends after the "
+                      "endpoint's slow_retry_budget.";
+        }
+    } else if (v->state == LIVE_RELAY) {
         // A thin host's session, with no computer to make its calls
         Buf b(&a, 128 + v->model.len);
         print(&b, "until a computer offering ");
@@ -5609,6 +7382,8 @@ struct ComposeCb {
     i32         mention;   // and the '@' popup's rows, 0 if it is closed
     MentionEdit *edit;     // a pick's edit, queued for this frame to apply
     i32         cursor;    // the caret before this frame's keys, -1 if inactive
+    i32         selbeg;    // and the selection, for the '@' popup to put back
+    i32         selend;
     b32         hadsel;
     b32         recalled;  // history replaced the text
     b32         tab;       // Tab, kept out of the text, completes the pick
@@ -5627,12 +7402,15 @@ struct ComposeCb {
 // popup accepted is applied here first, its offsets checked against the
 // token they were taken from. The active box owns every key, so the
 // callback, inside it, is where they are seen.
-static i32 composecb(ImGuiInputTextCallbackData *d)
+static i32 composeedit(ImGuiInputTextCallbackData *d)
 {
     ComposeCb *c  = (ComposeCb *)d->UserData;
     ImGuiIO   &io = ImGui::GetIO();
     if (d->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) {
-        if (d->EventChar=='\t' && (c->slash || c->mention)) {
+        // Tab completes, but a pasted tab, which comes this way too,
+        // is only text
+        if (d->EventChar=='\t' && (c->slash || c->mention) &&
+                ImGui::IsKeyPressed(ImGuiKey_Tab)) {
             c->tab = 1;
             return 1;
         }
@@ -5661,6 +7439,8 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
             c->full = 1;
             return 0;
         }
+        // Read-only (the editor holds it), d->Buf is the draft itself
+        draftgrow(c->s, d->BufTextLen - (e->end - e->beg) + e->text.len);
         d->DeleteChars((i32)e->beg, (i32)(e->end - e->beg));
         d->InsertChars((i32)e->beg, e->text.cdata, e->text.cdata + e->text.len);
         d->CursorPos = d->SelectionStart = d->SelectionEnd = (i32)e->caret;
@@ -5686,10 +7466,15 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
         return 0;
     }
     // The '@' popup's rows, claimed as the slash popup's are, before
-    // histkey reads the same keys as history
+    // histkey reads the same keys as history. The box has already moved
+    // the caret a line for them, which would take it out of the mention
+    // and close the popup (#69), so that move is undone.
     if (c->mention) {
         i32 n = c->mention;
         *c->mentionsel = (*c->mentionsel + (up ? n-1 : 1)) % n;
+        d->CursorPos      = c->cursor;
+        d->SelectionStart = c->selbeg;
+        d->SelectionEnd   = c->selend;
         return 0;
     }
     b32     edge = d->CursorPos==c->cursor && !c->hadsel;
@@ -5707,6 +7492,7 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
         if (k.pos && (i<0 || text.len>=d->BufSize)) {
             break;
         }
+        draftgrow(c->s, text.len);  // read-only, d->Buf is the draft
         d->DeleteChars(0, d->BufTextLen);
         d->InsertChars(0, text.cdata, text.cdata+text.len);
         d->CursorPos = d->SelectionStart = d->SelectionEnd = d->BufTextLen;
@@ -5716,6 +7502,19 @@ static i32 composecb(ImGuiInputTextCallbackData *d)
     } break;
     }
     return 0;
+}
+
+// The box's callback: the edit, then room in the draft for the text it
+// leaves, which the box writes back before the callback is next called.
+// Every frame the box is active calls it (CallbackAlways), so the draft
+// is committed only as far as its text has reached (draftbuf).
+static i32 composecb(ImGuiInputTextCallbackData *d)
+{
+    i32 r = composeedit(d);
+    if (d->EventFlag != ImGuiInputTextFlags_CallbackCharFilter) {
+        draftgrow(((ComposeCb *)d->UserData)->s, d->BufTextLen);
+    }
+    return r;
 }
 
 // A context menu pick, as its key chord, queued for the next frame's
@@ -5752,9 +7551,113 @@ static void composechord(Gui *g, i32 act)
     io.AddKeyEvent(mod, false);
 }
 
+// A text field's context menu items: Undo, Redo, Cut, Copy, Paste and
+// Select all, the Prompt's and every other field's (fieldmenu). A fixed
+// field (read-only, or the Prompt while an editor has it) takes only
+// Copy and Select all. A pick waits for field id, active again, to do
+// it as its chord (fieldchord), from the selection it had: the menu
+// took the keyboard from it, and its return may select all of it.
+static void fieldmenuitems(Gui *g, Arena a, ImGuiID id, b32 fixed, b32 any)
+{
+    ImGuiInputTextState *st = ImGui::GetInputTextState(id);
+    b32 sel  = st && st->HasSelection();
+    b32 undo = st && st->Stb->undostate.undo_point>0;
+    b32 redo = st && st->Stb->undostate.redo_point<IMSTB_TEXTEDIT_UNDOSTATECOUNT;
+    b32 clip = ImGui::GetClipboardText() && *ImGui::GetClipboardText();
+    i32 act  = CM_NONE;
+    g->cmenushown = 1;
+    act = ImGui::MenuItem("Undo", cmdkey(g, &a, "Z"), false, undo && !fixed) ? CM_UNDO : act;
+    itemrect(g, RECT_CMUNDO);
+    act = ImGui::MenuItem("Redo", g->mac ? "Cmd+Shift+Z" : "Ctrl+Y", false, redo && !fixed) ? CM_REDO : act;
+    itemrect(g, RECT_CMREDO);
+    ImGui::Separator();
+    act = ImGui::MenuItem("Cut", cmdkey(g, &a, "X"), false, sel && !fixed) ? CM_CUT : act;
+    itemrect(g, RECT_CMCUT);
+    act = ImGui::MenuItem("Copy", cmdkey(g, &a, "C"), false, sel) ? CM_COPY : act;
+    itemrect(g, RECT_CMCOPY);
+    act = ImGui::MenuItem("Paste", cmdkey(g, &a, "V"), false, clip && !fixed) ? CM_PASTE : act;
+    itemrect(g, RECT_CMPASTE);
+    act = ImGui::MenuItem("Select all", cmdkey(g, &a, "A"), false, any) ? CM_SELALL : act;
+    itemrect(g, RECT_CMSELALL);
+    g->cmenustate = (undo ? 1 : 0) | (redo ? 2 : 0) | (sel ? 4 : 0) | (clip ? 8 : 0);
+    if (act) {
+        g->menuact    = act;
+        g->menuid     = id;
+        g->menuwait   = 0;
+        g->menusel[0] = st ? st->Stb->select_start : -1;
+        g->menusel[1] = st ? st->Stb->select_end : -1;
+        g->menusel[2] = st ? st->Stb->cursor : -1;
+        ImGui::ActivateItemByID(id);
+        scheddirty(&g->sched);
+    }
+}
+
+// After field id: a context menu pick waiting for it, done once it is
+// active again. The frame it comes back, its selection as the menu
+// found it, or its caret at the end if it had none.
+static void fieldchord(Gui *g, ImGuiID id)
+{
+    if (!g->menuact || g->menuid!=id) {
+        return;
+    }
+    ImGuiContext        &c  = *GImGui;
+    ImGuiInputTextState *st = ImGui::GetInputTextState(id);
+    if (c.ActiveId==id && st && c.ActiveIdIsJustActivated) {
+        i32 n = st->TextLen;
+        i32 s = g->menusel[0], e = g->menusel[1], k = g->menusel[2];
+        if (s < 0) {
+            s = e = k = n;
+        }
+        st->Stb->select_start = s<n ? s : n;
+        st->Stb->select_end   = e<n ? e : n;
+        st->Stb->cursor       = k<n ? k : n;
+        st->CursorAnimReset();
+        scheddirty(&g->sched);
+    } else if (c.ActiveId==id && st) {
+        composechord(g, g->menuact);
+        g->menuact = 0;
+    } else if (++g->menuwait > 30) {
+        g->menuact = 0;  // the field never came back
+    } else {
+        scheddirty(&g->sched);
+    }
+}
+
+// The last item, a text field holding buf, its context menu (#66): on a
+// right click in it, or as asked by the keyboard or an assistive tool
+// (uirclicked). Called after the field's other marks (axname, itemrect),
+// since the menu's items come after it.
+static void fieldmenu(Gui *g, Arena a, char const *buf, b32 fixed)
+{
+    ImGuiID id = ImGui::GetItemID();
+    if (!id) {
+        return;
+    }
+    b32 hover = ImGui::IsMouseReleased(ImGuiMouseButton_Right) &&
+                ImGui::IsMouseHoveringRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()) &&
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+                !(GImGui->LastItemData.ItemFlags & ImGuiItemFlags_Disabled);
+    axmenu(g);
+    b32 open = hover || axmenuasked(g, id);
+    ImGui::PushOverrideID(id);
+    if (open) {
+        ImGui::OpenPopup("##fieldmenu");
+    }
+    if (ImGui::BeginPopup("##fieldmenu")) {
+        fieldmenuitems(g, a, id, fixed, buf && *buf);
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    fieldchord(g, id);
+}
+
+// A model a session switched to or started on, for the pickers' Recent
+// (defined below, with them)
+static void modelused(Gui *, Arena, GuiHost *, Str endpoint, Str model, Str near);
+
 // Run a slash command typed in the box (parseslash). Sent commands
 // clear the box, keeping the text to put back if the command fails.
-static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
+static void runslash(Gui *g, Arena scratch, GuiSession *s, Slash sl, Str text)
 {
     s->note = {};
     if (sl.err.len) {
@@ -5777,6 +7680,8 @@ static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
             return;
         } else if ((sent = hostcan(h, "model"))) {
             guimodel(g, s, sl.arg);
+            ModelPick t = modeltyped(h, sl.arg);
+            modelused(g, scratch, h, t.endpoint, t.model, s->view ? s->view->endpoint : Str{});
         }
         break;
     case SLASH_SHELL:
@@ -5787,6 +7692,16 @@ static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
             return;
         } else if ((sent = hostcan(h, "shell"))) {
             guishell(g, s, sl.arg);
+        }
+        break;
+    case SLASH_EFFORT:
+        if (!sl.arg.len) {
+            g->pickeffort = s;  // the Prompt's effort picker
+            draftput(g, s, "");
+            drafttyped(&s->dclock, g->sched.now);
+            return;
+        } else if ((sent = hostcan(h, "effort"))) {
+            guieffort(g, s, sl.arg=="default" ? Str{} : sl.arg);
         }
         break;
     case SLASH_RENAME:
@@ -5801,7 +7716,7 @@ static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
         break;
     case SLASH_SIDE:
         if (sessparent(s).len) {
-            setnote(g, s, concat(&g->frame, "/side: ", sidewhy(g, s)), 1);
+            setnote(g, s, concat(&scratch, "/side: ", sidewhy(g, s)), 1);
             return;
         } else if ((sent = hostcap(h, "side"))) {
             guiside(g, s, {});
@@ -5810,7 +7725,7 @@ static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
     case SLASH_WORKTREE: {
         Str why = wtwhy(g, s);
         if (why.len) {
-            setnote(g, s, concat(&g->frame, "/worktree: ", why), 1);
+            setnote(g, s, concat(&scratch, "/worktree: ", why), 1);
             return;
         } else if (!sl.arg.len) {
             draftput(g, s, "");
@@ -5838,11 +7753,27 @@ static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
             why = "Plan mode is not on";
         }
         if (why.len) {
-            setnote(g, s, concat(&g->frame, "/plan: ", why), 1);
+            setnote(g, s, concat(&scratch, "/plan: ", why), 1);
             return;
         }
         guimode(g, s, sl.off ? Str("default") : Str("plan"));
         sent = 1;
+    } break;
+    case SLASH_PAUSE:
+    case SLASH_CONTINUE: {
+        b32 cont = sl.cmd == SLASH_CONTINUE;
+        Str why  = hostcap(h, "pause") ? pausewhy(g, s, cont) : Str{};
+        if (why.len) {
+            setnote(g, s, concat(&scratch, slashinfo[sl.cmd].name,
+                                 concat(&scratch, ": ", why)), 1);
+            return;
+        } else if ((sent = hostcap(h, "pause"))) {
+            if (cont) {
+                guicontinue(g, s);
+            } else {
+                guipause(g, s);
+            }
+        }
     } break;
     case SLASH_BACKGROUND:
         // As Cmd+B, everything the turn waits for
@@ -5855,7 +7786,7 @@ static void runslash(Gui *g, GuiSession *s, Slash sl, Str text)
         break;
     }
     if (!sent) {
-        Arena a = g->frame;
+        Arena a = scratch;
         setnote(g, s, concat(&a, slashinfo[sl.cmd].name,
                              ": this host's engine is too old for it; update the engine"), 1);
         return;
@@ -5891,6 +7822,8 @@ static void drawslash(Gui *g, Arena a, Str text, Slice<SkillItem> skills, ImVec2
             SlashInfo c = slashpickinfo(&a, picks[i], skills);
             ImGui::PushID((i32)i);
             ImGui::Selectable(heads[i], i==g->slashsel, 0, v2(w, 0));
+            axselected(g, i==g->slashsel);
+            axname(g, c.args.len ? concat(&a, concat(&a, c.name, " "), c.args) : c.name);
             ImGui::PopID();
             ImGui::SameLine();
             ImGui::TextDisabled("%s", cstr0(&a, utf8head(c.desc, 120)));
@@ -5930,8 +7863,10 @@ static Str mentionelide(Arena *a, Str s, f32 w)
 // popup does not, so the caret keeps blinking and typing goes on. It draws
 // with no rows too, so that the adapter's one line — no files match,
 // indexing, a folder it could not list — is not written to nobody.
-static void drawmention(Gui *g, Arena a, MentionSrc *src, ImVec2 at, f32 maxw)
+// Returns the row an assistive tool pressed, else -1.
+static i32 drawmention(Gui *g, Arena a, MentionSrc *src, ImVec2 at, f32 maxw)
 {
+    i32 hit = -1;
     ImGui::SetNextWindowPos(at, ImGuiCond_Always, v2(0, 1));
     ImGuiWindowFlags f = ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoTitleBar |
                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
@@ -5980,7 +7915,10 @@ static void drawmention(Gui *g, Arena a, MentionSrc *src, ImVec2 at, f32 maxw)
             char        *name = cstr0(&a, c->name);
             ImGui::PushID(i);
             ImVec2 p = ImGui::GetCursorScreenPos();
-            ImGui::Selectable("##row", s, 0, v2(w, lh));
+            hit = ImGui::Selectable("##row", s, 0, v2(w, lh)) ? i : hit;  // by a tool only
+            axrole(g, AX_LISTITEM);
+            axselected(g, s);
+            axname(g, c->dir.len && !c->sid.len ? concat(&a, c->name, concat(&a, " in ", c->dir)) : c->name);
             ImGui::PopID();
             // Drawn over the row, so each part keeps its own color: the
             // cue, the kind's glyph, the name, and the folder it is in
@@ -6046,15 +7984,16 @@ static void drawmention(Gui *g, Arena a, MentionSrc *src, ImVec2 at, f32 maxw)
         keepset(&g->mentionstatus, src->status);
     }
     ImGui::End();
+    return hit;
 }
 
 
 // The images attached to the draft: thumbnails above the box, in rows,
 // each with an x that removes it, dimmed while they are sent.
-static void drawattached(Gui *g, GuiSession *s)
+static void drawattached(Gui *g, Arena scratch, GuiSession *s)
 {
     AttBox     *x    = s->att;
-    Arena       a    = g->frame;
+    Arena       a    = scratch;
     f32         sc   = g->scale;
     f32         box  = (f32)ATT_THUMB * sc;
     f32         gap  = 6*sc;
@@ -6121,9 +8060,13 @@ static void drawattached(Gui *g, GuiSession *s)
         ImGui::BeginDisabled(busy);
         b32 go  = ImGui::InvisibleButton("##remove", v2(2*rad, 2*rad));
         b32 hov = ImGui::IsItemHovered();
+        axname(g, concat(&a, "Remove ", m->label.len ? m->label : Str("pasted image")));
         ImGui::EndDisabled();
         if (!busy) {
-            itemnamed(g, "attach remove");
+            itemnamed(g, "attach remove");  // the last one's, as names go
+            if (i == 0) {
+                itemnamed(g, "attach first remove");
+            }
             itemtip("Remove it");
             f32 d = rad*0.4f;
             dl->AddCircleFilled(k, rad, hov ? g->pal->bad : g->pal->paneldim);
@@ -6133,6 +8076,8 @@ static void drawattached(Gui *g, GuiSession *s)
 
         ImGui::SetCursorScreenPos(c0);
         ImGui::InvisibleButton("##att", v2(box, box));
+        axrole(g, m->file ? AX_TEXT : AX_IMAGE);  // nothing to press: its tooltip says what
+        axname(g, m->label.len ? m->label : Str("Pasted image"));
         if (ImGui::IsItemHovered()) {
             Buf b(&a, 128 + m->label.len);
             print(&b, m->label.len ? m->label : Str("Pasted"));
@@ -6200,6 +8145,71 @@ static i32 askwaits(View *v)
     return WAITS_NONE;
 }
 
+// What Send would make of the Prompt's draft (promptsend), for a plan
+// card's Approve with message: nothing; a message, text or attachments;
+// something else, a command or a skill, which never answers a plan; or
+// a wait, while images go or a skill is fetched.
+static i32 draftkind(GuiSession *s)
+{
+    Str p = trim(draftstr(s));
+    if (parseslash(p).cmd) {
+        return DRAFT_OTHER;
+    } else if (s->fetchid && p.len) {
+        return DRAFT_WAIT;
+    } else if (parseskill(p, s->skills).skill.len && hostcap(s->host, "skills")) {
+        return DRAFT_OTHER;
+    } else if (s->att && s->att->state!=ATT_IDLE) {
+        return DRAFT_WAIT;
+    } else if ((s->att && s->att->len) || p.len) {
+        return DRAFT_MSG;
+    }
+    return DRAFT_NONE;
+}
+
+// Send the Prompt's draft, s's, the session open. With req, a plan's ask
+// waiting, a message sent (not a command or a skill) then answers it with
+// decision, a literal (planwith): Send keeps planning, "deny"; the card's
+// Approve with message approves, "allow" or "clear" (#46). With
+// attachments the answer follows the message's final send (attachnext).
+// Mirrored by draftkind.
+static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
+{
+    Str   p  = trim(draftstr(s));
+    Slash sl = parseslash(p);
+    Slash sk = parseskill(p, s->skills);
+    b32   sent = 0;
+    if (sl.cmd) {
+        runslash(g, a, s, sl, p);
+    } else if (s->fetchid && p.len) {
+        setnote(g, s, concat(&a, concat(&a, "wait for ", s->fetchskill), " to be fetched"), 1);
+    } else if (sk.skill.len && hostcap(s->host, "skills")) {
+        draftdone(&s->dclock);
+        guiskillgo(g, s, sk.skill, sk.arg, p);
+        draftput(g, s, "");
+    } else if (s->att && s->att->state!=ATT_IDLE) {
+        setnote(g, s, "wait for the images being sent", 1);
+    } else if (s->att && s->att->len) {
+        // A token deleted from the box takes its attachment with it, so
+        // the message sent and the box cannot disagree
+        mentionreconcile(g, a, s, p);
+        draftdone(&s->dclock);
+        s->keepreq = req.len ? clone(&g->perm, req) : Str{};
+        s->keepans = req.len ? decision : Str{};
+        attachsend(g, s, p);
+        draftput(g, s, "");
+    } else if (p.len) {
+        draftdone(&s->dclock);  // the prompt clears the engine's draft
+        guiprompt(g, p);
+        draftput(g, s, "");
+        s->note      = {};  // sent: no note, fixed or not
+        s->notefixed = 0;
+        sent = 1;
+    }
+    if (sent && req.len) {
+        planwith(g, s, req, decision);
+    }
+}
+
 static void drawprompt(Gui *g)
 {
     View       *v   = g->view;
@@ -6207,9 +8217,13 @@ static void drawprompt(Gui *g)
     b32         can = g->sess && g->sess->view && !g->sess->readonly && !g->quitting &&
                       (hostlive(g, g->sess) || g->enginekind==ENGINE_FAKE);
     b32         editing = g->edsess && g->edsess==s && !g->edplan;
+    // With no session open, the box has nowhere to send its text, so
+    // it is disabled rather than taking a draft it can never use (#67)
+    b32         none    = !g->sess;
     char       *buf     = draftbuf(g, s);
     Arena       a       = g->frame;
     b32         wasshown = g->mentionshown;  // last frame's: the Esc test's
+    b32         wasslash = g->slashshown;    // likewise
     i32         wasrows  = g->mentionrows;   // and its rows, for the callback's
     // Views of last frame's pick and query, which nothing changes before
     // they are last read: the query after its compare, the pick in
@@ -6217,7 +8231,6 @@ static void drawprompt(Gui *g)
     Str         waspath  = keepstr(&g->mentionpath);   // its pick, to keep
     Str         wasquery = keepstr(&g->mentionquery);  // and its query
     g->slashshown   = 0;
-    g->cmenushown   = 0;
     g->histshown    = 0;
     g->attshown     = 0;
     g->attready     = 0;
@@ -6227,7 +8240,7 @@ static void drawprompt(Gui *g)
     g->modelsshown  = 0;
     // mentionpath and mentionquery are not reset here: they are how the
     // next fill re-finds the pick among the rows it makes (below)
-    drawstrip(g);
+    drawstrip(g, a);
     ImGui::Dummy(v2(0, 2*g->scale));  // its lists apart from the box below
 
     // A line for the editor at work, else the latest command's outcome,
@@ -6242,7 +8255,7 @@ static void drawprompt(Gui *g)
         ImGui::TextDisabled("editing in %s...", cstr0(&a, g->edname));
         ImGui::SameLine();
         if (ImGui::SmallButton("Cancel")) {
-            editcancel(g);
+            editcancel(g, a);
             editing = 0;
         }
         itemtip("Stop the editor, leaving the draft as it was");
@@ -6256,7 +8269,7 @@ static void drawprompt(Gui *g)
         ImGui::PopStyleColor();
     }
     if (g->sess && g->sess->att && g->sess->att->len) {
-        drawattached(g, g->sess);
+        drawattached(g, a, g->sess);
     }
 
     ImGui::PushID(s);
@@ -6274,8 +8287,19 @@ static void drawprompt(Gui *g)
 
     // The slash popup while its first word is typed: its pick, which
     // Tab completes, as does Enter on a word typed in part (below)
+    // Esc closes it before it reaches the turn, as for the '@' popup
+    // below, and it stays closed while its word is there
     Str        text  = draftstr(s);
     Slice<i32> picks = active && !editing ? slashpicks(&a, text, s->skills) : Slice<i32>{};
+    b32        esctaken = 0;  // this frame's Esc closed something
+    s->slashmute = s->slashmute && picks.len;
+    if (picks.len && !s->slashmute && wasslash && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        s->slashmute = 1;
+        esctaken     = 1;
+        ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##slashkeys"),
+                           ImGuiInputFlags_LockThisFrame);
+    }
+    picks = s->slashmute ? Slice<i32>{} : picks;
     i32        slash = (i32)picks.len;
     i32        pick  = SLASH_NONE;
     if (slash) {
@@ -6307,14 +8331,31 @@ static void drawprompt(Gui *g)
     // Esc closes the '@' popup before it reaches the turn: the key is
     // taken here, ahead of escapecancel's Shortcut, which honours key
     // ownership, as ##pathkeys does in the path field
-    if (wasshown && m0.on && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+    if (!esctaken && wasshown && m0.on && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         s->mutebeg = (i32)m0.beg;
+        esctaken   = 1;
         ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##mentionkeys"),
                            ImGuiInputFlags_LockThisFrame);
     }
+    // Esc while recalling empties the box (composecb). Else, with nothing
+    // else to close, it leaves the box, keeping the draft, before the box
+    // runs, where ImGui's own Esc would undo the edit. Mid-turn the
+    // transcript says that Esc again stops it (drawtoast).
+    if (!esctaken && active && !s->hist && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##promptleave"),
+                           ImGuiInputFlags_LockThisFrame);
+        ImGui::ClearActiveID();
+        active = 0;
+        if (g->sess==s && v && v->busy) {
+            g->eschint   = s;
+            g->eschintat = g->sched.now;
+        }
+    }
+    if (active) {
+        g->eschint = 0;  // back in the box: the hint is done
+    }
 
-    // Esc while recalling empties the box (composecb), else it cancels
-    // the turn
+    // Then, with the box left, Esc cancels the turn
     if (!s->hist) {
         escapecancel(g);
     }
@@ -6325,20 +8366,10 @@ static void drawprompt(Gui *g)
     // here (the transcript's find bar takes its own Ctrl+G).
     ImGuiIO &io   = ImGui::GetIO();
     ImGuiKey ctrl = g->mac ? ImGuiMod_Super : ImGuiMod_Ctrl;
-    if (!editing && io.KeyMods==ctrl && ImGui::IsKeyPressed(ImGuiKey_G, false) &&
+    if (!editing && !none && io.KeyMods==ctrl && ImGui::IsKeyPressed(ImGuiKey_G, false) &&
             ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows)) {
         editstart(g, a, s);
         editing = g->edsess==s && !g->edplan;
-    }
-
-    // A context menu pick, once the box is active again: as its chord
-    if (g->menuact && active && !GImGui->ActiveIdIsJustActivated) {
-        composechord(g, g->menuact);
-        g->menuact = 0;
-    } else if (g->menuact && ++g->menuwait>30) {
-        g->menuact = 0;  // the box never came back
-    } else if (g->menuact) {
-        scheddirty(&g->sched);
     }
 
     ComposeCb cb = {};
@@ -6354,6 +8385,8 @@ static void drawprompt(Gui *g)
     st = ImGui::GetInputTextState(id);
     if (st && active) {
         cb.cursor = st->GetCursorPos();
+        cb.selbeg = st->GetSelectionStart();
+        cb.selend = st->GetSelectionEnd();
         cb.hadsel = st->HasSelection();
     }
 
@@ -6371,23 +8404,60 @@ static void drawprompt(Gui *g)
     // Paste: an image, or an image file, the clipboard holds is attached,
     // the key kept from the box
     if (active && !editing && g->sess && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_V) &&
-            attachpaste(g, s)) {
+            attachpaste(g, a, s)) {
         ImGui::SetKeyOwner(ImGuiKey_V, ImGui::GetID("##attachpaste"), ImGuiInputFlags_LockThisFrame);
         g->promptfocus = 1;
     }
 
-    f32 bw = 1.5f*ImGui::GetFrameHeight();  // its buttons' icons
-    ImVec2 size = v2(ImGui::GetContentRegionAvail().x - bw - ImGui::GetStyle().ItemSpacing.x,
+    // Its buttons, icons in two columns beside it
+    f32 bw = 1.5f*ImGui::GetFrameHeight();
+    ImVec2 size = v2(ImGui::GetContentRegionAvail().x - 2*bw - 2*ImGui::GetStyle().ItemSpacing.x,
                      ImGui::GetContentRegionAvail().y);
     i32 selbefore = g->mentionsel;  // the pick before this frame's keys
     ImGui::PushID(s);
+    ImGui::BeginDisabled(none);
+    // Room for what the box may write before its callback: the text it
+    // held as it lost focus, given back in its next frame
+    ImGuiContext *ctx = ImGui::GetCurrentContext();
+    if (ctx->InputTextDeactivatedState.ID == id) {
+        draftgrow(s, ctx->InputTextDeactivatedState.TextA.Size);
+    }
     b32 send = ImGui::InputTextMultiline("##prompt", buf, DRAFT_MAX+1, size, flags, composecb, &cb);
+    ImGui::EndDisabled();
     b32 edited = ImGui::IsItemEdited();
     g->promptend = g->promptend==2 ? 0 : g->promptend;
     ImGui::PopID();
+    fieldchord(g, id);  // a pick from its context menu, below
+    axkey(g, AXKEY_PROMPT);  // the same to a tool in every session
+    axname(g, "Prompt");
+    axmenu(g);  // its context menu, opened below
     itemrect(g, RECT_PROMPT);
+    dragplace(g, DROPTO_ATTACH);
     ImVec2 r0 = ImGui::GetItemRectMin();
     ImVec2 r1 = ImGui::GetItemRectMax();
+    if (none && !buf[0]) {
+        // Disabled, and why: what to do first (#67)
+        Str hint = nosetup(g) ? Str("Set up a model first: see the transcript")
+                   : g->mac   ? Str("Start a session to write a prompt: Session "
+                                    "\xe2\x86\x92 New session... (Cmd+N)")
+                              : Str("Start a session to write a prompt: Session "
+                                    "\xe2\x86\x92 New session... (Ctrl+N)");
+        ImVec2 fp   = ImGui::GetStyle().FramePadding;
+        ImGui::GetWindowDrawList()->AddText(v2(r0.x + fp.x, r0.y + fp.y),
+                                            ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                                            hint.cdata, hint.cdata + hint.len);
+    } else if (!none && !buf[0] && v && v->busy && planask(v)>=0) {
+        // A plan waits: what is sent keeps planning (planwith)
+        Str    hint = "What to change in the plan: Send keeps planning";
+        ImVec2 fp   = ImGui::GetStyle().FramePadding;
+        ImGui::GetWindowDrawList()->AddText(v2(r0.x + fp.x, r0.y + fp.y),
+                                            ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                                            hint.cdata, hint.cdata + hint.len);
+    }
+    if (cb.recalled) {
+        imedrop(g, s->draftid);
+        axtextput(g, s->draftid, {(u8 *)buf, (iz)__builtin_strlen(buf)});
+    }
     if (edited && !cb.recalled) {
         // Typed: the draft, kept once typing pauses, out of history. A note
         // marked fixed is what typing must not take away, as a mention's
@@ -6399,7 +8469,10 @@ static void drawprompt(Gui *g)
         drafttyped(&s->dclock, g->sched.now);
     }
     // Not from under a dialog: the focus waits until it closes
-    if (cb.escaped || (g->promptfocus && g->sess==s && !ImGui::GetTopMostPopupModal())) {
+    if (none && ImGui::GetActiveID()==id) {
+        ImGui::ClearActiveID();  // the session it was in has closed
+    }
+    if (!none && (cb.escaped || (g->promptfocus && g->sess==s && !ImGui::GetTopMostPopupModal()))) {
         ImGui::ActivateItemByID(id);
         g->promptfocus = 0;
         g->promptend   = g->promptend ? 2 : 0;  // the caret moved next frame
@@ -6414,8 +8487,10 @@ static void drawprompt(Gui *g)
     }
     SlashInfo c = pick ? slashpickinfo(&a, pick, s->skills) : SlashInfo{};
     if (pick && (cb.tab || (send && text!=c.name))) {
-        // Completed rather than sent, the box kept active
-        draftput(g, s, c.args.len ? concat(&a, c.name, " ") : c.name);
+        // Completed rather than sent, the box kept active: Tab as far as
+        // the picks agree, Enter to the pick
+        draftput(g, s, cb.tab ? slashtab(&a, text, picks, g->slashsel, s->skills)
+                              : c.args.len ? concat(&a, c.name, " ") : c.name);
         drafttyped(&s->dclock, g->sched.now);
         send = 0;
     }
@@ -6499,8 +8574,18 @@ static void drawprompt(Gui *g)
     if (cb.full) {
         setnote(g, s, "the message is full: delete some text, then pick again", 1);
     }
+    // The popup while a mention is on, even with no row to list: its line
+    // is then all there is to say (no files match, indexing, a folder it
+    // could not list), and the accept below still needs a candidate, so
+    // Enter sends as it does with no pick. A row a tool pressed is the
+    // pick, taken as Tab takes it.
+    i32 hit = -1;
+    if (m1.on && ImGui::GetActiveID()==id) {
+        hit = drawmention(g, a, &msrc, v2(r0.x, r0.y), 0.7f*(r1.x - r0.x));
+    }
+    g->mentionsel = hit>=0 ? hit : g->mentionsel;
     MentionCand *cand = rows && g->mentionsel<rows ? &msrc.cands.data[g->mentionsel] : 0;
-    if (cand && hadkeys && (cb.tab || (send && !io.KeyShift && !io.KeyCtrl))) {
+    if (cand && hadkeys && (hit>=0 || cb.tab || (send && !io.KeyShift && !io.KeyCtrl))) {
         Str t   = mentiontext(&a, cand->path, cand->isdir);
         Str was = span(now.data+m1.beg, now.data+m1.end);  // to check, as it is now
         if (t.len && !mentionqueue(&s->medit, m1.beg, m1.end, was, t)) {
@@ -6522,87 +8607,58 @@ static void drawprompt(Gui *g)
     if (slash && ImGui::GetActiveID()==id) {
         drawslash(g, a, draftstr(s), s->skills, v2(r0.x, r0.y));
     }
-    // The popup while a mention is on, even with no row to list: its line
-    // is then all there is to say (no files match, indexing, a folder it
-    // could not list), and the accept above still needs a candidate, so
-    // Enter sends as it does with no pick
-    if (m1.on && ImGui::GetActiveID()==id) {
-        drawmention(g, a, &msrc, v2(r0.x, r0.y), 0.7f*(r1.x - r0.x));
-    }
 
-    // The context menu
-    if (ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::IsMouseHoveringRect(r0, r1) &&
-            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+    // The context menu, on the box (a11y: axmenu marks it, above)
+    if (!none && ((ImGui::IsMouseReleased(ImGuiMouseButton_Right) && ImGui::IsMouseHoveringRect(r0, r1) &&
+            ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) || axmenuasked(g, id))) {
         ImGui::OpenPopup("##composemenu");
     }
     if (ImGui::BeginPopup("##composemenu")) {
-        g->cmenushown = 1;
-        st = ImGui::GetInputTextState(id);
-        b32 sel  = st && st->HasSelection();
-        b32 undo = st && st->Stb->undostate.undo_point>0;
-        b32 redo = st && st->Stb->undostate.redo_point<IMSTB_TEXTEDIT_UNDOSTATECOUNT;
-        b32 clip = ImGui::GetClipboardText() && *ImGui::GetClipboardText();
-        b32 any  = draftstr(s).len > 0;
-        i32 act  = CM_NONE;
-        act = ImGui::MenuItem("Undo", cmdkey(g, &a, "Z"), false, undo && !editing) ? CM_UNDO : act;
-        itemrect(g, RECT_CMUNDO);
-        act = ImGui::MenuItem("Redo", g->mac ? "Cmd+Shift+Z" : "Ctrl+Y", false, redo && !editing) ? CM_REDO : act;
-        itemrect(g, RECT_CMREDO);
+        fieldmenuitems(g, a, id, editing, draftstr(s).len>0);
         ImGui::Separator();
-        act = ImGui::MenuItem("Cut", cmdkey(g, &a, "X"), false, sel && !editing) ? CM_CUT : act;
-        itemrect(g, RECT_CMCUT);
-        act = ImGui::MenuItem("Copy", cmdkey(g, &a, "C"), false, sel) ? CM_COPY : act;
-        itemrect(g, RECT_CMCOPY);
-        act = ImGui::MenuItem("Paste", cmdkey(g, &a, "V"), false, clip && !editing) ? CM_PASTE : act;
-        itemrect(g, RECT_CMPASTE);
-        act = ImGui::MenuItem("Select all", cmdkey(g, &a, "A"), false, any) ? CM_SELALL : act;
-        itemrect(g, RECT_CMSELALL);
-        ImGui::Separator();
-        b32 ed = !g->edproc && editorcmd(g, &a).len;
+        Str edwhy = editorwhy(g, s, &a);
+        b32 ed    = !edwhy.len;
         if (ImGui::MenuItem("Open in editor", "Ctrl+G", false, ed)) {
             editstart(g, a, s);
         }
         itemrect(g, RECT_CMEDITOR);
-        if (!editorcmd(g, &a).len) {
-            itemtip("Set [ui] editor in the settings, or $VISUAL or $EDITOR");
+        if (edwhy.len) {
+            whytip(edwhy);
         }
-        g->cmenustate = (undo ? 1 : 0) | (redo ? 2 : 0) | (sel ? 4 : 0) | (clip ? 8 : 0) | (ed ? 16 : 0);
-        if (act) {
-            g->menuact  = act;
-            g->menuwait = 0;
-            ImGui::ActivateItemByID(id);
-            scheddirty(&g->sched);
-        }
+        g->cmenustate |= ed ? 16 : 0;
         ImGui::EndPopup();
     }
 
+    // Every button always there, disabled when it can do nothing, so
+    // that none moves as a turn begins or ends: Send (Steer) and Attach,
+    // Stop and Folder, Pause (Resume) and Terminal
     ImGui::SameLine();
     ImGui::BeginGroup();
     ImGui::BeginDisabled(!can || editing);
     send |= ImGui::Button(v->busy ? ICON_REPLY "##send" : ICON_SEND "##send", v2(bw, 0));
     itemnamed(g, "send");
+    axname(g, v->busy ? Str("Steer") : Str("Send"));
     i32 waits = v->busy ? askwaits(v) : WAITS_NONE;
     itemtip(!v->busy               ? "Send the prompt (Enter; Shift+Enter for a new line)"
+            : planask(v) >= 0       ? "Keep planning: the plan is not approved, and the agent "
+                                      "reads this as what to change in it (Enter)"
             : waits==WAITS_QUESTION ? "Steer: send to the running turn, which the agent reads "
                                       "with your answers to its questions (Enter)"
             : waits==WAITS_ASK      ? "Steer: send to the running turn, which the agent reads "
                                       "once you answer what it asks (Enter)"
+            : v->paused             ? "Steer: send to the paused turn, which ends the pause: "
+                                      "the agent reads it at its next step (Enter)"
                                     : "Steer: send to the running turn, which the agent reads "
                                       "at its next step (Enter)");
-    if (v->busy) {
-        if (ImGui::Button(ICON_STOP "##stop", v2(bw, 0))) {
-            guicancel(g, g->sess);
-        }
-        itemnamed(g, "stop");
-        itemtip("Stop: cancel the turn, killing any command it runs (Esc)");
-    }
     ImGui::EndDisabled();
-    if (g->sess && hostcap(s->host, "images")) {
-        Str why = attachwhy(s);
+    ImGui::SameLine();
+    if (g->sess) {
+        Str why = !hostcap(s->host, "images") ? Str("This host's engine takes no attachments")
+                                              : attachwhy(s);
         why = why.len ? why : attachpending(g, s);
         ImGui::BeginDisabled(why.len>0 || editing);
         if (ImGui::Button(ICON_ATTACH "##attach", v2(bw, 0))) {
-            attachpick(g, s);
+            attachpick(g, a, s);
         }
         ImGui::EndDisabled();
         itemnamed(g, "attach");
@@ -6612,9 +8668,21 @@ static void drawprompt(Gui *g)
                      "to the next message; or type @ in the prompt to mention a "
                      "file (its text is attached too)")
                : Str("Attach an image (PNG, JPEG, GIF, WebP, BMP) to the next message"));
+    } else {
+        ImGui::Dummy(v2(bw, ImGui::GetFrameHeight()));
     }
+
+    ImGui::BeginDisabled(!can || editing || !v->busy);
+    if (ImGui::Button(ICON_STOP "##stop", v2(bw, 0))) {
+        guicancel(g, g->sess);
+    }
+    ImGui::EndDisabled();
+    itemnamed(g, "stop");
+    whytip(v->busy ? Str("Stop: cancel the turn, killing any command it runs (Esc)")
+                   : Str("Stop: cancels a running turn (Esc); nothing runs now"));
+    ImGui::SameLine();
     if (g->sess) {
-        // Its folder and its terminal, as the Session menu opens them
+        // Its folder, as the Session menu opens it
         Str wwhy = {};
         Str cwd  = sesswork(g, &a, s, &wwhy);
         ImGui::BeginDisabled(wwhy.len > 0);
@@ -6624,6 +8692,42 @@ static void drawprompt(Gui *g)
         ImGui::EndDisabled();
         itemnamed(g, "prompt folder");
         whytip(wwhy.len ? wwhy : concat(&a, "Open working folder: ", cwd));
+    } else {
+        ImGui::Dummy(v2(bw, ImGui::GetFrameHeight()));
+    }
+
+    // Pause, which becomes Resume while paused: never in reply to the
+    // turn's own progress, so a click cannot land on the other one
+    b32 paused = g->sess && v->paused;
+    Str pwhy   = !can ? Str("Open the session") : pausewhy(g, s, paused);
+    ImGui::BeginDisabled(pwhy.len>0 || editing);
+    if (ImGui::Button(paused ? ICON_CONTINUE "###pause" : ICON_PAUSE "###pause", v2(bw, 0))) {
+        if (paused) {
+            guicontinue(g, s);
+        } else {
+            guipause(g, s);
+        }
+    }
+    ImGui::EndDisabled();
+    itemnamed(g, "pause");
+    if (paused) {
+        whytip(pwhy.len ? pwhy :
+               v->busy || v->contmsg ?
+               Str("Resume: the agent goes on from where it paused (/continue)") :
+               Str("Resume: end the pause. The turn ended on its own, so nothing "
+                   "starts until a message, job or subagent starts it (/continue)"));
+    } else {
+        whytip(pwhy.len ? concat(&a, "Pause: the agent finishes its reply, then holds "
+                                 "before its next model request; ", pwhy) :
+               Str("Pause: the agent finishes the reply it is writing and the "
+                   "commands it calls, then holds before its next model request; "
+                   "a reply that ends the turn ends it, with no reminders. Its "
+                   "subagents pause too, and the pause outlasts a restart. Your "
+                   "next message or Resume ends it; Stop cuts the agent off now "
+                   "(/pause)"));
+    }
+    ImGui::SameLine();
+    if (g->sess) {
         // The Terminal pane, on any host, else why not; only the fake
         // agent, which has no terminals, opens an external one instead
         b32 fake = g->enginekind==ENGINE_FAKE && s->host->kind==GH_ENGINE;
@@ -6641,7 +8745,8 @@ static void drawprompt(Gui *g)
         whytip(why.len ? why :
                fake ? Str("Open in external terminal: its shell in its folder, as the "
                           "fake agent has no terminal tabs")
-                    : Str("Terminal: its shell in its folder, in the Terminal pane (Ctrl+`)"));
+                    : concat(&a, concat(&a, Str("Terminal: its shell in its folder, in the "
+                                                "Terminal pane ("), termkey(g, &a, 0)), Str(")")));
     }
     if (s->hist) {
         // Which of the session's messages the box holds: oldest is 1
@@ -6659,32 +8764,11 @@ static void drawprompt(Gui *g)
     }
     ImGui::EndGroup();
     if (send && can && !editing) {
-        Str   p  = trim(draftstr(s));
-        Slash sl = parseslash(p);
-        Slash sk = parseskill(p, s->skills);
-        if (sl.cmd) {
-            runslash(g, s, sl, p);
-        } else if (sk.skill.len && hostcap(s->host, "skills")) {
-            draftdone(&s->dclock);
-            guiskill(g, s, sk.skill, sk.arg, p);
-            draftput(g, s, "");
-        } else if (s->att && s->att->state!=ATT_IDLE) {
-            setnote(g, s, "wait for the images being sent", 1);
-        } else if (s->att && s->att->len) {
-            // A token deleted from the box takes its attachment with it, so
-            // the message sent and the box cannot disagree
-            mentionreconcile(g, s, p);
-            draftdone(&s->dclock);
-            attachsend(g, s, p);
-            draftput(g, s, "");
-        } else if (p.len) {
-            draftdone(&s->dclock);  // the prompt clears the engine's draft
-            guiprompt(g, p);
-            draftput(g, s, "");
-            s->note      = {};  // sent: no note, fixed or not
-            s->notefixed = 0;
-        }
-        if (!g->pickmodel && !g->pickshell && !g->openexport) {
+        // A plan waiting: a message sent keeps planning (planwith)
+        i32 pk = v->busy ? planask(v) : -1;
+        Str pr = pk>=0 ? clone(&a, v->msgs[pk].tool->req) : Str{};
+        promptsend(g, a, s, pr, "deny");
+        if (!g->pickmodel && !g->pickshell && !g->pickeffort && !g->openexport) {
             // To type the next, unless a popup of another window's
             // opens (/model, /export), which the box would close
             ImGui::ActivateItemByID(id);
@@ -6734,6 +8818,42 @@ static b32 sessremote(GuiSession *s)
 static Str sessside(GuiSession *s)
 {
     return s->view && s->view->sideof.len ? s->view->sideof : s->sideof;
+}
+
+// The shown session's Transcript is in front: its activity so far is
+// seen (sessunread). Subagents keep no entry.
+static void sessseen(Gui *g, GuiSession *s)
+{
+    if (!s || s->gone || sessparent(s).len || !s->lastact) {
+        return;
+    }
+    i64 *seen = seenslot(g, s, 1);
+    if (*seen < s->lastact) {
+        *seen        = s->lastact;
+        g->sidedirty = 1;
+    }
+}
+
+// Whether a root or side chat had activity (lastact: a message from the
+// user, a turn begun or ended) since its Transcript was last in front
+// here, as its row shows in bold. Known for the first time, it is read
+// (seenbase). Subagents never are: what they do comes back to their
+// parent. The one shown, its Transcript in front last frame, is seen
+// already, though the Transcript is drawn after the sidebar.
+static b32 sessunread(Gui *g, GuiSession *s)
+{
+    if (s->gone || sessparent(s).len || !s->lastact) {
+        return 0;
+    }
+    if (s==g->sess && g->panedrawn[PANE_TRANSCRIPT]>=g->total.frames-1) {
+        sessseen(g, s);
+    }
+    i64 *seen = seenslot(g, s, 1);
+    if (!*seen) {
+        *seen        = s->lastact;
+        g->sidedirty = 1;
+    }
+    return s->lastact > *seen;
 }
 
 // The session another shows under in the sidebar: a subagent's parent,
@@ -6877,7 +8997,6 @@ static u32 hostcolor(Gui *g, GuiHost *h)
 }
 
 static b32  cannew(Gui *);
-static void newsession(Gui *);
 
 // Remember where something went by name, for the scripted checklist
 // (T_NAMED): menu items by their labels, and the sidebar's headings and
@@ -6899,7 +9018,14 @@ static void namedrect(Gui *g, Str name, ImVec2 a, ImVec2 z)
         n->len = name.len;
     }
     if (n) {
-        n->r = {a.x, a.y, z.x, z.y};
+        Rect r   = {a.x, a.y, z.x, z.y};
+        i32  now = ImGui::GetFrameCount();
+        if (n->frame<now-1 || r.x0!=n->r.x0 || r.y0!=n->r.y0 ||
+                r.x1!=n->r.x1 || r.y1!=n->r.y1) {
+            n->moved = now;
+        }
+        n->r     = r;
+        n->frame = now;
     }
 }
 
@@ -6912,6 +9038,9 @@ static void itemnamed(Gui *g, Str name)
 // A tooltip for the last item, disabled or not: why it is disabled.
 static void whytip(Str why)
 {
+    if (why.len) {
+        axtip(why);
+    }
     if (why.len && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         tipnow("%.*s", (int)why.len, why.cdata);
     }
@@ -7006,18 +9135,20 @@ static b32 remotelisted(Gui *g, GuiHost *h, Str name)
 // Why a session operation cannot be done now, or empty if it can: the
 // host's engine names it in its caps (cap), the host takes commands,
 // the session is its own here, and, where idle matters, nothing runs.
-// Why a session's host can't do what cap names now, else empty.
+// Why a session's host can't do what cap names now, else empty. A
+// remote not connected says so first: it has no caps to judge until
+// its engine says hello.
 static Str hostwhy(Gui *g, GuiSession *s, Str cap)
 {
     if (s->host->ctr && !s->host->r && (cap=="trash" || cap=="delete") &&
             sesstrashed(g, s)) {
         return {};  // a stopped container's Trash is the window's (ctrtrash)
+    } else if (!hostlive(g, s) || (s->host->kind==GH_REMOTE && !s->host->up)) {
+        return "Its host is not connected";
     } else if (cap.len && !hostcap(s->host, cap)) {
-        return s->host->kind==GH_REMOTE && s->host->up
+        return s->host->kind==GH_REMOTE
              ? Str("The engine there is too old for this: update it (Update engine)")
              : Str("This host's engine is too old for this");
-    } else if (!hostlive(g, s)) {
-        return "Its host is not connected";
     }
     return {};
 }
@@ -7056,12 +9187,52 @@ static b32 planwaits(View *v)
 // now, or empty: as the engine's mode command has it, at any time, even
 // mid-turn, which goes on in the new mode, but never while the agent
 // asks about plan mode itself.
+// Whether an endpoint, by name or relayed URL, is the built-in model,
+// as the host's listing has it.
+static b32 epbuiltin(GuiHost *h, Str name)
+{
+    if (relayurl(name).ok) {
+        return relayurl(name).kind == EP_BUILTIN;
+    }
+    for (iz i = 0; h && i < h->eps.len; i++) {
+        if (h->eps[i].name == name) {
+            return h->eps[i].kind == "builtin";
+        }
+    }
+    return 0;
+}
+
+// Why a session's tools leave out plan mode's, or empty. The record
+// lists them when they differ from the usual, and a role's include
+// plan mode's only by name, so a role's unlisted have none.
+static Str noplanwhy(GuiSession *s)
+{
+    View *v = s->view;
+    if (!v->tools.len) {
+        return v->role.len ? Str("Not in this role: its tools do not include exit_plan_mode")
+                           : Str{};
+    }
+    for (Cut c = {{}, v->tools, 1}; c.ok;) {
+        c = cut(c.tail, ' ');
+        if (c.head == "exit_plan_mode") {
+            return {};
+        }
+    }
+    return v->role.len ? Str("Not in this role: its tools do not include exit_plan_mode") :
+           epbuiltin(s->host, v->endpoint)
+               ? Str("Not with the built-in model: its sessions get a small set of "
+                     "tools, without plan mode's, unless a role names them")
+               : Str("Not with its tools: they do not include exit_plan_mode");
+}
+
 static Str modewhy(Gui *g, GuiSession *s, Str mode)
 {
     View *v   = s->view;
     Str   cap = mode=="bypass" ? Str("bypass") : Str("plan");
     Str   why = sesswhy(g, s, cap, 0, !sessremote(s));
     if (why.len || !v) {
+        return why;
+    } else if (mode=="plan" && !v->plan && (why = noplanwhy(s)).len) {
         return why;
     }
     for (iz i = v->msgs.len-1; v->asks && i >= 0; i--) {
@@ -7081,6 +9252,7 @@ static void namedialog(Gui *g, i32 what, GuiSession *s, Str group, Str value)
 {
     g->nameask    = what;
     g->namesess   = s;
+    g->nameroots  = {};  // namegroupfor's, for several
     g->namegroup  = clone(&g->perm, group);
     iz n = value.len<FIELD_MAX ? value.len : FIELD_MAX-1;
     copybytes(g->namebuf, value.data, n);
@@ -7122,7 +9294,7 @@ static Str emptywhy(Gui *g)
 static void trashroots(Gui *g, Arena a, Slice<GuiSession *> roots)
 {
     for (iz i = 0; i < roots.len; i++) {
-        guitrash(g, roots[i], 1);
+        guitrash(g, a, roots[i], 1);
     }
     trashtold(g, a, roots);
 }
@@ -7145,14 +9317,7 @@ static void sessclose(Gui *g, GuiSession *s)
         guiclose(g, s);
     }
     imgdrop(g, s);
-    View *v = s->view;
-    s->view     = 0;
-    s->openid   = 0;
-    s->readonly = 0;
-    s->win      = 0;
-    os_release(g->os, v->text.region);
-    os_release(g->os, v->meta.region);
-    os_release(g->os, v->aux.region);
+    viewrelease(g, s);
     if (g->sess == s) {
         setcur(g, 0);
     }
@@ -7182,56 +9347,98 @@ static Slice<Str> cfgmodels(Gui *g, Arena *a)
     return r;
 }
 
-// Rows of a host's model picks (modelpicks), those whose label has the
-// filter in it, ignoring case, in a list of their own that scrolls past
-// a dozen, a failed endpoint's row disabled, the defaults' marked. Row
-// cur is checked, and row mark's place kept as rect. Returns the row
-// clicked, else -1.
-static i32 pickrows(Gui *g, Arena a, Slice<ModelPick> picks, Str filter, i32 cur,
-                    i32 mark, i32 rect)
+static void cfgheading(Gui *, Arena, b32 combo, Str label, b32 first = 0, f32 room = 0.5f);
+
+// The key of a host's models used last (RecentModels): a remote's name,
+// and "" for this computer's hosts, whose names are their pids.
+static Str recenthost(GuiHost *h)
 {
-    f32 w = 280*g->scale;
-    i32 n = 0;
-    for (iz i = 0; i < picks.len; i++) {
-        Str label = picks[i].dflt ? concat(&a, picks[i].label, "  (default)") : picks[i].label;
-        if (!filter.len || contains(picks[i].label, filter)) {
-            f32 lw = ImGui::CalcTextSize(cstr0(&a, label)).x;
-            w = lw>w ? lw : w;
-            n++;
-        }
-    }
-    if (!n) {
+    return h->kind==GH_REMOTE ? h->name : Str{};
+}
+
+// Rows of a host's model picks (modelpicks), as pickrowsof lays them out:
+// the defaults', then Recent, then each endpoint's under its name, those
+// whose label has the filter in it, ignoring case, in a list of their
+// own that scrolls past a dozen rows, a failed endpoint's row disabled.
+// Headings are as Settings' (cfgheading), the rows under them indented;
+// they are text alone, which the keyboard passes over, and a row shown
+// by its model alone has its whole label for assistive tools.
+// Pick cur is checked, and the first row of pick mark keeps its place as
+// rect. Returns the pick clicked, else -1.
+static i32 pickrows(Gui *g, Arena a, GuiHost *h, Slice<ModelPick> picks, Str filter,
+                    i32 cur, i32 mark, i32 rect)
+{
+    Slice<PickRow> rows = pickrowsof(&a, picks, &g->recent, recenthost(h), filter);
+    if (!rows.len) {
         ImGui::TextDisabled(filter.len ? "None has that: Enter takes it as typed"
                                        : "No models listed");
         return -1;
     }
-    ImGuiStyle &st  = ImGui::GetStyle();
-    f32         row = ImGui::GetTextLineHeightWithSpacing();
-    f32         h   = (f32)(n<12 ? n : 12)*row + 2*st.WindowPadding.y;
+    ImGuiStyle &st   = ImGui::GetStyle();
+    f32         sc   = g->scale;
+    f32         ind  = 8*sc;     // rows under a heading
+    f32         room = 0.25f;    // lines above a heading, less than Settings'
+    f32         row  = ImGui::GetTextLineHeightWithSpacing();
+    f32         w    = 280*sc;
+    f32         ht   = 2*st.WindowPadding.y;  // down to the twelfth row
+    i32         shown = 0;
+    for (iz i = 0; i < rows.len; i++) {
+        b32 head = rows[i].pick < 0;
+        f32 lw   = ImGui::CalcTextSize(cstr0(&a, rows[i].text)).x + (head ? 0 : ind);
+        w = lw>w ? lw : w;
+        if (shown < 12) {
+            shown += !head;
+            ht    += row;
+            if (head) {  // cfgheading's room, rule and spacing
+                ht += (i ? room*ImGui::GetTextLineHeight() + st.ItemSpacing.y : 0) +
+                      2*sc + st.ItemSpacing.y;
+            }
+        }
+    }
     i32         hit = -1;
     f32         cw  = w + 2*st.WindowPadding.x + st.ScrollbarSize;
     f32         av  = ImGui::GetContentRegionAvail().x;
-    ImGui::BeginChild("##picks", v2(cw>av ? cw : av, h));  // a combo's width
-    for (iz i = 0; i < picks.len; i++) {
-        ModelPick *p = &picks[i];
-        if (filter.len && !contains(p->label, filter)) {
+    b32         focused = 0;
+    b32         marked  = 0;
+    b32         under   = 0;  // indented under a heading
+    ImGui::BeginChild("##picks", v2(cw>av ? cw : av, ht));  // a combo's width
+    for (iz i = 0; i < rows.len; i++) {
+        PickRow *r = &rows[i];
+        if (r->pick < 0) {
+            if (under) {
+                ImGui::Unindent(ind);
+            }
+            cfgheading(g, a, 0, r->text, i==0, room);
+            ImGui::Indent(ind);
+            under = 1;
             continue;
         }
-        Str label = p->dflt ? concat(&a, p->label, "  (default)") : p->label;
-        ImGui::PushID((i32)i);
+        ModelPick *p  = &picks[r->pick];
+        b32        is = r->pick == cur;
+        ImGui::PushID(r->recent ? -1-r->pick : r->pick);  // Recent's again below
         ImGui::BeginDisabled(p->err.len > 0);
-        if (ImGui::Selectable(cstr0(&a, label), i==cur) && !p->err.len) {
-            hit = (i32)i;
+        if (ImGui::Selectable(cstr0(&a, r->text), is) && !p->err.len) {
+            hit = r->pick;
         }
         ImGui::EndDisabled();
-        if (i == cur) {
-            ImGui::SetItemDefaultFocus();
+        axselected(g, is);
+        if (!p->dflt && !r->recent) {
+            axname(g, p->label);  // shown under its endpoint's heading
         }
-        itemnamed(g, p->dflt ? Str("model (default)") : concat(&a, "model ", p->model));
-        if (i == mark) {
+        if (is && !focused) {
+            ImGui::SetItemDefaultFocus();
+            focused = 1;
+        }
+        itemnamed(g, r->recent ? concat(&a, "recent ", p->label) :
+                     p->dflt   ? Str("model (default)") : concat(&a, "model ", p->model));
+        if (r->pick==mark && !marked) {
             itemrect(g, rect);
+            marked = 1;
         }
         ImGui::PopID();
+    }
+    if (under) {
+        ImGui::Unindent(ind);
     }
     ImGui::EndChild();
     return hit;
@@ -7247,6 +9454,36 @@ static Str pickurl(GuiHost *h, Str endpoint)
         }
     }
     return endpoint;
+}
+
+// An endpoint of a host's listing, by name or URL, as its name; else as
+// given (pickurl the other way).
+static Str pickname(GuiHost *h, Str endpoint)
+{
+    for (iz i = 0; i < h->eps.len; i++) {
+        if (h->eps[i].name==endpoint || h->eps[i].url==endpoint) {
+            return h->eps[i].name;
+        }
+    }
+    return endpoint;
+}
+
+// A row's label first in its host's Recent, kept in the layout file.
+static void modelrecent(Gui *g, GuiHost *h, Str label)
+{
+    if (recentput(&g->recent, &g->perm, recenthost(h), label)) {
+        ImGui::MarkIniSettingsDirty();
+    }
+}
+
+// A model a session switched to or started on, by endpoint and name: by
+// the label of its row in the host's picks (pickedlabel), near being
+// the endpoint, by name or URL, that the engine takes a model named
+// alone to. Nothing without a row.
+static void modelused(Gui *g, Arena scratch, GuiHost *h, Str endpoint, Str model, Str near)
+{
+    Slice<ModelPick> picks = modelpicks(g, &scratch, h);
+    modelrecent(g, h, pickedlabel(&scratch, picks, endpoint, model, pickname(h, near)));
 }
 
 // The models to switch to, as the host's endpoints list them (models):
@@ -7274,10 +9511,13 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
         if (m.len) {
             s->note = {};
             guimodel(g, s, m);
+            ModelPick t = modeltyped(h, m);
+            modelused(g, a, h, t.endpoint, t.model, url);  // a name alone: its endpoint's
             g->modelbuf[0] = 0;
             ImGui::CloseCurrentPopup();
         }
     }
+    fieldmenu(g, a, g->modelbuf);
     filter = trim({(u8 *)g->modelbuf, (iz)__builtin_strlen(g->modelbuf)});
     if (!h->listgot) {
         ImGui::TextDisabled("Asking the endpoints for their models...");
@@ -7290,7 +9530,7 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
         cur  = cur<0 && is && !p->dflt ? (i32)i : cur;
         mark = mark<0 && !is && !p->err.len ? (i32)i : mark;
     }
-    i32 hit = pickrows(g, a, picks, filter, cur, mark, RECT_MODEL0);
+    i32 hit = pickrows(g, a, h, picks, filter, cur, mark, RECT_MODEL0);
     if (hit >= 0) {
         ModelPick *p = &picks[hit];
         s->note = {};
@@ -7298,6 +9538,9 @@ static void listitems(Gui *g, Arena a, GuiSession *s)
             guimodel(g, s, concat(&a, concat(&a, p->endpoint, "/"), p->model));
         } else {
             guimodel(g, s, p->model, p->endpoint);  // the default's, by URL
+        }
+        if (!p->dflt) {
+            modelrecent(g, h, p->label);  // the defaults' row comes first anyway
         }
         g->modelbuf[0] = 0;
         ImGui::CloseCurrentPopup();
@@ -7349,6 +9592,7 @@ static void modelpicks(Gui *g, Arena a, GuiSession *s)
             ImGui::CloseCurrentPopup();
         }
     }
+    fieldmenu(g, a, g->modelbuf);
 }
 
 // Those, then for a session on this computer's endpoints (Settings edits
@@ -7373,7 +9617,7 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
         // In the Trash: back, or gone for good
         if (menutip(g, &a, "Restore", sesswhy(g, s, "trash", 0, 1),
                     "Back where it was, with its subagents")) {
-            guitrash(g, s, 0);
+            guitrash(g, a, s, 0);
         }
         if (menutip(g, &a, "Delete Permanently...", sesswhy(g, s, "delete", 1, 0),
                     "Remove it and its subagents for good now, once you confirm")) {
@@ -7465,6 +9709,15 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
         shellitems(g, a, s, ImGui::IsWindowAppearing());
         ImGui::EndMenu();
     }
+    if (menutip(g, &a, "Permissions...", hostwhy(g, s, "grants"),
+                "What the agent may reach without asking, in this session and "
+                "its subagents: grant ahead, take back, or deny")) {
+        if (g->sess != s) {
+            setcur(g, s);
+        }
+        setpane(g, PANE_PERMISSIONS, 1);
+    }
+    older |= !hostcap(h, "grants");
     sub = ImGui::BeginMenu("Export");
     itemnamed(g, "Export");
     if (sub) {
@@ -7538,7 +9791,7 @@ static void sessitems(Gui *g, Arena a, GuiSession *s)
     }
     if (menutip(g, &a, "New terminal tab", termaddwhy(g, s),
                 "A shell in its folder, in a tab of the Terminal pane",
-                "Ctrl+Shift+`")) {
+                cstr0(&a, termkey(g, &a, 1)))) {
         termadd(g, s);
     }
     Str close = !s->view ? Str("It is not open here") :
@@ -7575,16 +9828,294 @@ static Slice<GuiSession *> grouproots(Gui *g, Arena *a, Str group)
     return r;
 }
 
-// Why every root of a group cannot have an operation, or empty.
-static Str groupwhy(Gui *g, Slice<GuiSession *> roots, Str cap, b32 idle)
+// Why roots (a group's, or the picks) cannot all have an operation, or
+// empty: the first reason found, which names its session when there are
+// several. It takes the caller's arena.
+static Str rootswhy(Gui *g, Arena *a, Slice<GuiSession *> roots, Str cap, b32 idle)
 {
     for (iz i = 0; i < roots.len; i++) {
         Str why = sesswhy(g, roots[i], cap, idle, 1);
-        if (why.len) {
+        if (why.len && roots.len>1) {
+            Buf b(a, 128);
+            print(&b, "\xe2\x80\x9c");  // quotation marks
+            print(&b, shorten(a, sesstitle(roots[i]), 40));
+            print(&b, "\xe2\x80\x9d: ");
+            print(&b, why);
+            return finish(&b);
+        } else if (why.len) {
             return why;
         }
     }
     return {};
+}
+
+// The sidebar's selection: roots picked by Ctrl-clicks (Cmd on macOS,
+// which ImGui calls Ctrl there) and Shift-clicks, for what is done to
+// several at once. A plain click opens one session and lets the picks
+// go. The picks are all in the Trash or none of them.
+
+// Whether a session's row can be picked: a root of its own, as the
+// row's actions are for (rowactions).
+static b32 pickable(GuiSession *s)
+{
+    return !s->gone && (s->view || s->listed) && !sessparent(s).len && !sessremote(s);
+}
+
+static void pickclear(Gui *g)
+{
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        s->picked = 0;
+    }
+    g->pickn = 0;
+}
+
+static void pickcount(Gui *g)
+{
+    g->pickn = 0;
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        g->pickn += s->picked;
+        g->picktrash = s->picked ? s->trashed!=0 : g->picktrash;
+    }
+}
+
+// The picked sessions.
+static Slice<GuiSession *> pickroots(Gui *g, Arena *a)
+{
+    Slice<GuiSession *> r = {};
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        if (s->picked) {
+            r = push(a, r, s);
+        }
+    }
+    return r;
+}
+
+// What an action on s's row is for: the picks, if s is one of several,
+// else s alone.
+static Slice<GuiSession *> pickfor(Gui *g, Arena *a, GuiSession *s)
+{
+    if (s->picked && g->pickn>1) {
+        return pickroots(g, a);
+    }
+    Slice<GuiSession *> one = {};
+    return push(a, one, s);
+}
+
+// The picks as they stand, each frame before the rows are drawn: those
+// that can no longer be picked go, and so do any out of the anchor's
+// place (the Trash or not), which a change from elsewhere brings about.
+static void pickprune(Gui *g)
+{
+    GuiSession *k = g->pickanchor;
+    k = k && k->picked && pickable(k) ? k : 0;
+    for (GuiSession *s = g->sessions; !k && s; s = s->next) {
+        k = s->picked && pickable(s) ? s : 0;
+    }
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        s->picked = s->picked && k && pickable(s) && !s->trashed==!k->trashed;
+    }
+    pickcount(g);
+}
+
+// Whether every one of roots is archived: then Unarchive is what applies
+// to them, else Archive, to those not yet archived.
+static b32 rootsarchived(Slice<GuiSession *> roots)
+{
+    b32 all = roots.len > 0;
+    for (iz i = 0; i < roots.len; i++) {
+        all &= roots[i]->archived;
+    }
+    return all;
+}
+
+// Those of roots that archiving (on) or unarchiving would change.
+static Slice<GuiSession *> rootsarchiving(Arena *a, Slice<GuiSession *> roots, b32 on)
+{
+    Slice<GuiSession *> r = {};
+    for (iz i = 0; i < roots.len; i++) {
+        if (!roots[i]->archived != !on) {
+            r = push(a, r, roots[i]);
+        }
+    }
+    return r;
+}
+
+// Whether every host of roots keeps a Trash: else they are deleted, once
+// confirmed, as a group's are.
+static b32 rootstrashon(Slice<GuiSession *> roots)
+{
+    b32 on = roots.len > 0;
+    for (iz i = 0; i < roots.len; i++) {
+        on &= trashon(roots[i]->host);
+    }
+    return on;
+}
+
+// "N sessions", for a tip.
+static Str nsessions(Arena *a, iz n)
+{
+    Buf b(a, 32);
+    print(&b, (i64)n);
+    print(&b, n==1 ? Str(" session") : Str(" sessions"));
+    return finish(&b);
+}
+
+// The New group dialog for roots: one session's, or several at once.
+static void namegroupfor(Gui *g, Slice<GuiSession *> roots)
+{
+    namedialog(g, NAME_NEWGROUP, roots.len==1 ? roots[0] : 0, {}, {});
+    for (iz i = 0; roots.len>1 && i < roots.len; i++) {
+        g->nameroots = push(&g->perm, g->nameroots, roots[i]);
+    }
+}
+
+// The picks to the Trash, or for good once confirmed where a host keeps
+// no Trash, or from the Trash: the Delete key, and the selection's bar.
+// Where one of them cannot go, it says why, in the menu bar.
+static void picktrash(Gui *g, Arena a, Slice<GuiSession *> roots)
+{
+    if (!roots.len) {
+        return;
+    }
+    b32 on  = !roots[0]->trashed && rootstrashon(roots);
+    Str why = rootswhy(g, &a, roots, on ? Str("trash") : Str("delete"), 1);
+    if (why.len) {
+        g->lasterr = clone(&g->perm, concat(&a, on ? Str("Not moved to the Trash: ")
+                                                   : Str("Not deleted: "), why));
+    } else if (on) {
+        trashroots(g, a, roots);
+        pickclear(g);
+    } else {
+        askdelete(g, roots, {});
+    }
+}
+
+// A move to a group, for several at once: each of the groups, a new one,
+// or none. Disabled where all are in it already.
+static void pickgroupitems(Gui *g, Arena a, Slice<GuiSession *> roots)
+{
+    for (iz i = 0; i < g->groups.len; i++) {
+        Str n   = g->groups[i];
+        b32 all = 1;
+        for (iz k = 0; k < roots.len; k++) {
+            all &= roots[k]->group == n;
+        }
+        ImGui::PushID((i32)i);
+        if (ImGui::MenuItem(cstr0(&a, n), 0, all, !all)) {
+            for (iz k = 0; k < roots.len; k++) {
+                if (!(roots[k]->group == n)) {
+                    guigroup(g, roots[k], n);
+                }
+            }
+        }
+        itemnamed(g, concat(&a, "group ", n));
+        ImGui::PopID();
+    }
+    if (g->groups.len) {
+        ImGui::Separator();
+    }
+    if (menutip(g, &a, "New group...", {}, "Name a new group and move them there")) {
+        namegroupfor(g, roots);
+    }
+    b32 any = 0;
+    for (iz k = 0; k < roots.len; k++) {
+        any |= roots[k]->group.len > 0;
+    }
+    if (menutip(g, &a, "Remove from group", any ? Str{} : Str("None of them is in a group"),
+                "Back among the sessions in no group")) {
+        for (iz k = 0; k < roots.len; k++) {
+            if (roots[k]->group.len) {
+                guigroup(g, roots[k], {});
+            }
+        }
+    }
+}
+
+// A picked row's menu while there are several: what applies to them
+// all, as a group's menu has for its sessions, each item disabled, with
+// the first reason, where one of them cannot have it.
+static void pickitems(Gui *g, Arena a)
+{
+    Slice<GuiSession *> roots = pickroots(g, &a);
+    ImGui::TextDisabled("%d sessions", (int)roots.len);
+    ImGui::Separator();
+    if (roots.len && roots[0]->trashed) {
+        if (menutip(g, &a, "Restore", rootswhy(g, &a, roots, "trash", 0),
+                    "Back where they were, with their subagents")) {
+            for (iz i = 0; i < roots.len; i++) {
+                guitrash(g, a, roots[i], 0);
+            }
+            pickclear(g);
+        }
+        if (menutip(g, &a, "Delete Permanently...", rootswhy(g, &a, roots, "delete", 1),
+                    "Remove them and their subagents for good now, once you confirm")) {
+            askdelete(g, roots, {});
+        }
+    } else {
+        b32                 arch = rootsarchived(roots);
+        Slice<GuiSession *> them = rootsarchiving(&a, roots, !arch);
+        if (menutip(g, &a, arch ? Str("Unarchive") : Str("Archive"),
+                    rootswhy(g, &a, them, "archive", 0),
+                    arch ? Str("Back among the sessions above")
+                         : Str("Under Archived, at the end of the sidebar"))) {
+            for (iz i = 0; i < them.len; i++) {
+                guiarchive(g, them[i], !arch);
+            }
+        }
+        Str why = rootswhy(g, &a, roots, "group", 0);
+        b32 sub = ImGui::BeginMenu("Move to group", !why.len);
+        itemnamed(g, "Move to group");
+        whytip(why);
+        if (sub) {
+            pickgroupitems(g, a, roots);
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+
+        // Close: those open here, once their turns end
+        Slice<GuiSession *> open  = {};
+        Str                 close = {};
+        for (iz i = 0; i < roots.len; i++) {
+            View *v = roots[i]->view;
+            if (v) {
+                open = push(&a, open, roots[i]);
+            }
+            if (v && v->busy && !roots[i]->readonly && !close.len) {
+                close = concat(&a, concat(&a, concat(&a, "\xe2\x80\x9c",
+                               shorten(&a, sesstitle(roots[i]), 40)), "\xe2\x80\x9d: "),
+                               "Close it once its turn ends");
+            }
+        }
+        close = close.len || open.len ? close : Str("None of them is open here");
+        if (menutip(g, &a, "Close", close,
+                    "Stop their background jobs and subagents, deny what they ask "
+                    "from now on, and let them go from memory here")) {
+            for (iz i = 0; i < open.len; i++) {
+                sessclose(g, open[i]);
+            }
+        }
+        ImGui::Separator();
+
+        if (rootstrashon(roots)) {
+            if (menutip(g, &a, "Move to Trash", rootswhy(g, &a, roots, "trash", 1),
+                        "Into the Trash with their subagents, then removed after "
+                        "the days their hosts keep them")) {
+                trashroots(g, a, roots);
+                pickclear(g);
+            }
+            if (menutip(g, &a, "Delete Permanently...", rootswhy(g, &a, roots, "delete", 1),
+                        "Remove them and their subagents for good now, once you confirm")) {
+                askdelete(g, roots, {});
+            }
+        } else if (menutip(g, &a, "Delete...", rootswhy(g, &a, roots, "delete", 1),
+                           "Remove them and their subagents for good, once you confirm")) {
+            askdelete(g, roots, {});
+        }
+    }
+    ImGui::Separator();
+    if (menutip(g, &a, "Clear selection", {}, "Let them go: no session picked (Esc)")) {
+        pickclear(g);
+    }
 }
 
 static void groupmove(Gui *g, Str group, i32 by)
@@ -7617,16 +10148,17 @@ static void groupdrop(Gui *g, Str group)
 static void groupitems(Gui *g, Arena a, Str group)
 {
     Slice<GuiSession *> roots = grouproots(g, &a, group);
-    if (menuitem(g, a, "Rename group...", groupwhy(g, roots, "group", 0))) {
+    Str gwhy = rootswhy(g, &a, roots, "group", 0);
+    if (menuitem(g, a, "Rename group...", gwhy)) {
         namedialog(g, NAME_GROUP, 0, group, group);
     }
-    Str why = !roots.len ? Str("It has no sessions") : groupwhy(g, roots, "archive", 0);
+    Str why = !roots.len ? Str("It has no sessions") : rootswhy(g, &a, roots, "archive", 0);
     if (menuitem(g, a, "Archive group", why)) {
         for (iz i = 0; i < roots.len; i++) {
             guiarchive(g, roots[i], 1);
         }
     }
-    if (menuitem(g, a, "Ungroup", groupwhy(g, roots, "group", 0))) {
+    if (menuitem(g, a, "Ungroup", gwhy)) {
         for (iz i = 0; i < roots.len; i++) {
             guigroup(g, roots[i], {});
         }
@@ -7648,16 +10180,20 @@ static void groupitems(Gui *g, Arena a, Str group)
     }
     if (trash) {
         // Into the Trash, host by host, told as one
-        if (menuitem(g, a, "Move group to Trash", groupwhy(g, roots, "trash", 1))) {
+        Str twhy = rootswhy(g, &a, roots, "trash", 1);
+        if (menuitem(g, a, "Move group to Trash", twhy)) {
             for (iz i = 0; i < roots.len; i++) {
-                guitrash(g, roots[i], 1);
+                guitrash(g, a, roots[i], 1);
             }
             trashtold(g, a, roots);
             groupdrop(g, group);
         }
         itemtip("The group goes; its sessions go to the Trash");
-    } else if (menuitem(g, a, "Delete group and sessions...", groupwhy(g, roots, "delete", 1))) {
-        askdelete(g, roots, group);
+    } else {
+        Str dwhy = rootswhy(g, &a, roots, "delete", 1);
+        if (menuitem(g, a, "Delete group and sessions...", dwhy)) {
+            askdelete(g, roots, group);
+        }
     }
 }
 
@@ -7688,7 +10224,7 @@ static void hostitems(Gui *g, Arena a, GuiHost *h, Str remote)
     Str why = cs || (h && hostready(g, h)) ? Str{} : Str("It is not connected");
     if (menuitem(g, a, "New session here...", why)) {
         if (cs) {
-            ctrnewafter(g, hc);
+            ctrnewafter(g, a, hc);
         } else {
             g->newhost = h;
             newsession(g);
@@ -7696,7 +10232,7 @@ static void hostitems(Gui *g, Arena a, GuiHost *h, Str remote)
     }
     Str iwhy = why.len ? why : importwhy(g, h);
     if (menuitem(g, a, "Import session here...", iwhy)) {
-        importstart(g, h);
+        importstart(g, a, h);
     }
     itemtip("A session from its raw log, exported here or elsewhere");
     if (GuiCtr *c = h ? ctrofhost(g, h) : 0) {
@@ -7716,7 +10252,7 @@ static void hostitems(Gui *g, Arena a, GuiHost *h, Str remote)
         itemtip("Remove it and its sessions for good");
     } else if (!h || h->kind==GH_REMOTE) {
         ImGui::Separator();
-        Str why = deploywhy(g, h, name);
+        Str why = deploywhy(g, a, h, name);
         if (h && h->up) {
             if (menuitem(g, a, "Update engine", why)) {
                 guiupdate(g, h);
@@ -7777,13 +10313,14 @@ static void foldrow(Gui *g, SideRow *r)
 // parent changes: the sections keep the sidebar's order. One in the Trash
 // dragged out is restored, into where it is dropped; the Trash heading
 // is no target, so close under Archived.
-static Str dragwhy(Gui *g, GuiSession *s)
+static Str dragwhy(Gui *g, Arena *a, GuiSession *s)
 {
+    Slice<GuiSession *> them = pickfor(g, a, s);  // the picks, if it is one
     if (s->trashed) {
-        return sesswhy(g, s, "trash", 0, 1);
+        return rootswhy(g, a, them, "trash", 0);
     }
-    Str why = sesswhy(g, s, "group", 0, 1);
-    return why.len ? why : sesswhy(g, s, "archive", 0, 1);
+    Str why = rootswhy(g, a, them, "group", 0);
+    return why.len ? why : rootswhy(g, a, them, "archive", 0);
 }
 
 // The session being dragged, else null.
@@ -7809,7 +10346,7 @@ static b32 dropok(GuiSession *s, GuiHost *h, Str group, b32 archived)
 // anywhere; else, dragged, why not.
 static void dragsource(Gui *g, Arena a, GuiSession *s)
 {
-    Str why = dragwhy(g, s);
+    Str why = dragwhy(g, &a, s);
     if (why.len) {
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
             tipnow("%s", cstr0(&a, why));
@@ -7837,9 +10374,20 @@ static void droptarget(Gui *g, Arena a, GuiHost *h, Str group, b32 archived, Str
     ImVec4      t = g->trashrect;
     if (!s || (m.x>=t.x && m.x<t.z && m.y>=t.y && m.y<t.w)) {
         return;  // over the drop strip (dragstrip), drawn over this
-    } else if (!dropok(s, h, group, archived)) {
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
-                h && h!=s->host) {
+    } else if (g->sideview==SIDEVIEW_FOLDERS && !archived) {
+        return;  // no groups shown to drop into, nor out of
+    }
+    // The picks go together, if it is one of them: none to another host,
+    // and only where that changes something for one of them at least
+    Slice<GuiSession *> them = pickfor(g, &a, s);
+    b32                 away = 0;
+    b32                 any  = 0;
+    for (iz i = 0; i < them.len; i++) {
+        away |= h && h!=them[i]->host;
+        any  |= dropok(them[i], h, group, archived);
+    }
+    if (away || !any) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && away) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_NotAllowed);
             fieldput(g->droplabel, concat(&a, "not to ", h->name));
         }
@@ -7852,14 +10400,24 @@ static void droptarget(Gui *g, Arena a, GuiHost *h, Str group, b32 archived, Str
             fieldput(g->droplabel, concat(&a, "\xe2\x86\x92 ", label));  // a rightwards arrow
         }
         if (p && p->IsDelivery()) {
-            if (s->trashed) {
-                guitrash(g, s, 0);
+            b32 restored = 0;
+            for (iz i = 0; i < them.len; i++) {
+                GuiSession *t = them[i];
+                if (t->gone) {
+                    continue;
+                } else if (t->trashed) {
+                    guitrash(g, a, t, 0);
+                    restored = 1;
+                }
+                if (!archived && !(t->group==group)) {
+                    guigroup(g, t, group);
+                }
+                if (!t->archived != !archived) {
+                    guiarchive(g, t, archived);
+                }
             }
-            if (!archived && !(s->group==group)) {
-                guigroup(g, s, group);
-            }
-            if (!s->archived != !archived) {
-                guiarchive(g, s, archived);
+            if (restored && s->picked) {
+                pickclear(g);  // out of the Trash: picked no more
             }
         }
         ImGui::EndDragDropTarget();
@@ -7902,7 +10460,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
     b32         live    = h && h->r && !h->closing;
     char const *cbtn    = live ? ICON_DISCONNECT : ICON_PLUG;  // Disconnect, Connect
     f32         bw      = 0;
-    if (r->kind == SROW_HOST) {
+    if (r->kind==SROW_HOST || (r->kind==SROW_FOLDER && r->folder.len)) {
         bw += iconw() + st.ItemSpacing.x;
         if (remote1) {
             bw += iconw() + st.ItemSpacing.x;
@@ -7912,7 +10470,13 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
     pushstr(r->key);
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##head", v2(w>1 ? w : 1, lineh + 4*sc));
-    b32 click = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    b32 click = uiclicked();
+    Str label = r->kind==SROW_GROUP ? r->group : r->kind==SROW_ARCHIVED ? Str("Archived")
+              : r->kind==SROW_TRASH ? Str("Trash") : r->kind==SROW_DONE ? Str("Finished")
+              : r->kind==SROW_FOLDER ? (r->folder.len ? r->label : Str("No folder"))
+              : rt ? ctrtitle(g->ctrrt.name) : h ? hostlabel(g, &a, h) : remote;
+    axname(g, label);
+    axexpanded(g, !r->folded);
     itemnamed(g, concat(&a, "head ", r->key));
     if (r->key.len && !r->forced && ImGui::IsItemHovered() &&
             ImGui::GetIO().MousePos.x < dx + 7*sc) {
@@ -7938,6 +10502,10 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
         itemtip("Subagents whose tasks are over, kept here out of the way of those "
                 "still at work");
     }
+    if (r->kind==SROW_FOLDER && !r->forced) {
+        itemtip("%s", r->folder.len ? cstr0(&a, homeshow(&a, h, r->folder))
+                                    : "Sessions that each work in a folder of their own");
+    }
     if (r->kind == SROW_TRASH) {
         itemtip("Deleted sessions, each removed for good after the "
                               "days its host keeps them ([sessions] trash_days)");
@@ -7957,9 +10525,10 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
         }
         break;
     }
-    b32 menu = r->kind!=SROW_ARCHIVED && r->kind!=SROW_DONE &&
-               ImGui::BeginPopupContextItem("##headmenu");
-    if (menu) {
+    if (r->kind!=SROW_ARCHIVED && r->kind!=SROW_DONE && r->kind!=SROW_FOLDER && uirclicked(g)) {
+        ImGui::OpenPopup("##headmenu");
+    }
+    if (ImGui::BeginPopup("##headmenu")) {
         if (r->kind == SROW_GROUP) {
             groupitems(g, a, r->group);
         } else if (r->kind == SROW_TRASH) {
@@ -7997,6 +10566,12 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
     case SROW_TRASH:
         folddot(g, dl, dc, g->pal->dim, r->folded);
         pen(&t, "Trash", STYLE_BOLD, g->pal->dim);
+        pen(&t, finish(&c), 0, g->pal->dim);
+        break;
+    case SROW_FOLDER:
+        folddot(g, dl, dc, g->pal->dim, r->folded);
+        pen(&t, r->folder.len ? r->label : Str("No folder"), STYLE_BOLD,
+            r->folder.len ? g->pal->text : g->pal->dim);
         pen(&t, finish(&c), 0, g->pal->dim);
         break;
     case SROW_DONE:
@@ -8052,14 +10627,15 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
         ImGui::BeginDisabled(!ok);
         if (iconbutton(ICON_ADD)) {
             if (cs) {
-                ctrnewafter(g, hc);  // New session once it is up
+                ctrnewafter(g, a, hc);  // New session once it is up
             } else {
                 g->newhost = rt ? 0 : h;
                 g->newctr  = rt;
-                newsession(g);
+                newsession(g, rt ? Str{} : r->group);
             }
         }
         ImGui::EndDisabled();
+        axname(g, concat(&a, "New session on ", label));  // only with more than one host
         itemnamed(g, concat(&a, "new ", r->key));
         if (hc) {
             itemnamed(g, "new ctrhost");  // the checklist's, its only one
@@ -8077,6 +10653,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
             ImGui::BeginDisabled(closing && h->reconnect);
             b32 b = iconbutton(cbtn);
             ImGui::EndDisabled();
+            axname(g, concat(&a, live ? Str("Disconnect from ") : Str("Connect to "), label));
             itemnamed(g, concat(&a, "connect ", r->key));
             itemtip("%s", live ? "Disconnect: leave it, its sessions running "
                                                "on there"
@@ -8087,6 +10664,26 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
                 remoteconnect(g, a, h ? h->name : remote);
             }
         }
+        ImGui::SetCursorScreenPos(v2(p.x, p.y + lineh + 4*sc + st.ItemSpacing.y));
+        ImGui::Dummy(v2(0, 0));
+    } else if (r->kind==SROW_FOLDER && r->folder.len) {
+        // New session in this folder
+        f32 y = p.y + (lineh + 4*sc - ImGui::GetFrameHeight())/2;
+        ImGui::SetCursorScreenPos(v2(p.x + w - bw + st.ItemSpacing.x, y));
+        b32 ok = h && hostready(g, h);
+        ImGui::BeginDisabled(!ok);
+        b32 add = iconbutton(ICON_ADD);
+        axname(g, concat(&a, "New session in ", r->label));
+        if (add) {
+            g->newhost = h;
+            g->newctr  = 0;
+            fieldput(g->newcwd, homeshow(&a, h, r->folder));
+            g->cwdhost = h==g->main ? 0 : h->uid;
+            newsession(g, r->group);
+        }
+        ImGui::EndDisabled();
+        itemnamed(g, concat(&a, "new ", r->key));
+        whytip(ok ? Str("A new session in this folder") : Str("Not connected"));
         ImGui::SetCursorScreenPos(v2(p.x, p.y + lineh + 4*sc + st.ItemSpacing.y));
         ImGui::Dummy(v2(0, 0));
     }
@@ -8119,6 +10716,7 @@ static b32 sessgo(Gui *g, GuiSession *s)
     if (s->gone || sessroot(g, s)->trashed) {
         return 0;
     }
+    navjump(g);
     guiselect(g, s);
     setpane(g, PANE_TRANSCRIPT, 1);
     g->promptfocus = 1;
@@ -8150,16 +10748,16 @@ static b32 rowicon(Gui *g, char const *label, Str why)
 // context menu item does, and is left out where the row is too narrow.
 // Held, only the grip is there, unseen, as its drag's source.
 static void rowactions(Gui *g, Arena a, SideRow *r, GuiSession *s, ImVec2 r0, ImVec2 r1,
-                       b32 held)
+                       b32 held, f32 right)
 {
     f32         sc   = g->scale;
     ImDrawList *dl   = ImGui::GetWindowDrawList();
     f32         bw   = iconw();
     f32         bh   = ImGui::GetFrameHeight();
     f32         gap  = 2*sc;
-    b32         grip = !dragwhy(g, s).len;
+    b32         grip = !dragwhy(g, &a, s).len;
     f32         gw   = grip ? ImGui::CalcTextSize(ICON_GRIPPER).x + 8*sc : 0;
-    f32         x1   = r1.x - 2*sc;
+    f32         x1   = r1.x - 2*sc - right;  // left of the pick box
     f32         x0   = x1 - (2*bw + gap + gw + 4*sc);
     f32         y    = r0.y + (r1.y - r0.y - bh)/2;
     if (x0 - r0.x < 96*sc) {
@@ -8175,49 +10773,79 @@ static void rowactions(Gui *g, Arena a, SideRow *r, GuiSession *s, ImVec2 r0, Im
         dl->AddRectFilledMultiColor(v2(x0 - fadew, r0.y), v2(x0, r1.y), c0, c, c, c0);
         dl->AddRectFilled(v2(x0, r0.y), r1, c);
 
-        // Copied, as trashing it closes its view, where the title is
+        // Copied, as trashing it closes its view, where the title is.
+        // On a picked row, while there are several, each acts on them all.
         Str                 title = clone(&a, sesstitle(s));
-        Slice<GuiSession *> one   = {};
-        one = push(&a, one, s);
+        Slice<GuiSession *> them  = pickfor(g, &a, s);
+        b32                 many  = them.len > 1;
+        Str                 n     = nsessions(&a, them.len);
         ImGui::SetCursorScreenPos(v2(x0 + 4*sc, y));
         if (r->trashed) {
-            Str why = sesswhy(g, s, "trash", 0, 1);
+            Str why = rootswhy(g, &a, them, "trash", 0);
             if (rowicon(g, ICON_DISCARD "##restore", why)) {
-                guitrash(g, s, 0);
-            }
-            itemnamed(g, concat(&a, "restore ", title));
-            whytip(why.len ? why : Str("Restore: back where it was, with its subagents"));
-            ImGui::SameLine(0, gap);
-            why = sesswhy(g, s, "delete", 1, 0);
-            if (rowicon(g, ICON_TRASH "##delete", why)) {
-                askdelete(g, one, {});
-            }
-            itemnamed(g, concat(&a, "delete ", title));
-            whytip(why.len ? why : Str("Delete Permanently: remove it and its subagents "
-                                       "for good now, once you confirm"));
-        } else {
-            b32 arch = s->archived;
-            Str why  = sesswhy(g, s, "archive", 0, 1);
-            if (rowicon(g, arch ? ICON_UNARCHIVE "##archive" : ICON_ARCHIVE "##archive", why)) {
-                guiarchive(g, s, !arch);
-            }
-            itemnamed(g, concat(&a, "archive ", title));
-            whytip(why.len ? why : arch ? Str("Unarchive: back among the sessions above")
-                                        : Str("Archive: under Archived, at the end of "
-                                              "the sidebar"));
-            ImGui::SameLine(0, gap);
-            b32 on = trashon(s->host);
-            why = on ? sesswhy(g, s, "trash", 1, 1) : sesswhy(g, s, "delete", 1, 0);
-            if (rowicon(g, ICON_TRASH "##trash", why)) {
-                if (on) {
-                    trashroots(g, a, one);
-                } else {
-                    askdelete(g, one, {});
+                for (iz i = 0; i < them.len; i++) {
+                    guitrash(g, a, them[i], 0);
+                }
+                if (s->picked) {
+                    pickclear(g);
                 }
             }
+            axname(g, "Restore");
+            itemnamed(g, concat(&a, "restore ", title));
+            whytip(why.len ? why :
+                   many    ? concat(&a, concat(&a, "Restore ", n),
+                                    ": back where they were, with their subagents")
+                           : Str("Restore: back where it was, with its subagents"));
+            ImGui::SameLine(0, gap);
+            why = rootswhy(g, &a, them, "delete", 1);
+            if (rowicon(g, ICON_TRASH "##delete", why)) {
+                askdelete(g, them, {});
+            }
+            axname(g, "Delete Permanently");
+            itemnamed(g, concat(&a, "delete ", title));
+            whytip(why.len ? why :
+                   many    ? concat(&a, concat(&a, "Delete ", n),
+                                    " permanently: remove them and their subagents for "
+                                    "good now, once you confirm")
+                           : Str("Delete Permanently: remove it and its subagents "
+                                 "for good now, once you confirm"));
+        } else {
+            b32                 arch  = rootsarchived(them);
+            Slice<GuiSession *> moved = rootsarchiving(&a, them, !arch);
+            Str                 why   = rootswhy(g, &a, moved, "archive", 0);
+            if (rowicon(g, arch ? ICON_UNARCHIVE "##archive" : ICON_ARCHIVE "##archive", why)) {
+                for (iz i = 0; i < moved.len; i++) {
+                    guiarchive(g, moved[i], !arch);
+                }
+            }
+            itemnamed(g, concat(&a, "archive ", title));
+            Str does = arch ? Str(": back among the sessions above")
+                            : Str(": under Archived, at the end of the sidebar");
+            whytip(why.len ? why :
+                   many    ? concat(&a, concat(&a, arch ? Str("Unarchive ") : Str("Archive "), n),
+                                    does)
+                           : concat(&a, arch ? Str("Unarchive") : Str("Archive"), does));
+            ImGui::SameLine(0, gap);
+            b32 on = rootstrashon(them);
+            why = rootswhy(g, &a, them, on ? Str("trash") : Str("delete"), 1);
+            if (rowicon(g, ICON_TRASH "##trash", why)) {
+                if (on) {
+                    trashroots(g, a, them);
+                    if (s->picked) {
+                        pickclear(g);
+                    }
+                } else {
+                    askdelete(g, them, {});
+                }
+            }
+            axname(g, on ? Str("Move to Trash") : Str("Delete"));
             itemnamed(g, concat(&a, "trash ", title));
             if (why.len) {
                 whytip(why);
+            } else if (on && many) {
+                whytip(concat(&a, concat(&a, "Move ", n),
+                              " to the Trash, with their subagents, then removed after "
+                              "the days their hosts keep them"));
             } else if (on) {
                 Buf tip(&a, 128);
                 print(&tip, "Move to Trash, with its subagents, kept ");
@@ -8225,6 +10853,9 @@ static void rowactions(Gui *g, Arena a, SideRow *r, GuiSession *s, ImVec2 r0, Im
                 print(&tip, s->host->trashdays==1 ? Str(" day") : Str(" days"));
                 print(&tip, ", then removed");
                 whytip(finish(&tip));
+            } else if (many) {
+                whytip(concat(&a, concat(&a, "Delete ", n),
+                              ": remove them and their subagents for good, once you confirm"));
             } else {
                 whytip("Delete: remove it and its subagents for good, once you confirm");
             }
@@ -8234,6 +10865,7 @@ static void rowactions(Gui *g, Arena a, SideRow *r, GuiSession *s, ImVec2 r0, Im
         f32 gx = x1 - gw;
         ImGui::SetCursorScreenPos(v2(gx, r0.y));
         ImGui::InvisibleButton("##grip", v2(gw, r1.y - r0.y));
+        axrole(g, AX_NONE);  // a drag, whose places its menu's items offer
         itemnamed(g, concat(&a, "grip ", sesstitle(s)));
         if (ImGui::IsItemActive()) {
             g->gripsess = s;
@@ -8256,6 +10888,48 @@ static void rowactions(Gui *g, Arena a, SideRow *r, GuiSession *s, ImVec2 r0, Im
     win->DC.CursorMaxPos = maxp;
 }
 
+// A root's pick box, at the right of its row in boxw: checked while it is
+// picked; a click toggles it, or with Shift adds the rows up to it, as
+// the row's Ctrl- and Ctrl+Shift-clicks do (pickclick).
+static void pickbox(Gui *g, Arena a, GuiSession *s, ImVec2 r0, ImVec2 r1, f32 boxw)
+{
+    f32          sc   = g->scale;
+    ImDrawList  *dl   = ImGui::GetWindowDrawList();
+    ImGuiWindow *win  = ImGui::GetCurrentWindow();
+    ImVec2       back = win->DC.CursorPos;
+    ImVec2       maxp = win->DC.CursorMaxPos;
+    f32          x0   = r1.x - boxw;
+    ImGui::SetCursorScreenPos(v2(x0, r0.y));
+    b32 hit = ImGui::InvisibleButton("##pick", v2(boxw - 2*sc, r1.y - r0.y));
+    axrole(g, AX_CHECKBOX);
+    axname(g, concat(&a, "Pick ", sesstitle(s)));
+    axchecked(g, s->picked);
+    if (hit) {
+        g->pickhit    = s;
+        g->picktoggle = 1;  // with Shift, the rows between join the picks
+        g->pickrange  = ImGui::GetIO().KeyShift;
+    }
+    itemnamed(g, concat(&a, "pick ", sesstitle(s)));
+    b32 hov = ImGui::IsItemHovered();
+    itemtip(s->picked ? "Let it go from the picks"
+                      : "Pick it, to act on several at once (Shift: the rows between)");
+    f32    e  = ImGui::GetTextLineHeight() - 2*sc;  // the box's edge
+    ImVec2 c  = v2(x0 + (boxw - 2*sc)/2, (r0.y + r1.y)/2);
+    ImVec2 b0 = v2(c.x - e/2, c.y - e/2);
+    ImVec2 b1 = v2(c.x + e/2, c.y + e/2);
+    f32    rd = 3*sc;
+    if (s->picked) {
+        dl->AddRectFilled(b0, b1, g->pal->active, rd);
+        ImVec2 ck[] = {v2(b0.x + 0.22f*e, c.y), v2(c.x - 0.08f*e, b1.y - 0.25f*e),
+                       v2(b1.x - 0.2f*e, b0.y + 0.25f*e)};
+        dl->AddPolyline(ck, 3, g->pal->panel, 2*sc);
+    } else {
+        dl->AddRect(b0, b1, hov ? g->pal->paneltext : g->pal->paneldim, rd, 1.25f*sc);
+    }
+    win->DC.CursorPos    = back;
+    win->DC.CursorMaxPos = maxp;
+}
+
 static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, i64 nowms)
 {
     f32         sc    = g->scale;
@@ -8266,19 +10940,54 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     i32         state = v ? v->state : s->state;
 
     pushstr(s->sid);
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    f32    w = ImGui::GetContentRegionAvail().x;
+    ImVec2   p  = ImGui::GetCursorScreenPos();
+    f32      w  = ImGui::GetContentRegionAvail().x;
+    ImGuiIO &io = ImGui::GetIO();
+    ImVec4   pr = g->pickrect;  // the selection's bar, which takes the pointer
+    b32      bar = pr.w>pr.y && io.MousePos.x>=pr.x && io.MousePos.x<pr.z &&
+                   io.MousePos.y>=pr.y && io.MousePos.y<pr.w;
+    // The one in view keeps its highlight, picked or not: a pick has a
+    // tint and a checked box of its own, so the two never look alike.
+    // A click with Ctrl (Cmd on macOS) or Shift, or on its box, picks,
+    // once the rows are known (pickclick); a plain one lets the picks go
+    // and opens it, or in the Trash, where none opens, picks it alone.
+    b32 sel = s==g->sess && !r->trashed;
     ImGui::SetNextItemAllowOverlap();
-    if (ImGui::Selectable("##s", s==g->sess, 0, v2(0, 2*lineh + 4*sc)) && !r->trashed) {
-        sessgo(g, s);
+    if (ImGui::Selectable("##s", sel, 0, v2(0, 2*lineh + 4*sc)) && !bar) {
+        if (io.KeyCtrl || io.KeyShift) {
+            g->pickhit    = s;
+            g->picktoggle = io.KeyCtrl;
+            g->pickrange  = io.KeyShift;
+        } else {
+            pickclear(g);
+            g->pickanchor = s;
+            if (r->trashed) {
+                s->picked = pickable(s);
+                pickcount(g);
+            } else {
+                sessgo(g, s);
+            }
+        }
     }
+    b32 unread = !r->trashed && sessunread(g, s);
+    axname(g, sesstitle(s));
+    if (unread) {
+        axtip("Unread: active since last shown");
+    }
+    axselected(g, g->pickn ? s->picked : sel);
+    // Its title line, as tools find it: Voice Access numbers a row
+    // only about a line tall (the headings' height)
+    axitemtop(g, lineh + ImGui::GetStyle().ItemSpacing.y);
     ImVec2 r0 = ImGui::GetItemRectMin();
     ImVec2 r1 = ImGui::GetItemRectMax();
     s->row = {r0.x, r0.y, r1.x, r1.y};
+    if (s->picked) {
+        dl->AddRectFilled(r0, r1, fade(g->pal->active, 0.16f));
+    }
     // A root's actions show while the pointer is on its row; a held
     // grip stays, as the source of its drag
     b32 held = g->gripsess==s && ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    b32 acts = held || (!sessparent(s).len && !sessremote(s) && !dragged() &&
+    b32 acts = held || (!sessparent(s).len && !sessremote(s) && !dragged() && !bar &&
                         !g->dragcancel && ImGui::IsMouseHoveringRect(r0, r1) &&
                         ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
                                                ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
@@ -8287,12 +10996,24 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     if (acts && !held && !ImGui::IsItemHovered()) {
         dl->AddRectFilled(r0, r1, g->pal->rowhover);  // the pointer on an action
     }
+    // Its pick box, at the right end: while the pointer is on the row, and
+    // on every row that could join the picks while there are any
+    b32 boxed = pickable(s) && !bar && !dragged() && !g->dragcancel && w >= 160*sc &&
+                (acts || s->picked || (g->pickn && !s->trashed==!g->picktrash));
+    f32 boxw  = boxed ? lineh + 10*sc : 0;
     if (!*other && s!=g->sess) {
         itemrect(g, RECT_OTHERSESS);
         *other = 1;
     }
     Str cwd = sessnofolder(s) ? Str("No folder") : v && v->cwd.len ? v->cwd : s->cwd;
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+    if (g->picknope==s && !ImGui::IsItemHovered()) {
+        g->picknope = 0;
+    }
+    if (g->picknope==s && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
+        // Clicked with Ctrl (Cmd) or Shift, though it cannot be picked
+        tipnow("%s", "A subagent goes with the session that started it: pick that one");
+    } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) &&
+               !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId)) {
         Buf tip(&a, 256);
         print(&tip, cwd);
         if (s->wtname.len) {
@@ -8300,7 +11021,10 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
             print(&tip, s->wtname);
             print(&tip, ", on ");
             print(&tip, s->wtbranch);
-            print(&tip, s->wtgone ? Str(" (removed: made again as it is opened)") : Str{});
+            // A subagent's comes back with a turn, not as it opens
+            Str again = s->parent.len ? Str(" (removed: made again when it works again)")
+                                      : Str(" (removed: made again as it is opened)");
+            print(&tip, s->wtgone ? again : Str{});
         }
         putbyte(&tip, '\n');
         print(&tip, s->sid);
@@ -8319,17 +11043,37 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
             print(&tip, "\nWorked ");
             printwork(&tip, worktotal(v));
         }
-        if (v && gaugewidth(g, v)>0) {
+        if (v) {
+            GuiSpend c = viewcost(g, a, s, v);
+            if (c.priced) {
+                print(&tip, "\nCost ");
+                printusd(&tip, c.own + c.kids);
+                print(&tip, " at list prices");
+            }
+        }
+        if (v && gaugescaled(v)) {
             putbyte(&tip, '\n');
             gaugetip(&tip, v);
         }
         tipnow("%s", cstr0(&a, finish(&tip)));
     }
-    if (ImGui::BeginPopupContextItem("##sessmenu")) {
+    if (uirclicked(g)) {
+        // One of several picked: the menu for them all
+        ImGui::OpenPopup(s->picked && g->pickn>1 ? "##pickmenu" : "##sessmenu");
+    }
+    if (ImGui::BeginPopup("##sessmenu")) {
         g->menusess = s;
         sessitems(g, a, s);
         ImGui::EndPopup();
     }
+    if (ImGui::BeginPopup("##pickmenu")) {
+        g->menusess = s;
+        pickitems(g, a);
+        ImGui::EndPopup();
+    }
+    // Its menu's Close lets its view go (sessclose), arenas and all
+    v     = s->view;
+    state = v ? v->state : s->state;
     dragsource(g, a, s);
     droptarget(g, a, s->host, r->group, r->archived,
                r->archived ? Str("Archived") : r->group.len ? r->group : Str("out of groups"));
@@ -8340,13 +11084,15 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         ImVec2 back = ImGui::GetCursorScreenPos();
         ImGui::SetCursorScreenPos(v2(dx - 7*sc, p.y));
         ImGui::InvisibleButton("##fold", v2(14*sc, lineh + 4*sc));
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && !r->forced) {
+        if (uiclicked() && !r->forced && !bar) {
             foldrow(g, r);
         }
         if (ImGui::IsItemHovered() && !r->forced) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             g->dothot = r->key;  // its rail lights too (drawrails)
         }
+        axname(g, concat(&a, "Subagents of ", sesstitle(s)));
+        axexpanded(g, !r->folded);
         itemnamed(g, concat(&a, "fold ", sesstitle(s)));
         whytip(r->forced ? Str("Open while a subagent works or asks") :
                r->folded ? Str("Show its subagents") : Str("Hide its subagents"));
@@ -8362,15 +11108,16 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     folddot(g, dl, v2(dx, p.y + 2*sc + lineh/2), color, r->kids && r->folded);
     f32 x = dx + 11*sc;
 
-    Pen t = {dl, &g->fonts, x, p.y + 2*sc, p.x + w, g->fonts.size};
-    pen(&t, sesstitle(s), 0, g->pal->text);
+    Pen t = {dl, &g->fonts, x, p.y + 2*sc, p.x + w - boxw, g->fonts.size};
+    pen(&t, sesstitle(s), unread ? STYLE_BOLD : 0, g->pal->text);
+    s->boldrow = unread;
     if (r->folded) {
         Buf k(&a, 32);
         print(&k, "  +");
         print(&k, (i64)(r->count - 1));
         pen(&t, finish(&k), 0, g->pal->dim);
     }
-    Pen b = {dl, &g->fonts, x, p.y + 2*sc + lineh, p.x + w, small};
+    Pen b = {dl, &g->fonts, x, p.y + 2*sc + lineh, p.x + w - boxw, small};
     if (sessparent(s).len && v && v->role.len) {
         pen(&b, v->role, 0, g->pal->dim);
         pen(&b, "  ", 0, g->pal->dim);
@@ -8423,19 +11170,50 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         print(&q, jobs==1 ? Str(" job") : Str(" jobs"));
         pen(&b, finish(&q), STYLE_BOLD, g->pal->active);
     }
-    pen(&b, "  ", 0, g->pal->dim);
-    pen(&b, sesswhere(&a, s), 0, g->pal->dim);
+    Str where = sesswhere(&a, s);
+    if (g->sideview==SIDEVIEW_FOLDERS && !r->archived && !r->trashed) {
+        // Under its folder's heading: only where in it, if not its top
+        Str folder = sessfolder(s);
+        Str cwd    = s->view && s->view->cwd.len ? s->view->cwd : s->cwd;
+        if (folder.len && cwd==folder) {
+            where = {};
+        } else if (folder.len && cwd.len>folder.len && startswith(cwd, folder) &&
+                   (cwd[folder.len]=='/' || cwd[folder.len]=='\\')) {
+            where = cuthead(cwd, folder.len+1);
+        }
+    }
+    if (where.len) {
+        pen(&b, "  ", 0, g->pal->dim);
+        pen(&b, where, 0, g->pal->dim);
+    }
     // Its context gauge, thin along the row's foot, where a view has it
-    if (v && gaugewidth(g, v)>0 && p.x+w-4*sc-x >= 8) {
+    if (v && gaugescaled(v) && p.x+w-4*sc-x >= 8) {
         gaugebar(g, dl, v, x, r1.y - 3*sc, p.x + w - 4*sc - x, 2*sc, sc);
     }
     if (acts) {
-        rowactions(g, a, r, s, r0, r1, held);
+        rowactions(g, a, r, s, r0, r1, held, boxw);
+    }
+    if (boxed) {
+        pickbox(g, a, s, r0, r1, boxw);
     }
     if (dragged() == s) {
         dl->AddRectFilled(r0, r1, fade(g->pal->panel, 0.6f));  // lifted out (dragcard)
     }
     ImGui::PopID();
+}
+
+// A card over everything, c0 to c1, with a shadow below it: a dragged
+// session's (dragcard), or what a drop of files would do (drawdragover).
+static void cardbox(ImDrawList *dl, f32 sc, ImVec2 c0, ImVec2 c1, Palette *pal, u32 border)
+{
+    f32 rd = 6*sc;
+    for (i32 i = 4; i >= 1; i--) {
+        f32 d = (f32)i*2*sc;
+        dl->AddRectFilled(v2(c0.x - d/2, c0.y + d/2), v2(c1.x + d/2, c1.y + d),
+                          IM_COL32(0, 0, 0, 16), rd + d);
+    }
+    dl->AddRectFilled(c0, c1, fade(pal->rowhover, 0.88f), rd);
+    dl->AddRect(c0, c1, border, rd, sc);
 }
 
 // The dragged session's card, held under the pointer where its row was
@@ -8463,19 +11241,15 @@ static void dragcard(Gui *g, Arena a, GuiSession *s)
         c0.y = st.y - 4*sc - h;
     }
     ImVec2 c1 = v2(c0.x + w, c0.y + h);
-    f32    rd = 6*sc;
-    for (i32 i = 4; i >= 1; i--) {
-        f32 d = (f32)i*2*sc;
-        dl->AddRectFilled(v2(c0.x - d/2, c0.y + d/2), v2(c1.x + d/2, c1.y + d),
-                          IM_COL32(0, 0, 0, 16), rd + d);
-    }
-    dl->AddRectFilled(c0, c1, fade(g->pal->rowhover, 0.88f), rd);
-    dl->AddRect(c0, c1, fade(g->pal->active, 0.7f), rd, sc);
+    cardbox(dl, sc, c0, c1, g->pal, fade(g->pal->active, 0.7f));
 
     View *v     = s->view;
     i32   state = v ? v->state : s->state;
     drawdot(dl, v2(c0.x + 12*sc, c0.y + 2*sc + lineh/2), 3.5f*sc, livecolor(g->pal, state));
     Pen t = {dl, &g->fonts, c0.x + 23*sc, c0.y + 2*sc, c1.x - 8*sc, g->fonts.size};
+    if (s->picked && g->pickn>1) {
+        pen(&t, concat(&a, nsessions(&a, g->pickn), "  "), STYLE_BOLD, g->pal->active);
+    }
     pen(&t, sesstitle(s), 0, g->pal->text);
     Str where = {(u8 *)g->droplabel, (iz)__builtin_strlen(g->droplabel)};
     Pen b = {dl, &g->fonts, c0.x + 23*sc, c0.y + 2*sc + lineh, c1.x - 8*sc,
@@ -8490,6 +11264,88 @@ static void dragcard(Gui *g, Arena a, GuiSession *s)
     }
 }
 
+// While files are dragged over the window, the place a drop would go,
+// tinted and outlined, with a card over it that says what a drop does,
+// or in amber why the files would not go (dragwhere): drawn over
+// everything, a modal's dim too, as no item of ImGui's, so that it takes
+// no input, no name and no cursor, the platform's own during a drag.
+// The places:
+// - Open file's field, and New session's folder field (else the whole
+//   window, under another dialog such as the fork's);
+// - the Files pane, as FindHoveredWindowEx finds it (dropfacts): docked,
+//   below its tab, as the dock's tab strip is not the pane's;
+// - the prompt, to attach to, through a modal's dim as well.
+static void drawdragover(Gui *g)
+{
+    DragOver *d = &g->drag;
+    if (!d->on) {
+        return;
+    }
+    f32            sc   = g->scale;
+    Palette       *pal  = g->pal;
+    ImDrawList    *dl   = ImGui::GetForegroundDrawList();
+    ImGuiViewport *vp   = ImGui::GetMainViewport();
+    DropBox        work = {vp->WorkPos.x, vp->WorkPos.y, vp->WorkPos.x + vp->WorkSize.x,
+                           vp->WorkPos.y + vp->WorkSize.y};
+    Rect           at   = {};
+    f32            rd   = ImGui::GetStyle().FrameRounding;
+    switch (d->to) {
+    case DROPTO_FIELD:
+    case DROPTO_ATTACH:
+        at = d->place[d->to];
+        break;
+    case DROPTO_FILES:
+        if (g->filesdrawn && g->fileswindow) {
+            ImRect r = g->fileswindow->OuterRectClipped;
+            at = {r.Min.x, r.Min.y, r.Max.x, r.Max.y};
+            rd = 6*sc;
+        }
+        break;
+    case DROPTO_NEWSESSION:
+        at = d->place[DROPTO_NEWSESSION];
+        if (at.x1<=at.x0 || at.y1<=at.y0) {
+            at = {work.x0 + 4*sc, work.y0 + 4*sc, work.x1 - 4*sc, work.y1 - 4*sc};
+            rd = 6*sc;
+        }
+        break;
+    }
+    u32 c = d->amber ? pal->amber : pal->active;
+    if (at.x1>at.x0 && at.y1>at.y0) {
+        dl->AddRectFilled(v2(at.x0, at.y0), v2(at.x1, at.y1), fade(c, d->amber ? 0.10f : 0.16f), rd);
+        dl->AddRect(v2(at.x0, at.y0), v2(at.x1, at.y1), fade(c, d->amber ? 0.6f : 0.85f), rd, 2*sc);
+    }
+
+    // The card: an icon, the label, and below it the detail
+    Str label  = {(u8 *)d->label, (iz)__builtin_strlen(d->label)};
+    Str detail = {(u8 *)d->detail, (iz)__builtin_strlen(d->detail)};
+    Str icon   = d->to==DROPTO_FIELD || d->to==DROPTO_FILES ? Str(ICON_FILE) :
+                 d->to==DROPTO_NEWSESSION                  ? Str(ICON_NEWFOLDER) :
+                                                             Str(ICON_ATTACH);
+    f32     size   = g->fonts.size;
+    f32     small  = smallsize(&g->fonts);
+    f32     lineh  = ImGui::GetTextLineHeight();
+    f32     padx   = 10*sc;
+    f32     pady   = 6*sc;
+    ImFont *prose  = stylefont(&g->fonts, 0);
+    f32     indent = textsize(prose, size, icon, 0).x + 6*sc;
+    f32     lw     = textsize(stylefont(&g->fonts, STYLE_BOLD), size, label, 0).x;
+    f32     dw     = detail.len ? textsize(prose, small, detail, 0).x : 0;
+    f32     w      = 2*padx + indent + (lw>dw ? lw : dw);
+    f32     h      = 2*pady + lineh + (detail.len ? lineh*small/size : 0);
+    w = w<work.x1-work.x0 ? w : work.x1-work.x0;
+    DropBox card = cardplace({at.x0, at.y0, at.x1, at.y1}, w, h, work, d->x, d->y, 8*sc);
+    ImVec2  c0   = v2(card.x0, card.y0);
+    ImVec2  c1   = v2(card.x1, card.y1);
+    cardbox(dl, sc, c0, c1, pal, c);
+    Pen p = {dl, &g->fonts, c0.x + padx, c0.y + pady, c1.x - padx, size};
+    pen(&p, icon, 0, c);
+    p.x = c0.x + padx + indent;
+    pen(&p, label, STYLE_BOLD, d->amber ? pal->amber : pal->text);
+    Pen q = {dl, &g->fonts, c0.x + padx + indent, c0.y + pady + lineh, c1.x - padx, small};
+    pen(&q, detail, 0, pal->dim);
+    d->shown = 1;
+}
+
 // While a session is dragged: the space below the rows, out of its
 // group; the drag's tooltip; and the pane scrolled near its edges, above
 // the trash strip at its foot (foot high). It scrolls once the pointer
@@ -8502,8 +11358,9 @@ static void dragrest(Gui *g, Arena a, GuiSession *s, f32 foot)
     f32 rest  = ImGui::GetContentRegionAvail().y;
     ImGui::InvisibleButton("##dropout", v2(ImGui::GetContentRegionAvail().x,
                                            rest>2*lineh ? rest : 2*lineh));
+    axrole(g, AX_NONE);  // a drag's place, as the row menu's Remove from group
     itemnamed(g, "sessions empty");
-    droptarget(g, a, s->host, {}, 0, "out of groups");
+    droptarget(g, a, 0, {}, 0, "out of groups");  // each on its own host
 
 
     ImGuiWindow *w    = ImGui::GetCurrentWindow();
@@ -8555,6 +11412,7 @@ static b32 stripdrop(Gui *g, Arena a, ImVec4 t, f32 x0, f32 x1, char const *icon
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImGui::SetCursorScreenPos(v2(x0, t.y));
     ImGui::InvisibleButton(cstr0(&a, concat(&a, "##", name)), v2(x1-x0, t.w-t.y));
+    axrole(g, AX_NONE);  // a drag's place, as an item of the row's menu
     itemnamed(g, name);
     b32 over = 0;
     b32 drop = 0;
@@ -8626,30 +11484,37 @@ static void dragstrip(Gui *g, Arena a, GuiSession *s)
     }
     dl->AddRectFilled(v2(w->InnerRect.Min.x, top), w->InnerRect.Max, g->pal->panel);
 
-    b32 arch = s->archived;
+    Slice<GuiSession *> them = pickfor(g, &a, s);  // the picks, if it is one
+    b32                 arch = rootsarchived(them);
+    Slice<GuiSession *> moved = rootsarchiving(&a, them, !arch);
+    Str                 awhy  = rootswhy(g, &a, moved, "archive", 0);
+    Str                 gwhy  = rootswhy(g, &a, them, "group", 0);
     if (stripdrop(g, a, t, t.x, xa, arch ? ICON_UNARCHIVE : ICON_ARCHIVE,
                   arch ? Str("Unarchive") : Str("Archive"),
                   arch ? Str("out of Archived") : Str("Archived"),
-                  sesswhy(g, s, "archive", 0, 1), g->pal->active, "sessions archive")) {
-        guiarchive(g, s, !arch);
+                  awhy, g->pal->active, "sessions archive")) {
+        for (iz i = 0; i < moved.len; i++) {
+            guiarchive(g, moved[i], !arch);
+        }
     }
     if (stripdrop(g, a, t, xa + gap, xb, ICON_NEWFOLDER, "New group...",
-                  "a new group, once named", sesswhy(g, s, "group", 0, 1),
+                  "a new group, once named", gwhy,
                   g->pal->active, "sessions newgroup")) {
-        namedialog(g, NAME_NEWGROUP, s, {}, {});
+        namegroupfor(g, them);
     }
-    b32 on  = trashon(s->host);
-    Str why = on ? sesswhy(g, s, "trash", 1, 1) : sesswhy(g, s, "delete", 1, 0);
+    b32 on  = rootstrashon(them);
+    Str why = rootswhy(g, &a, them, on ? Str("trash") : Str("delete"), 1);
     if (stripdrop(g, a, t, xb + gap, t.z, ICON_TRASH,
                   on ? Str("Move to Trash") : Str("Delete..."),
                   on ? Str("Trash") : Str("delete, once you confirm"),
                   why, g->pal->bad, "sessions trash")) {
-        Slice<GuiSession *> one = {};
-        one = push(&a, one, s);
         if (on) {
-            trashroots(g, a, one);
+            trashroots(g, a, them);
+            if (s->picked) {
+                pickclear(g);
+            }
         } else {
-            askdelete(g, one, {});
+            askdelete(g, them, {});
         }
     }
     w->DC.CursorMaxPos = maxp;
@@ -8702,6 +11567,7 @@ static void drawrails(Gui *g, Arena a, Slice<SideRow> rows, Slice<RowAt> at, b32
             pushstr(r->key);
             ImGui::SetCursorScreenPos(v2(x - 6*sc, c0));
             go  = ImGui::InvisibleButton("##rail", v2(12*sc, c1 - c0));
+            axrole(g, AX_NONE);  // as its heading or dot folds it
             hov = ImGui::IsItemHovered() || ImGui::IsItemActive() || r->key==g->dothot;
             itemnamed(g, concat(&a, "rail ", r->key));
             ImGui::PopID();
@@ -8732,6 +11598,200 @@ static void drawrails(Gui *g, Arena a, Slice<SideRow> rows, Slice<RowAt> at, b32
 
 // The sidebar: a "+" for a new session, then the tree (sidebar.cpp) of
 // groups, hosts, sessions and subagents, the archived, and the Trash.
+// A row clicked with Ctrl (Cmd on macOS) or Shift this frame
+// (g->pickhit), or its box clicked, once the rows are known: Ctrl (or
+// the box) toggles it alone, since the row in view is not a pick, unlike
+// a file manager's selection (#95); Shift picks the rows from the anchor
+// (else the one in view) to it in place of the picks, or with Ctrl as
+// well, adding to them. The picks are all
+// in the Trash or none of them: a row in the other place starts anew.
+static void pickclick(Gui *g, Arena a, SideIn *in, Slice<SideRow> rows,
+                      Slice<GuiSession *> sess)
+{
+    GuiSession *s = g->pickhit;
+    g->pickhit = 0;
+    if (!pickable(s)) {
+        g->picknope = s;
+        return;
+    }
+    b32 trash = s->trashed != 0;
+    for (GuiSession *k = g->sessions; k; k = k->next) {
+        if (k->picked && !k->trashed!=!trash) {
+            pickclear(g);
+            break;
+        }
+    }
+    GuiSession *c = g->sess;
+    if (g->pickrange) {
+        GuiSession *from = g->pickanchor && !g->pickanchor->gone ? g->pickanchor : c;
+        i32         i0   = -1;
+        i32         i1   = -1;
+        for (iz i = 0; i < sess.len; i++) {
+            i0 = sess[i]==from ? (i32)i : i0;
+            i1 = sess[i]==s    ? (i32)i : i1;
+        }
+        Slice<i32> got = sidepickrange(&a, in, rows, i0, i1);
+        if (!g->picktoggle) {
+            pickclear(g);
+        }
+        for (iz i = 0; i < got.len; i++) {
+            sess[got[i]]->picked = 1;
+        }
+        g->pickanchor = from ? from : s;  // where the next Shift-click goes from
+    } else {
+        s->picked     = !s->picked;
+        g->pickanchor = s;
+    }
+    pickcount(g);
+    scheddirty(&g->sched);
+}
+
+// Keys for the picks, while the pane has the keyboard and nothing else
+// takes them: Delete, and on macOS Backspace (with Cmd too, as Finder
+// has it), moves them to the Trash, or deletes them once confirmed
+// where a host keeps none, as it does those in the Trash; Esc lets them
+// go, taken so that nothing else has it.
+static void pickkeys(Gui *g, Arena a)
+{
+    if (!g->pickn || dragged() || ImGui::IsAnyItemActive() ||
+            !ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) ||
+            ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        return;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##pickkeys"),
+                           ImGuiInputFlags_LockThisFrame);
+        pickclear(g);
+        scheddirty(&g->sched);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
+               (g->mac && ImGui::IsKeyPressed(ImGuiKey_Backspace, false))) {
+        Slice<GuiSession *> roots = pickroots(g, &a);
+        picktrash(g, a, roots);
+    }
+}
+
+// The selection's bar, while two or more are picked and none dragged:
+// at the pane's foot, in the drop strip's place, a line high.
+static ImVec4 pickbarrect(Gui *g)
+{
+    f32          sc = g->scale;
+    ImGuiWindow *w  = ImGui::GetCurrentWindow();
+    f32          h  = ImGui::GetFrameHeight() + 8*sc;
+    f32          x0 = w->InnerRect.Min.x + 6*sc;
+    f32          x1 = w->InnerRect.Max.x - 6*sc;
+    f32          y1 = w->InnerRect.Max.y - 6*sc;
+    return {x0, y1-h, x1, y1};
+}
+
+// The bar itself (pickbarrect, t), drawn over the rows as the drop strip
+// is: how many are picked, and what is done to them most, Archive (or
+// Unarchive), Move to group, and Move to Trash (or Delete); in the Trash,
+// Restore and Delete Permanently; and x to let them go. A picked row's
+// menu has the rest. The bar takes the pointer from the rows under it,
+// and its buttons, after it, from the bar.
+static void drawpickbar(Gui *g, Arena a, ImVec4 t)
+{
+    f32          sc   = g->scale;
+    ImGuiWindow *w    = ImGui::GetCurrentWindow();
+    ImVec2       back = w->DC.CursorPos;     // put back as it was, the bar
+    ImVec2       maxp = w->DC.CursorMaxPos;  // drawn over the rows
+    ImDrawList  *dl   = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(v2(t.x, t.y), v2(t.z, t.w), g->pal->panel, 6*sc);
+    dl->AddRect(v2(t.x, t.y), v2(t.z, t.w), g->pal->rule, 6*sc);
+    ImGui::SetCursorScreenPos(v2(t.x, t.y));
+    ImGui::SetNextItemAllowOverlap();
+    ImGui::InvisibleButton("##pickbar", v2(t.z - t.x, t.w - t.y));
+    axrole(g, AX_NONE);
+
+    Slice<GuiSession *> roots = pickroots(g, &a);
+    b32                 trash = roots.len && roots[0]->trashed;
+    Str                 n     = nsessions(&a, roots.len);
+    f32                 bw    = iconw();
+    f32                 bh    = ImGui::GetFrameHeight();
+    f32                 gap   = 2*sc;
+    i32                 nb    = trash ? 3 : 4;
+    f32                 x     = t.z - 4*sc - (f32)nb*bw - (f32)(nb-1)*gap;
+    char const         *count = cstr0(&a, concat(&a, n, " selected"));
+    ImVec2              ts    = ImGui::CalcTextSize(count);
+    if (t.x + 8*sc + ts.x < x - 4*sc) {
+        dl->AddText(v2(t.x + 8*sc, t.y + (t.w - t.y - ts.y)/2), g->pal->text, count);
+    }
+    ImGui::SetCursorScreenPos(v2(x, t.y + (t.w - t.y - bh)/2));
+    if (trash) {
+        Str why = rootswhy(g, &a, roots, "trash", 0);
+        if (rowicon(g, ICON_DISCARD "##pickrestore", why)) {
+            for (iz i = 0; i < roots.len; i++) {
+                guitrash(g, a, roots[i], 0);
+            }
+            pickclear(g);
+        }
+        axname(g, "Restore");
+        itemnamed(g, "picks restore");
+        whytip(why.len ? why : concat(&a, concat(&a, "Restore ", n),
+                                      ": back where they were, with their subagents"));
+        ImGui::SameLine(0, gap);
+        why = rootswhy(g, &a, roots, "delete", 1);
+        if (rowicon(g, ICON_TRASH "##pickdelete", why)) {
+            askdelete(g, roots, {});
+        }
+        axname(g, "Delete Permanently");
+        itemnamed(g, "picks delete");
+        whytip(why.len ? why : concat(&a, concat(&a, "Delete ", n),
+                                      " permanently: remove them and their subagents "
+                                      "for good now, once you confirm"));
+    } else {
+        b32                 arch  = rootsarchived(roots);
+        Slice<GuiSession *> moved = rootsarchiving(&a, roots, !arch);
+        Str                 why   = rootswhy(g, &a, moved, "archive", 0);
+        if (rowicon(g, arch ? ICON_UNARCHIVE "##pickarchive" : ICON_ARCHIVE "##pickarchive", why)) {
+            for (iz i = 0; i < moved.len; i++) {
+                guiarchive(g, moved[i], !arch);
+            }
+        }
+        axname(g, arch ? Str("Unarchive") : Str("Archive"));
+        itemnamed(g, "picks archive");
+        whytip(why.len ? why :
+               concat(&a, concat(&a, arch ? Str("Unarchive ") : Str("Archive "), n),
+                      arch ? Str(": back among the sessions above")
+                           : Str(": under Archived, at the end of the sidebar")));
+        ImGui::SameLine(0, gap);
+        why = rootswhy(g, &a, roots, "group", 0);
+        if (rowicon(g, ICON_NEWFOLDER "##pickgroup", why)) {
+            ImGui::OpenPopup("##pickgroupmenu");
+        }
+        axname(g, "Move to group");
+        itemnamed(g, "picks group");
+        whytip(why.len ? why : concat(&a, concat(&a, "Move ", n),
+                                      " to a group, a new one, or out of any"));
+        ImGui::SameLine(0, gap);
+        b32 on = rootstrashon(roots);
+        why = rootswhy(g, &a, roots, on ? Str("trash") : Str("delete"), 1);
+        if (rowicon(g, ICON_TRASH "##picktrash", why)) {
+            picktrash(g, a, roots);
+        }
+        axname(g, on ? Str("Move to Trash") : Str("Delete"));
+        itemnamed(g, "picks trash");
+        whytip(why.len ? why :
+               on      ? concat(&a, concat(&a, "Move ", n),
+                                " to the Trash, with their subagents (Delete)")
+                       : concat(&a, concat(&a, "Delete ", n),
+                                ": remove them and their subagents for good, once you confirm"));
+    }
+    ImGui::SameLine(0, gap);
+    if (rowicon(g, ICON_CLOSE "##pickclear", {})) {
+        pickclear(g);
+    }
+    axname(g, "Clear selection");
+    itemnamed(g, "picks clear");
+    whytip("Clear the selection (Esc)");
+    if (ImGui::BeginPopup("##pickgroupmenu")) {
+        pickgroupitems(g, a, roots);
+        ImGui::EndPopup();
+    }
+    w->DC.CursorPos    = back;
+    w->DC.CursorMaxPos = maxp;
+}
+
 static void drawsessions(Gui *g)
 {
     Arena a     = g->frame;
@@ -8761,12 +11821,15 @@ static void drawsessions(Gui *g)
     if (!drag) {
         g->edgeat = 0;
     }
+    pickprune(g);
+    g->pickrect = g->pickn>1 && !drag ? pickbarrect(g) : ImVec4{};
     ImGui::BeginDisabled(!cannew(g));
     if (iconbutton(ICON_ADD)) {
         g->newhost = 0;  // the default host
         newsession(g);
     }
     ImGui::EndDisabled();
+    axname(g, "New session");
     itemnamed(g, "new session");
     whytip(cannew(g) ? Str("A new session, on this computer") : Str{});
     if (g->enginekind != ENGINE_FAKE) {
@@ -8798,6 +11861,35 @@ static void drawsessions(Gui *g)
         }
         itemnamed(g, "sort created");
         if (g->sidesort != was) {
+            resync       = 1;
+            g->sidedirty = 1;
+            scheddirty(&g->sched);
+        }
+        ImGui::EndPopup();
+    }
+
+    ImGui::SameLine();
+    b32 view = iconbutton(ICON_TREE "##view");
+    axname(g, "View");
+    if (view) {
+        ImGui::OpenPopup("##viewmenu");
+    }
+    itemnamed(g, "sessions view");
+    itemtip(g->sideview==SIDEVIEW_FOLDERS ? "View: by folder" : "View: by group");
+    if (ImGui::BeginPopup("##viewmenu")) {
+        i32 was = g->sideview;
+        if (ImGui::MenuItem("Groups", 0, g->sideview==SIDEVIEW_GROUPS)) {
+            g->sideview = SIDEVIEW_GROUPS;
+        }
+        itemnamed(g, "view groups");
+        itemtip("Your groups, then the sessions in none");
+        if (ImGui::MenuItem("Folders", 0, g->sideview==SIDEVIEW_FOLDERS)) {
+            g->sideview = SIDEVIEW_FOLDERS;
+        }
+        itemnamed(g, "view folders");
+        itemtip("A heading for each project folder: the git repository a "
+                "session works in, else its folder");
+        if (g->sideview != was) {
             resync       = 1;
             g->sidedirty = 1;
             scheddirty(&g->sched);
@@ -8862,9 +11954,13 @@ static void drawsessions(Gui *g)
     }
     in.heads   = in.hosts.len > 1;
     in.byat    = g->sidesort == SIDESORT_ACTIVITY;
+    in.byfolder = g->sideview == SIDEVIEW_FOLDERS;
     in.groups  = g->groups;
     in.folds   = g->folds;
     in.archive = drag != 0;
+    if (hold && !resync) {
+        in.held = {g->sideheld, g->sideheldlen};  // headings hold still too
+    }
 
     // Its sessions, each host's newest made first, which sidetree orders
     // by sortat with byat
@@ -8896,11 +11992,14 @@ static void drawsessions(Gui *g)
                 }
             }
             e.group    = s->group;
+            e.pick     = pickable(s);
+            e.folder   = sessfolder(s);
             e.archived = s->archived;
             e.trashed  = s->trashed != 0;
             e.asks     = v && v->asks && !s->readonly;
             e.active   = v ? v->busy && !s->readonly
                            : s->state!=LIVE_IDLE && s->state!=LIVE_CLOSED;
+            e.jobs     = (v ? v->jobsrun : s->jobs) > 0;
             e.shown    = s == g->sess;
             if (!hold || resync || !s->sortat) {
                 s->sortat = s->lastact;  // a new one takes its place at once
@@ -8913,6 +12012,12 @@ static void drawsessions(Gui *g)
 
     Slice<SideRow> rows  = sidetree(&a, &in);
     b32            other = 0;  // the checklist's first session not shown
+    g->sideheldlen = 0;
+    for (iz i = 0; i < rows.len && g->sideheldlen < SIDE_HELDMAX; i++) {
+        if (rows[i].kind == SROW_FOLDER) {
+            g->sideheld[g->sideheldlen++] = hash(rows[i].key);
+        }
+    }
     if (g->drive) {
         // The tree as text, for the checklist: a line a row, indented,
         // G group, H host, S title, A for Archived, T for the Trash, + if
@@ -8930,8 +12035,11 @@ static void drawsessions(Gui *g)
             case SROW_ARCHIVED: print(&d, "A"); break;
             case SROW_TRASH:    print(&d, "T"); break;
             case SROW_DONE:     print(&d, "D "); print(&d, (i64)r->count); break;
+            case SROW_FOLDER:   print(&d, "F "); print(&d, r->folder.len ? r->label
+                                                                         : Str("-")); break;
             }
             print(&d, r->away ? Str("@") : Str(""));
+            print(&d, r->kind==SROW_SESSION && sess[r->sess]->picked ? Str("*") : Str(""));
             print(&d, r->folded ? Str("+\n") : Str("\n"));
         }
         Str t = finish(&d);
@@ -8952,9 +12060,23 @@ static void drawsessions(Gui *g)
         at[i].x1 = c.x + ImGui::GetContentRegionAvail().x;
         at[i].ax = sidedotx(g, c.x, r->depth);
         if (r->kind == SROW_SESSION) {
+            // A run of rows, a list of its own under its heading, as a
+            // tool numbers a list's items only in one
+            if (!i || rows[i-1].kind!=SROW_SESSION) {
+                // Keyed by the heading above, or where it is without one
+                Buf k(&a, 64);
+                print(&k, "##sessions ");
+                print(&k, i && rows[i-1].key.len ? rows[i-1].key : Str(""));
+                print(&k, (i64)(i && rows[i-1].key.len ? 0 : i));
+                axlist(g, (u32)hash(finish(&k)), Str("Session list"));
+            }
             drawsessrow(g, a, r, sess[r->sess], &other, nowms);
+            if (i+1==rows.len || rows[i+1].kind!=SROW_SESSION) {
+                axlistend(g);
+            }
         } else {
-            HostRef ref = r->kind==SROW_HOST ? refs[r->host] : HostRef{};
+            b32     on  = r->kind==SROW_HOST || r->kind==SROW_FOLDER;
+            HostRef ref = on ? refs[r->host] : HostRef{};
             drawheading(g, a, r, ref.h, ref.remote, nowms, ref.rt);
         }
         at[i].y1 = ImGui::GetCursorScreenPos().y - ImGui::GetStyle().ItemSpacing.y;
@@ -8962,6 +12084,17 @@ static void drawsessions(Gui *g)
     drawrails(g, a, rows, at, drag != 0);
     if (!sess.len) {
         ImGui::TextDisabled("No sessions yet.");
+    }
+    if (g->pickhit) {
+        pickclick(g, a, &in, rows, sess);
+    }
+    pickkeys(g, a);
+    ImVec4 pr = g->pickrect;
+    if (pr.w>pr.y && g->pickn>1) {
+        ImGui::Dummy(v2(0, pr.w - pr.y + 6*g->scale));  // room to scroll the last rows above it
+        drawpickbar(g, a, pr);
+    } else {
+        g->pickrect = {};
     }
     if (drag) {
         ImVec4 t = g->trashrect;
@@ -8971,7 +12104,13 @@ static void drawsessions(Gui *g)
     }
 }
 
-static void drawpathask(Gui *);
+static void drawpathask(Gui *, Arena, PathAsk *, char const *, char const *, b32);
+static GuiHost *filehost(Gui *, u64);
+static GuiHost *fileaskhost(Gui *);
+static void fetchtick(Gui *, FileTab *);
+static Str  filehostname(Gui *, Arena *, u64);
+static void fileaskcheck(Gui *);
+static Str  fileaskok(Gui *, Arena, Str);
 
 // The naming dialog (a session's title, a new group for it, a group's
 // new name), the deletion's confirmation, the Markdown export's
@@ -8990,7 +12129,9 @@ static void drawsessdialogs(Gui *g)
     ImGui::SetNextWindowSize(v2(420*sc, 0));
     if (ImGui::BeginPopupModal("##namer", 0, ImGuiWindowFlags_NoTitleBar)) {
         ImGui::TextUnformatted(titles[g->nameask]);
-        if (g->nameask == NAME_NEWGROUP && g->namesess) {
+        if (g->nameask==NAME_NEWGROUP && g->nameroots.len) {
+            ImGui::TextDisabled("For %d sessions", (int)g->nameroots.len);
+        } else if (g->nameask == NAME_NEWGROUP && g->namesess) {
             ImGui::TextDisabled("For %s", cstr0(&a, shorten(&a, sesstitle(g->namesess), 60)));
         }
         ImGui::SetNextItemWidth(-1);
@@ -9001,6 +12142,8 @@ static void drawsessdialogs(Gui *g)
                                      ImGuiInputTextFlags_EnterReturnsTrue |
                                      ImGuiInputTextFlags_AutoSelectAll);
         itemnamed(g, "name field");
+        axname(g, g->nameask==NAME_RENAME ? Str("Session name") : Str("Group name"));
+        fieldmenu(g, a, g->namebuf);
         Str name = trim({(u8 *)g->namebuf, (iz)__builtin_strlen(g->namebuf)});
         ImGui::BeginDisabled(!name.len);
         b32 ok = ImGui::Button("OK", v2(120*sc, 0));
@@ -9015,7 +12158,10 @@ static void drawsessdialogs(Gui *g)
                 if (s && !s->gone) guirename(g, s, name);
                 break;
             case NAME_NEWGROUP:
-                if (s && !s->gone) guigroup(g, s, name);
+                for (iz i = 0; i < g->nameroots.len; i++) {
+                    if (!g->nameroots[i]->gone) guigroup(g, g->nameroots[i], name);
+                }
+                if (!g->nameroots.len && s && !s->gone) guigroup(g, s, name);
                 break;
             case NAME_GROUP: {
                 Slice<GuiSession *> roots = grouproots(g, &a, g->namegroup);
@@ -9106,12 +12252,17 @@ static void drawsessdialogs(Gui *g)
             print(&b, "Delete the group ");
             print(&b, g->delgroup);
             print(&b, " and its ");
+        } else if (g->delroots.len > 1) {
+            print(&b, "Delete ");
+            print(&b, (i64)g->delroots.len);
+            print(&b, " sessions");
+            print(&b, g->delcount>(i32)g->delroots.len ? Str(" with their subagents: ") : Str(""));
         } else {
             print(&b, "Delete ");
             print(&b, g->delroots.len ? shorten(&a, sesstitle(g->delroots[0]), 60) : Str(""));
             print(&b, g->delcount>1 ? Str(" with its subagents: ") : Str(""));
         }
-        if (g->delgroup.len || g->delcount>1) {
+        if (!g->delempty && (g->delgroup.len || g->delcount>(i32)g->delroots.len)) {
             print(&b, (i64)g->delcount);
             print(&b, g->delcount==1 ? Str(" session") : Str(" sessions"));
             if (g->delgroup.len && g->delcount>(i32)g->delroots.len) {
@@ -9150,7 +12301,7 @@ static void drawsessdialogs(Gui *g)
                         sessclose(g, k);
                     }
                 }
-                guidelete(g, s);
+                guidelete(g, a, s);
             }
             if (g->delgroup.len) {
                 groupdrop(g, g->delgroup);
@@ -9205,7 +12356,8 @@ static void drawsessdialogs(Gui *g)
         ImGui::EndPopup();
     }
 
-    drawpathask(g);
+    drawpathask(g, a, &g->pask, "pathask", "pathask", 0);
+    drawpathask(g, a, &g->fask.p, "openfile", "openfile", 1);
 }
 
 
@@ -9308,9 +12460,9 @@ static void drawplan(Gui *g)
         ViewTool *t = k>=0 ? v->msgs[k].tool : 0;
         if (t) {
             Str path = t->path.len ? t->path : v->planpath;
-            planeditbutton(g, s, path, t->req, "Edit plan", "plan editor", planedittip);
+            planeditbutton(g, a, s, path, t->req, "Edit plan", "plan editor", planedittip);
         } else {
-            planeditbutton(g, s, v->planpath, {}, "View in editor", "plan editor",
+            planeditbutton(g, a, s, v->planpath, {}, "View in editor", "plan editor",
                            "Open the plan file in your editor: it shows here as the "
                            "editor leaves it, and the agent is not told");
         }
@@ -9321,7 +12473,7 @@ static void drawplan(Gui *g)
                 : Str{};
         ImGui::BeginDisabled(why.len != 0);
         if (iconbutton(ICON_FOLDER "##planreveal")) {
-            guishow(g, v->planpath);
+            guishow(g, a, v->planpath);
         }
         ImGui::EndDisabled();
         itemnamed(g, "plan reveal");
@@ -9349,9 +12501,20 @@ static void drawplan(Gui *g)
     if (!shown) {
         return;  // on its way
     }
-    Str link = drawdoc(g, f->doc, "##plan");
+    if (mine && f->cut) {
+        // Past what an ask could put to the user, so the agent was
+        // told to shorten it, but all of it is in the file
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("Only the first %d KiB of the plan show here: "
+                            "it is longer than a plan to approve may be. The "
+                            "editor shows all of it.", (i32)(PLAN_MAX>>10));
+        ImGui::PopTextWrapPos();
+        itemnamed(g, "plan cut");
+    }
+    f->doc->from = filelinkfrom(s, termcwd(s));
+    Str link = drawdoc(g, a, f->doc, "##plan", "Plan");
     if (link.len) {
-        followlink(g, link);
+        followlink(g, a, link, &f->doc->from);
     }
     itemnamed(g, "plan text");
     g->planshown = (i32)f->doc->v->msgs[0].text.len;
@@ -9419,6 +12582,22 @@ static Str changetip(Arena *a, ChangeRow *r)
     return finish(&b);
 }
 
+// Why a changed file's row shows nothing in Files, or null: a file gone
+// from the worktree, an untracked folder (git lists one whole, its name
+// ending in '/'), or a folder that is no absolute path on its host (a
+// container's /work seen from Windows), as filelinkfrom has it.
+static Str changenogo(GuiSession *s, Str root, ChangeRow *r)
+{
+    if (r->y=='D' || (r->x=='D' && r->y=='.')) {
+        return "Deleted: there is no file to show";
+    } else if (r->x=='?' && r->path.len && r->path[r->path.len-1]=='/') {
+        return "An untracked folder: Files shows only files";
+    } else if (pathroot(root, hostwin(s->host)) <= 0) {
+        return "Its folder is on another machine";
+    }
+    return {};
+}
+
 // Lines added and deleted, as "+a −d".
 static Str changecounts(Arena *a, i64 add, i64 del)
 {
@@ -9461,7 +12640,7 @@ static void drawchanges(Gui *g)
     f32         rx = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - bw;
     Str         name = c->branch.len ? c->branch : w->branch;
     if (!c->branch.len && w->detached) {
-        name = concat(&a, "Detached at ", takehead(w->oid, 12));
+        name = concat(&a, "Detached at ", utf8head(w->oid, 12));
     }
     Measure m = {};
     m.advance = widgetadvance;
@@ -9577,10 +12756,40 @@ static void drawchanges(Gui *g)
         clip.Begin((i32)c->rows.len);
         while (clip.Step()) {
             for (i32 i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
-                ChangeRow *r = &c->rows[i];
-                u8         l = changeletter(r);
+                ChangeRow *r    = &c->rows[i];
+                u8         l    = changeletter(r);
+                Str        nogo = changenogo(s, w->root, r);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
+
+                // The whole row a selectable, which shows its file in
+                // Files (#128), drawn under the row's text
+                f32 x0 = ImGui::GetCursorPosX();
+                ImGuiSelectableFlags sf = ImGuiSelectableFlags_SpanAllColumns |
+                                          ImGuiSelectableFlags_AllowOverlap;
+                ImGui::PushID(i);
+                b32 click = ImGui::Selectable("##open", false,
+                                              sf | (nogo.len ? ImGuiSelectableFlags_Disabled : 0));
+                ImGui::PopID();
+                axname(g, concat(&a, concat(&a, changeword(l), Str(" ")), r->path));
+                itemnamed(g, concat(&a, "changes row ", r->path));
+                if (ImGui::BeginItemTooltip()) {
+                    Str tip = concat(&a, changetip(&a, r), "\n\n");
+                    tip = concat(&a, tip, nogo.len ? nogo : Str("Show it in Files"));
+                    ImGui::PushTextWrapPos(tipwrap());
+                    text(tip);
+                    ImGui::PopTextWrapPos();
+                    ImGui::EndTooltip();
+                }
+                if (click) {
+                    b32 win = hostwin(s->host);
+                    u64 uid = s->host->kind==GH_REMOTE ? s->host->uid : 0;
+                    navjump(g);
+                    filelinkgo(g, s, uid, normpath(&a, w->root, r->path, win), win, 0, 0, {});
+                }
+                ImGui::SameLine(0, 0);
+                ImGui::SetCursorPosX(x0);
+
                 u32 col = l=='A' || l=='?' ? pal->ok : l=='D' || l=='U' ? pal->bad
                                                                        : pal->paneltext;
                 ImGui::PushStyleColor(ImGuiCol_Text, col);
@@ -9589,12 +12798,6 @@ static void drawchanges(Gui *g)
                 ImGui::TableNextColumn();
                 Str path = midcut(&a, r->path, ImGui::GetContentRegionAvail().x, &m, 0);
                 text(path.len ? path : Str("\xe2\x80\xa6"));
-                if (ImGui::BeginItemTooltip()) {
-                    ImGui::PushTextWrapPos(tipwrap());
-                    text(changetip(&a, r));
-                    ImGui::PopTextWrapPos();
-                    ImGui::EndTooltip();
-                }
                 if (cw<=0 || !r->counted) {
                     continue;
                 }
@@ -9654,8 +12857,77 @@ static Str lastlines(Str s, i32 n)
 
 static void guijobkill(Gui *, GuiSession *, i64);
 
-// The session's background jobs, newest first: state, number, how long,
-// a Kill button while it runs, its command, and its output's end. A
+static f32 textw(Str s)
+{
+    return ImGui::CalcTextSize(s.cdata, s.cdata+s.len).x;
+}
+
+// s cut at its end to fit w pixels in the current font, with an
+// ellipsis when cut.
+static Str elidewidth(Arena *a, Str s, f32 w)
+{
+    if (textw(s) <= w) {
+        return s;
+    }
+    Str dots = "\xe2\x80\xa6";
+    w -= textw(dots);
+    iz lo = 0, hi = s.len;  // the most of s that fits, by bisection
+    while (lo < hi) {
+        iz mid = lo + (hi - lo + 1)/2;
+        if (textw(takehead(s, mid)) <= w) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    for (; lo>0 && lo<s.len && (s[lo]&0xc0)==0x80; lo--) {}
+    return concat(a, clone(a, trimright(takehead(s, lo))), dots);
+}
+
+// How a job ended, where a running one's Kill is: "exited 1", "killed".
+static Str jobstate(Arena *a, ViewJob *j)
+{
+    Buf b(a, 64);
+    switch (j->status) {
+    case VJOB_EXITED:
+        print(&b, "exited ");
+        print(&b, (i64)j->exit);
+        break;
+    case VJOB_KILLED:
+        print(&b, j->signal ? Str("killed, signal ") : Str("killed"));
+        if (j->signal) print(&b, (i64)j->signal);
+        break;
+    default:
+        print(&b, vjobnames[j->status]);
+    }
+    return finish(&b);
+}
+
+// A job's item's tooltip: its number, as the agent knows it, and its
+// whole name, which its row may cut; its whole command; and where all
+// its output is.
+static void jobtip(Arena *a, ViewJob *j, Str spill)
+{
+    Buf b(a, 256);
+    print(&b, "Job ");
+    print(&b, j->n);
+    if (j->desc.len) {
+        print(&b, ": ");
+        print(&b, j->desc);
+    }
+    print(&b, "\n");
+    print(&b, j->command);
+    if (spill.len) {
+        print(&b, "\nFull output: ");
+        print(&b, spill);
+    }
+    itemtip("%s", cstr0(a, finish(&b)));
+}
+
+// The session's background jobs, newest first: a dot in its state's
+// color, the agent's name for it, its output size and how long,
+// a Kill button while it runs (else how it ended), its command under a
+// name, and its output's end. A
 // running job's clock asks for a frame a second, only while shown.
 static void drawjobs(Gui *g)
 {
@@ -9680,47 +12952,76 @@ static void drawjobs(Gui *g)
     f32         killw = ImGui::CalcTextSize("Stopping...").x + 2*st.FramePadding.x;
     b32         can   = !g->sess->readonly && hostlive(g, g->sess) && !g->quitting;
     b32         first = 1;
+    f32         endw  = killw;  // the last column, as wide as its widest
+    for (iz i = 0; i < v->jobs.len; i++) {
+        if (v->jobs[i].status != VJOB_RUNNING) {
+            Arena t = a;
+            f32   w = textw(jobstate(&t, &v->jobs[i]));
+            endw = w>endw ? w : endw;
+        }
+    }
     for (iz i = v->jobs.len-1; i >= 0; i--) {
         ViewJob *j = &v->jobs[i];
         ImGui::PushID((i32)i);
-        Buf b(&a, 64);
-        switch (j->status) {
-        case VJOB_EXITED:
-            print(&b, "exited ");
-            print(&b, (i64)j->exit);
-            break;
-        case VJOB_KILLED:
-            print(&b, j->signal ? Str("killed, signal ") : Str("killed"));
-            if (j->signal) print(&b, (i64)j->signal);
-            break;
-        default:
-            print(&b, vjobnames[j->status]);
-        }
-        ImGui::AlignTextToFramePadding();
-        ImGui::PushStyleColor(ImGuiCol_Text, jobcolor(g->pal, j));
-        text(finish(&b));
-        ImGui::PopStyleColor();
-        b.len = 0;
-        print(&b, "job ");
-        print(&b, j->n);
-        print(&b, "  ");
-        if (j->status == VJOB_RUNNING) {
+        b32 running = j->status == VJOB_RUNNING;
+        u32 col     = jobcolor(g->pal, j);
+
+        Str state = jobstate(&a, j);
+        Str size  = j->bytes ? bytesize(&a, j->bytes) : Str{};
+        Str time = {};
+        if (running) {
             i64 el = nowms - j->start;
             el = el<0 ? 0 : el;
             schedat(&g->sched, g->sched.now + (1000 - el%1000)*1000 + 1000, DUE_CLOCK);
-            print(&b, secstext(&a, el/1000));
+            time = secstext(&a, el/1000);
         } else if (j->ms) {
-            print(&b, duration(&a, j->ms));
+            time = duration(&a, j->ms);
         }
-        if (j->bytes) {
-            print(&b, "  ");
-            print(&b, bytesize(&a, j->bytes));
+
+        // Its name left, cut to fit; size, time and Kill (or its end)
+        // right, each in a column of fixed width, so neither a growing
+        // clock nor a long name moves the other, and rows line up. Its
+        // number, which the agent knows it by, is in the tooltip.
+        f32 gap   = st.ItemSpacing.x;
+        f32 x0    = ImGui::GetCursorPosX();
+        f32 avail = ImGui::GetContentRegionAvail().x;
+        f32 sizew = textw("888.8 KiB");
+        f32 timew = textw("88 min 88 s");
+        timew     = textw(time)>timew ? textw(time) : timew;
+        f32 rightw = sizew + gap + timew + gap + endw;
+        f32 dotw  = ImGui::GetFontSize();
+
+        ImGui::AlignTextToFramePadding();
+        ImVec2 p  = ImGui::GetCursorScreenPos();
+        f32    lh = ImGui::GetFrameHeight();
+        drawdot(ImGui::GetWindowDrawList(), v2(p.x + dotw*0.35f, p.y + lh/2),
+                dotw*0.22f, col);
+        ImGui::SetCursorPosX(x0 + dotw);
+        Str  title = j->desc.len ? j->desc : j->summary;
+        b32  mono  = !j->desc.len;
+        if (mono) ImGui::PushFont(g->fonts.mono, 0);
+        title = elidewidth(&a, title, avail - dotw - rightw - gap);
+        if (mono) {
+            ImGui::PushStyleColor(ImGuiCol_Text, g->pal->summary);
+            text(title);
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+        } else {
+            text(title);
         }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", cstr0(&a, finish(&b)));
-        if (j->status==VJOB_RUNNING && can) {
-            f32 right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - killw;
-            ImGui::SameLine(right > rightof() ? right : 0);
+        Str spill = j->spill.len && v->dir.len ? join(&a, v->dir, j->spill) : j->spill;
+        jobtip(&a, j, spill);
+
+        f32 x = x0 + avail - rightw;
+        x = x>rightof() ? x : rightof();
+        ImGui::SameLine(x + sizew - textw(size));
+        ImGui::TextDisabled("%s", cstr0(&a, size));
+        x += sizew + gap;
+        ImGui::SameLine(x + timew - textw(time));
+        ImGui::TextDisabled("%s", cstr0(&a, time));
+        x += timew + gap;
+        if (running && can) {
+            ImGui::SameLine(x);
             ImGui::BeginDisabled(j->killing);
             b32 kill = ImGui::Button(j->killing ? "Stopping..." : "Kill", v2(killw, 0));
             ImGui::EndDisabled();
@@ -9733,15 +13034,20 @@ static void drawjobs(Gui *g)
                 j->killing = 1;
                 guijobkill(g, g->sess, j->n);
             }
+        } else if (!running) {
+            ImGui::SameLine(x);
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
+            text(state);
+            ImGui::PopStyleColor();
         }
 
         ImGui::PushFont(g->fonts.mono, 0);
-        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->summary);
-        text(j->summary);
-        ImGui::PopStyleColor();
-        if (ImGui::IsItemHovered() && j->spill.len) {
-            Str full = v->dir.len ? join(&a, v->dir, j->spill) : j->spill;
-            itemtip("%s\nFull output: %s", cstr0(&a, j->command), cstr0(&a, full));
+        if (!mono) {
+            // A name is the agent's word for it: what runs shows under it
+            ImGui::PushStyleColor(ImGuiCol_Text, g->pal->summary);
+            text(j->summary);
+            ImGui::PopStyleColor();
+            jobtip(&a, j, spill);
         }
         Str tail = lastlines({j->tail, j->taillen}, 4);
         if (tail.len) {
@@ -9779,10 +13085,10 @@ static void fieldput(char *field, Str s)
 // a directory of another machine. Its model where that host has one by
 // its name (its configuration's, which a host other than the main one
 // is asked for), else none.
-static void importfill(Gui *g, GuiHost *h)
+static void importfill(Gui *g, Arena scratch, GuiHost *h)
 {
     Import *x = &g->imp;
-    Arena   a = g->frame;
+    Arena   a = scratch;
     if (x->filled != h) {
         x->filled    = h;
         x->modelwait = 1;
@@ -9853,16 +13159,20 @@ static void importfill(Gui *g, GuiHost *h)
 // field. It shows once the text is typed in, or Up or Down pressed, and
 // hides on accepting a pick, on Esc, and as the field loses the keyboard.
 // Up and Down pick; Tab accepts the pick, or the first, and Enter one
-// picked, else Enter is the dialog's; a click on a row accepts it. An
-// accepted folder is the text's, with a separator: its own folders are
-// then listed, as soon as the text changes again.
+// picked, else Enter is the dialog's; Tab while the folder is being
+// listed stays with the field, and completes once the listing comes; a
+// click on a row accepts it. An accepted folder is the text's, with a
+// separator: its own folders are then listed, as soon as the text
+// changes again.
 struct PathCb {
     Gui            *g;
     PathQuery       q;
     Slice<PathPick> picks;
     Arena           scratch;   // past the picks, for pathcb and pathafter
     b32             accepted;  // Tab accepted a pick
+    b32             again;     // ...a folder, with files listed: its files are next
     b32             wsl;       // a Windows path typed becomes the distro's
+    b32             files;     // files are listed too, as Open file's
 };
 
 struct PathField {
@@ -9892,7 +13202,10 @@ static i32 pathcb(ImGuiInputTextCallbackData *d)
             d->DeleteChars(0, d->BufTextLen);
             d->InsertChars(0, t.cdata, t.cdata+t.len);
             c->accepted = 1;
+            c->again    = c->files && c->picks[pc->sel>=0 ? pc->sel : 0].dir;
         }
+    } else if (d->EventFlag == ImGuiInputTextFlags_CallbackCompletion) {
+        pc->tabwait = 1;  // the folder still being listed: once it comes
     } else if (d->EventFlag == ImGuiInputTextFlags_CallbackEdit) {
         byte  mem[FIELD_MAX+8];
         Arena a = {mem, mem+sizeof(mem)};
@@ -9909,6 +13222,19 @@ static i32 pathcb(ImGuiInputTextCallbackData *d)
     return 0;
 }
 
+// Put an accepted pick in the field, from outside it.
+static void pathput(PathField *f, char *buf, PathPick p, Arena scratch)
+{
+    Str t = pathaccept(&scratch, f->cb.q, p);
+    if (t.len < FIELD_MAX) {
+        fieldput(buf, t);
+        ImGuiInputTextState *st = ImGui::GetInputTextState(f->id);
+        if (st && ImGui::GetActiveID()==f->id) {
+            st->ReloadUserBufAndMoveToEnd();
+        }
+    }
+}
+
 // Before the field: what it picks, from its text as it stands, and the
 // keys the dropdown takes from it and the dialog (*enter): folders, or
 // with files their files too.
@@ -9921,13 +13247,15 @@ static PathField pathbefore(Gui *g, GuiHost *h, char *buf, b32 *enter, b32 off,
     f.id    = ImGui::GetID("##cwd");
     f.flags = ImGuiInputTextFlags_AutoSelectAll;
     f.cb.wsl = hostwsl(g, h);
+    f.cb.files = files;
     if (f.cb.wsl) {
         f.flags |= ImGuiInputTextFlags_CallbackEdit;  // C:\ typed is /mnt/c/
     }
     b32 active = ImGui::GetActiveID() == f.id;
     if (!active && !pc->refocus) {
-        pc->shown = 0;
-        pc->sel   = -1;
+        pc->shown   = 0;
+        pc->sel     = -1;
+        pc->tabwait = 0;
     }
     if (pc->refocus && active) {
         // Back after a click on a row: the caret at the end, not all
@@ -9966,16 +13294,34 @@ static PathField pathbefore(Gui *g, GuiHost *h, char *buf, b32 *enter, b32 off,
     f.cb.scratch = *a;
     i32 n      = (i32)f.cb.picks.len;
     pc->sel    = pc->sel<n ? pc->sel : -1;
-    f.visible  = pc->shown && (n || f.list->err.len || !f.list->got);
+    if (pc->tabwait && f.list->got) {
+        // Tab came before the listing, which is here now: it completes
+        pc->tabwait = 0;
+        if (n) {
+            pathput(&f, buf, f.cb.picks[pc->sel>=0 ? pc->sel : 0], f.cb.scratch);
+            f.cb.accepted = 1;
+            f.cb.again    = files && f.cb.picks[pc->sel>=0 ? pc->sel : 0].dir;
+            return f;
+        }
+    }
+    // "Listing..." once the listing has taken a moment, else not at all
+    i64 noteat = f.list->at + FILES_NOTEDELAY;
+    b32 noted  = !f.list->got && g->sched.now>=noteat;
+    if (pc->shown && !f.list->got && !noted) {
+        schedat(&g->sched, noteat, DUE_APP);
+    }
+    if (pc->shown && (n || !f.list->got)) {
+        // Tab, kept from nav, also while the listing is on its way
+        f.flags |= ImGuiInputTextFlags_CallbackCompletion;
+    }
+    f.visible  = pc->shown && (n || f.list->err.len || noted);
     if (!f.visible) {
         return f;
     }
-    if (n) {
-        f.flags |= ImGuiInputTextFlags_CallbackCompletion;  // Tab, kept from nav
-    }
     // Esc closes the dropdown, not the dialog, nor reverts the field
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        pc->shown = 0;
+        pc->shown   = 0;
+        pc->tabwait = 0;  // a Tab waiting on the listing goes with it
         ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##pathkeys"),
                            ImGuiInputFlags_LockThisFrame);
     }
@@ -9991,31 +13337,19 @@ static PathField pathbefore(Gui *g, GuiHost *h, char *buf, b32 *enter, b32 off,
     return f;
 }
 
-// Put an accepted pick in the field, from outside it.
-static void pathput(PathField *f, char *buf, PathPick p, Arena scratch)
-{
-    Str t = pathaccept(&scratch, f->cb.q, p);
-    if (t.len < FIELD_MAX) {
-        fieldput(buf, t);
-        ImGuiInputTextState *st = ImGui::GetInputTextState(f->id);
-        if (st && ImGui::GetActiveID()==f->id) {
-            st->ReloadUserBufAndMoveToEnd();
-        }
-    }
-}
-
 // After the field: an accepted pick, then the dropdown under the field.
 static void pathafter(Gui *g, PathField *f, char *buf)
 {
     PathComp *pc = &g->pc;
     if (f->cb.accepted) {
-        pc->shown = 0;
+        pc->shown = f->cb.again;  // a folder among files: its files next
         pc->sel   = -1;
         pc->accepts++;
     } else if (ImGui::IsItemEdited()) {
-        pc->shown = 1;
-        pc->sel   = -1;
-        pc->top   = 0;
+        pc->shown   = 1;
+        pc->sel     = -1;
+        pc->top     = 0;
+        pc->tabwait = 0;  // typed over: a Tab before it is forgotten
     }
     Slice<PathPick> picks = f->cb.picks;
     i32             n     = (i32)picks.len;
@@ -10027,9 +13361,13 @@ static void pathafter(Gui *g, PathField *f, char *buf)
     }
     pc->rows = 0;
     if (!f->visible || f->cb.accepted || f->enter) {
+        // Up or Down showed it: drawn next frame, or a listing still on
+        // its way once "Listing..." is due
         DirList *l = f->list;
-        if (pc->shown && l && (n || l->err.len || !l->got)) {
-            scheddirty(&g->sched);  // Up or Down showed it: drawn next frame
+        if (pc->shown && l && (n || l->err.len)) {
+            scheddirty(&g->sched);
+        } else if (pc->shown && l && !l->got) {
+            schedat(&g->sched, l->at+FILES_NOTEDELAY, DUE_APP);
         }
         return;
     }
@@ -10051,6 +13389,12 @@ static void pathafter(Gui *g, PathField *f, char *buf)
                           ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
                           ImGuiWindowFlags_NoDocking;
     if (ImGui::Begin("##pathpick", 0, fl)) {
+        // In front of its dialog for the mouse as it is to the eye: a
+        // tooltip is drawn over every window, but ImGui finds the one
+        // under the mouse by their order, where a dialog opened again
+        // goes in front of this one, and then a click on a row was the
+        // dialog's, its Open button's say (#56)
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
         Arena       a    = f->cb.scratch;
         DirList    *l    = f->list;
         ImDrawList *dl   = ImGui::GetWindowDrawList();
@@ -10073,6 +13417,8 @@ static void pathafter(Gui *g, PathField *f, char *buf)
                 pc->accepts++;
                 scheddirty(&g->sched);
             }
+            axselected(g, i==pc->sel);
+            axname(g, p.name);
             ImGui::PopID();
             if (i == pc->top) {
                 itemnamed(g, "path pick");
@@ -10115,47 +13461,118 @@ static void pathafter(Gui *g, PathField *f, char *buf)
     ImGui::End();
 }
 
-// Where the platform has no file dialog to show (pathkeep): the path
-// typed, completed as the new session's folder is, and answered as
-// the dialog would have
-static void drawpathask(Gui *g)
+// A path typed in a modal (popup id ###<pid>, its items "<name> field"
+// and "<name> ok"), completed as the new session's folder is. Where the
+// platform has no file dialog to show (pathkeep, g->pask), it is
+// answered as the dialog would have; for Open file (openfile, g->fask),
+// fileaskok checks and answers it.
+static void drawpathask(Gui *g, Arena scratch, PathAsk *pa, char const *pid, char const *name,
+                        b32 openfile)
 {
-    Arena    a  = g->frame;
-    f32      sc = g->scale;
-    PathAsk *pa = &g->pask;
+    Arena a  = scratch;
+    f32   sc = g->scale;
+    Str   id = concat(&a, "###", Str{(u8 *)pid, (iz)__builtin_strlen(pid)});
+    Str   nm = {(u8 *)name, (iz)__builtin_strlen(name)};
     pa->shown = 0;
-    if (pa->open) {
+    // Never over another popup, which opening would close: it waits,
+    // open still, as one opened earlier this frame has no window yet
+    b32 other = ImGui::IsPopupOpen((ImGuiID)0,
+                                   ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel);
+    if (pa->open && !other) {
         pa->open = 0;
         pa->err  = {};
-        ImGui::OpenPopup("###pathask");
+        ImGui::OpenPopup(cstr0(&a, id));
     }
-    Str ptitle = concat(&a, pa->title, "###pathask");
+    Str ptitle = concat(&a, pa->title, id);
     if (ImGui::BeginPopupModal(cstr0(&a, ptitle), 0, ImGuiWindowFlags_AlwaysAutoResize)) {
         b32 enter = modalenter();
         b32 save  = pa->kind == ASK_SAVE;
         pa->shown = 1;
-        ImGui::TextUnformatted(save ? "No file dialog can be shown here. Where should it be saved?"
+        // Open file on another host: its paths, completed and checked there
+        GuiHost *far = openfile ? filehost(g, g->fask.host) : 0;
+        if (openfile && g->fask.close) {
+            g->fask.close = 0;
+            ImGui::CloseCurrentPopup();
+        } else if (openfile) {
+            fileaskcheck(g);
+        }
+        ImGui::TextUnformatted(openfile ? "Which file?" :
+                               save ? "No file dialog can be shown here. Where should it be saved?"
                                     : "No file dialog can be shown here. Which file?");
         if (ImGui::IsWindowAppearing()) {
             ImGui::SetKeyboardFocusHere();
         }
         ImGui::SetNextItemWidth(560*sc);
-        PathField pf = pathbefore(g, g->main, pa->buf, &enter, 0, 1);
-        ImGui::InputTextWithHint("##cwd", "A path on this computer", pa->buf, FIELD_MAX,
+        PathField pf = pathbefore(g, far ? far : g->main, pa->buf, &enter, 0, 1);
+        if (openfile) {
+            // Appending to the folder in it, not replacing it
+            pf.flags &= ~ImGuiInputTextFlags_AutoSelectAll;
+        }
+        if (openfile && g->fask.dropped) {
+            // A file dropped filled the field (droproute): shown as typed,
+            // the caret at its end, for a line after it
+            g->fask.dropped = 0;
+            ImGuiInputTextState *st = ImGui::GetInputTextState(pf.id);
+            if (st && ImGui::GetActiveID()==pf.id) {
+                st->ReloadUserBufAndMoveToEnd();
+            }
+        }
+        if (openfile && g->fask.selall) {
+            // The checklist types a whole path: over the default, as a person selects it
+            g->fask.selall = 0;
+            ImGuiInputTextState *st = ImGui::GetInputTextState(pf.id);
+            if (st) {
+                st->ReloadUserBufAndSelectAll();
+            }
+        }
+        if (openfile && g->fask.atend) {
+            // Appended to, not replaced: the caret at the end, no selection
+            ImGuiInputTextState *st = ImGui::GetInputTextState(pf.id);
+            if (st && ImGui::GetActiveID()==pf.id) {
+                g->fask.atend = 0;
+                st->ReloadUserBufAndMoveToEnd();
+            }
+        }
+        Str hint = far ? concat(&a, "A path on ", filehostname(g, &a, far->uid))
+                       : Str("A path on this computer");
+        ImGui::InputTextWithHint("##cwd", cstr0(&a, hint), pa->buf, FIELD_MAX,
                                  pf.flags, pathcb, &pf.cb);
-        itemnamed(g, "pathask field");
+        axname(g, "Path");
+        itemnamed(g, concat(&a, nm, " field"));
+        fieldmenu(g, a, pa->buf);
+        if (openfile) {
+            dragplace(g, DROPTO_FIELD);
+        }
         pathafter(g, &pf, pa->buf);
-        if (pa->err.len) {
+        // Said once the check has taken a moment, else not at all
+        b32 checking = openfile && g->fask.statid;
+        i64 noteat   = g->fask.statat + FILES_NOTEDELAY;
+        if (checking && g->sched.now>=noteat) {
+            ImGui::TextDisabled("Checking...");
+        } else if (checking) {
+            schedat(&g->sched, noteat, DUE_APP);
+        } else if (pa->err.len) {
             ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
             ImGui::TextWrapped("%s", cstr0(&a, pa->err));
             ImGui::PopStyleColor();
         }
         ImGui::Spacing();
         b32 ok = ImGui::Button(save ? "Save" : "Open", v2(120*sc, 0)) || enter;
-        itemnamed(g, "pathask ok");
+        itemnamed(g, concat(&a, nm, " ok"));
         ImGui::SameLine();
         b32 cancel = ImGui::Button("Cancel", v2(120*sc, 0)) || ImGui::Shortcut(ImGuiKey_Escape);
-        if (ok) {
+        itemnamed(g, concat(&a, nm, " cancel"));
+        if (ok && openfile) {
+            if (!checking) {  // else the answer comes first
+                pa->err = fileaskok(g, a, trim({(u8 *)pa->buf, (iz)__builtin_strlen(pa->buf)}));
+                if (!pa->err.len && !g->fask.statid) {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+        } else if (cancel && openfile) {
+            g->fask.statid = 0;  // its answer, if it comes, opens nothing
+            ImGui::CloseCurrentPopup();
+        } else if (ok) {
             Str      t  = trim({(u8 *)pa->buf, (iz)__builtin_strlen(pa->buf)});
             HomePath hp = tildepath(&a, t, g->main->home, HOST_WINDOWS);
             i32      st = hp.err.len || !t.len ? STAT_MISSING : os_stat(g->os, a, hp.path).type;
@@ -10198,6 +13615,7 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
                            dflt.len ? cstr0(&a, concat(&a, "configured: ", dflt)) :
                            "the model's name";
         ImGui::InputTextWithHint("##model", hint, g->newmodel, FIELD_MAX);
+        fieldmenu(g, a, g->newmodel);
         g->newep[0] = 0;
         return;
     }
@@ -10238,6 +13656,7 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
 
     ImVec2 at = ImGui::GetCursorScreenPos();
     f32    w  = ImGui::GetContentRegionAvail().x;
+    axnextname(g, "Model");
     if (ImGui::BeginCombo("##model", cstr0(&a, shown), ImGuiComboFlags_HeightLargest)) {
         g->picksframe = ImGui::GetFrameCount();
         if (ImGui::IsWindowAppearing()) {
@@ -10257,11 +13676,13 @@ static void drawnewmodel(Gui *g, Arena a, GuiHost *host)
             }
         }
         itemnamed(g, "model filter");
+        axname(g, "Filter models");
+        fieldmenu(g, a, g->newfilter);
         Str filter = trim({(u8 *)g->newfilter, (iz)__builtin_strlen(g->newfilter)});
         if (host->listid) {
             ImGui::TextDisabled("Asking the endpoints for their models...");
         }
-        i32 hit = pickrows(g, a, picks, filter, cur, mark, RECT_NEWPICK);
+        i32 hit = pickrows(g, a, host, picks, filter, cur, mark, RECT_NEWPICK);
         if (hit >= 0) {
             ModelPick *p = &picks[hit];
             fieldput(g->newep, p->dflt ? Str{} : p->endpoint);
@@ -10300,9 +13721,11 @@ static b32 wtfields(Gui *g, Arena a, GuiHost *host, Str cwd)
     if (ImGui::InputText("##wtname", g->wtname, FIELD_MAX)) {
         g->wtnamed = g->wtname[0] != 0;
     }
+    axname(g, "Worktree name");
     itemnamed(g, "worktree name");
     itemtip("Its folder's name in .prospero/worktrees, and its branch's after "
                           "the prefix: lowercase letters, digits and single hyphens");
+    fieldmenu(g, a, g->wtname);
     if (!have) {
         ImGui::TextDisabled("Looking at the folder\xe2\x80\xa6");
         return 1;
@@ -10322,7 +13745,7 @@ static b32 wtfields(Gui *g, Arena a, GuiHost *host, Str cwd)
         print(&b, p->branch);
         print(&b, " at ");
     }
-    print(&b, takehead(p->oid, 7));
+    print(&b, utf8head(p->oid, 7));
     if (p->dirty > 0) {
         print(&b, " \xc2\xb7 ");
         print(&b, p->dirty);
@@ -10449,13 +13872,15 @@ static void drawmove(Gui *g)
     }
     PathField pf = pathbefore(g, host, g->newcwd, &enter, why.len>0);
     ImGui::InputText("##cwd", g->newcwd, FIELD_MAX, pf.flags, pathcb, &pf.cb);
+    axname(g, "Folder");
     itemrect(g, RECT_NEWCWD);
+    fieldmenu(g, a, g->newcwd);
     pathafter(g, &pf, g->newcwd);
     ImGui::SameLine();
     b32 remote = host->kind == GH_REMOTE;
     ImGui::BeginDisabled(remote);
     if (ImGui::Button(browse)) {
-        browsestart(g, host);
+        browsestart(g, a, host);
     }
     ImGui::EndDisabled();
     itemnamed(g, "move browse");
@@ -10525,9 +13950,11 @@ static b32 drawnewctr(Gui *g, Arena a, b32 *enter)
     }
     *enter |= ImGui::InputText("##image", g->newimage, FIELD_MAX,
                                ImGuiInputTextFlags_EnterReturnsTrue);
+    axname(g, "Image");
     itemnamed(g, "new image");
     itemtip("A Linux image, as the runtime names it: pulled first if "
                           "it is not here");
+    fieldmenu(g, a, g->newimage);
     Slice<Str> imgs = ctrimagelist(&a, ctrset(g, "images"));
     for (iz i = 0; i < g->ctrimgs.len; i++) {
         b32 dup = g->ctrimgs[i].len>0 && g->ctrimgs[i][0]=='<';  // <none>:<none>
@@ -10548,6 +13975,7 @@ static b32 drawnewctr(Gui *g, Arena a, b32 *enter)
                                   ImGuiSelectableFlags_NoAutoClosePopups)) {
                 fieldput(g->newimage, imgs[i]);
             }
+            axselected(g, cur==imgs[i]);
             if (!i) {
                 itemnamed(g, "new image0");
             }
@@ -10583,11 +14011,14 @@ static b32 drawnewctr(Gui *g, Arena a, b32 *enter)
     PathField pf = pathbefore(g, g->main, g->newcwd, enter, none);
     ImGui::InputTextWithHint("##cwd", "A folder on this computer", g->newcwd, FIELD_MAX,
                              pf.flags, pathcb, &pf.cb);
+    axname(g, "Folder");
     itemrect(g, RECT_NEWCWD);
+    dragplace(g, DROPTO_NEWSESSION);
+    fieldmenu(g, a, g->newcwd);
     pathafter(g, &pf, g->newcwd);
     ImGui::SameLine();
     if (ImGui::Button(browse)) {
-        browsestart(g, g->main);
+        browsestart(g, a, g->main);
     }
     itemnamed(g, "new browse");
     ImGui::EndDisabled();
@@ -10615,7 +14046,9 @@ static void drawnew(Gui *g)
         g->newplan = 0;
         g->newnofolder = 0;
         g->newrole = {};
+        g->newroleset = 0;  // the host's default role until one is picked
         if (!g->newerr.len) {
+            g->newingroup = 1;
             g->newwt     = 0;  // as it was, should the engine have refused it
             g->wtname[0] = 0;
             g->wtnamed   = 0;
@@ -10653,7 +14086,7 @@ static void drawnew(Gui *g)
     }
     if (import) {
         Import *x = &g->imp;
-        importfill(g, host);
+        importfill(g, a, host);
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->paneldim);
         ImGui::TextWrapped("%s", cstr0(&a, x->title.len ? x->title : Str("Untitled")));
         ImGui::TextWrapped("from %s", cstr0(&a, x->path));
@@ -10666,6 +14099,7 @@ static void drawnew(Gui *g)
         ImVec2 at = ImGui::GetCursorScreenPos();
         Str ctrname = concat(&a, ctrtitle(g->ctrrt.name), ": a new container");
         Str shown   = ctr ? ctrname : hostlabel(g, &a, host);
+        axnextname(g, "Host");
         if (ImGui::BeginCombo("##host", cstr0(&a, shown))) {
             i32 n = 0;
             for (GuiHost *h = g->hosts; h; h = h->next) {
@@ -10675,6 +14109,7 @@ static void drawnew(Gui *g)
                     g->newhost = h;
                     g->newctr  = 0;
                 }
+                axselected(g, h==host && !ctr);
                 if (n < 4) {
                     itemrect(g, RECT_HOST0 + n);
                     g->hostitems[n] = h;
@@ -10688,6 +14123,7 @@ static void drawnew(Gui *g)
                 ctrimglist(g);
             }
             if (ctrok) {
+                axselected(g, ctr);
                 itemnamed(g, "new host ctr");
             }
             ImGui::EndCombo();
@@ -10737,14 +14173,17 @@ static void drawnew(Gui *g)
         }
         PathField pf = pathbefore(g, host, g->newcwd, &enter, nofolder);
         ImGui::InputText("##cwd", g->newcwd, FIELD_MAX, pf.flags, pathcb, &pf.cb);
+        axname(g, "Working directory");
         itemrect(g, RECT_NEWCWD);
+        dragplace(g, DROPTO_NEWSESSION);  // not drawmove's: a folder starts New session
+        fieldmenu(g, a, g->newcwd);
         pathafter(g, &pf, g->newcwd);
         ImGui::SameLine();
         b32 remote = host->kind == GH_REMOTE;
         g->browseoff = remote;
         ImGui::BeginDisabled(remote);
         if (ImGui::Button(browse)) {
-            browsestart(g, host);
+            browsestart(g, a, host);
         }
         ImGui::EndDisabled();
         itemnamed(g, "new browse");
@@ -10816,6 +14255,20 @@ static void drawnew(Gui *g)
         g->newlisted = host;  // asked, or else again once it can be
     }
     drawnewmodel(g, a, host);
+    if (host==g->main && nosetup(g)) {
+        // Nothing to pick from: say so, and where to fix it (#67)
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->amber);
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextUnformatted("No endpoint is set up, so a session here has no "
+                               "model to use.");
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+        if (ImGui::Button("Set up a model...")) {
+            ImGui::CloseCurrentPopup();
+            setupmodel(g);
+        }
+        itemnamed(g, "new setup model");
+    }
 
     // A role, as the host's configuration has them, or none: the usual
     // session, with its usual tools
@@ -10824,26 +14277,42 @@ static void drawnew(Gui *g)
     if (host != g->main) {
         hostmodels(g, host);  // its roles come with its models
     }
+    // Until one is picked, the host's default role, which follows a
+    // change of host and comes with a remote's models
+    Str pick    = g->newroleset ? g->newrole : defaultrole(g, &a, host);
     b32 hasrole = 0;
+    b32 noplan  = 0;  // in a role without plan mode's tools
     for (iz i = 0; i < roles.len; i++) {
-        hasrole |= roles[i].name == g->newrole;
+        b32 it   = roles[i].name == pick;
+        hasrole |= it;
+        noplan  |= it && !roles[i].plans;
     }
+    // Without a role, the built-in model's sessions get a small set of
+    // tools, without plan mode's
+    Str epname  = trim({(u8 *)g->newep, (iz)__builtin_strlen(g->newep)});
+    b32 smallbl = !hasrole && !import && epbuiltin(host, epname.len ? epname : host->epdflt);
     if (roles.len) {
         ImGui::Spacing();
         ImGui::TextUnformatted("Role");
         ImGui::SetNextItemWidth(-1);
-        Str shown = hasrole ? g->newrole : Str("None");
+        Str shown = hasrole ? pick : Str("None");
+        axnextname(g, "Role");
         if (ImGui::BeginCombo("##role", cstr0(&a, shown))) {
             if (ImGui::Selectable("None", !hasrole)) {
-                g->newrole = {};
+                g->newrole    = {};
+                g->newroleset = 1;
             }
+            axselected(g, !hasrole);
             itemtip("No role: the usual session, with its usual tools");
             for (iz i = 0; i < roles.len; i++) {
                 GuiRole *r = &roles[i];
                 ImGui::PushID((i32)i);
-                if (ImGui::Selectable(cstr0(&a, r->name), r->name==g->newrole)) {
-                    g->newrole = clone(&g->perm, r->name);
+                if (ImGui::Selectable(cstr0(&a, r->name), r->name==pick)) {
+                    g->newrole    = clone(&g->perm, r->name);
+                    g->newroleset = 1;
                 }
+                axselected(g, r->name==pick);
+                itemnamed(g, concat(&a, "new role ", r->name));
                 Buf tb(&a, 256);
                 print(&tb, r->desc.len ? r->desc : Str("(no description)"));
                 print(&tb, "\nTools: ");
@@ -10857,17 +14326,30 @@ static void drawnew(Gui *g)
     }
     b32 plan = !import && hostcap(host, "plan");
     if (plan) {
-        // Plan mode's tools are never a role's
+        // Plan mode's tools are a role's only when it names them
         ImGui::Spacing();
-        ImGui::BeginDisabled(hasrole);
+        ImGui::BeginDisabled(noplan || smallbl);
         b32 off = 0;
-        checkbox("Plan mode", hasrole ? &off : &g->newplan);
+        checkbox("Plan mode", noplan || smallbl ? &off : &g->newplan);
         ImGui::EndDisabled();
         itemnamed(g, "new plan");
-        whytip(hasrole ? Str("Not in a role: plan mode is for sessions without one")
+        whytip(noplan  ? Str("Not in this role: its tools do not include exit_plan_mode") :
+               smallbl ? Str("Not with the built-in model: its sessions get a small set "
+                             "of tools, without plan mode's, unless a role names them")
                        : Str("The agent explores and writes a plan for you to approve "
                              "before it changes anything"));
     }
+    noplan |= smallbl;
+    // Into the group under whose heading its "+" was, unless unticked
+    b32 grouped = !import && !ctr && g->newgroup.len && hostcap(host, "group");
+    if (grouped) {
+        ImGui::Spacing();
+        Str label = concat(&a, concat(&a, "In group ", g->newgroup), "##new group");
+        checkbox(cstr0(&a, label), &g->newingroup);
+        itemnamed(g, "new group");
+        whytip("Where it begins: the group whose + this is. Untick it for no group");
+    }
+    b32 ingroup = grouped && g->newingroup;
     if (g->newerr.len) {
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
         ImGui::TextWrapped("%s", cstr0(&a, g->newerr));
@@ -10891,13 +14373,18 @@ static void drawnew(Gui *g)
             importbegin(g, host, cwd, ep, model, nofolder);
         } else if (ctr) {
             Str image = {(u8 *)g->newimage, (iz)__builtin_strlen(g->newimage)};
-            err = ctrnew(g, image, g->newws, cwd, g->newnet, ep, model,
-                         hasrole ? g->newrole : Str{}, plan && g->newplan && !hasrole);
+            err = ctrnew(g, &a, image, g->newws, cwd, g->newnet, ep, model,
+                         hasrole ? pick : Str{}, plan && g->newplan && !noplan);
         } else {
-            guinew(g, host, cwd, ep, model, hasrole ? g->newrole : Str{},
-                   plan && g->newplan && !hasrole, nofolder, wt, wtname);
+            guinew(g, host, cwd, ep, model, hasrole ? pick : Str{},
+                   plan && g->newplan && !noplan, nofolder, wt, wtname,
+                   ingroup ? g->newgroup : Str{});
         }
         g->newerr = err.len ? clone(&g->perm, err) : Str{};
+        if (!err.len && model.len) {
+            // A name alone goes to the default endpoint (the engine's defaults)
+            modelused(g, a, host, ep, model, host->epdflt);
+        }
         if (!err.len) {
             ImGui::CloseCurrentPopup();
         }
@@ -10913,16 +14400,18 @@ static void drawnew(Gui *g)
     ImGui::EndPopup();
 }
 
-// Closing the window with turns running asks first: stop them and quit,
-// or keep them running in the background, this process a host of them
-// with no window. Sessions at work on other hosts run on either way.
+// Closing the window with turns, or background jobs, running asks
+// first: stop them and quit, or keep them running in the background,
+// this process a host of them with no window. Sessions at work on other
+// hosts run on either way.
 static void drawclose(Gui *g)
 {
     f32 sc = g->scale;
     if (g->closereq) {
         g->closereq = 0;
-        if (!g->quitting && !running(g) && !elsewhere(g) && !termbusy(g)) {
-            startquit(g);
+        if (!g->quitting && !running(g) && !jobbing(g) && !elsewhere(g) &&
+                !termbusy(g)) {
+            startquit(g, g->frame);
         } else if (!g->quitting) {
             g->hosterr = {};
             g->whynobg = clone(&g->perm, cannothost(g));
@@ -10942,28 +14431,50 @@ static void drawclose(Gui *g)
         ImGui::TextUnformatted("Going to the background...");
     } else {
         i32 n = running(g);
+        i32 j = jobbing(g);
         i32 m = elsewhere(g);
         i32 t = termbusy(g);
+        i32 e = termedits(g);  // of those, editors'
         g->closeterms = t;
+        g->closejobs  = j;
         Buf b(&a, 128);
         print(&b, "Stop ");
-        print(&b, (i64)n);
-        print(&b, n==1 ? Str(" session and quit") : Str(" sessions and quit"));
+        print(&b, (i64)(n + j));
+        print(&b, n+j==1 ? Str(" session and quit") : Str(" sessions and quit"));
         Str label = finish(&b);
         if (n) {
             ImGui::TextUnformatted("Turns are still running. Quitting stops them, and kills "
                                    "their commands; in the background they go on, with no "
                                    "window.");
-        } else if (!t) {
+        }
+        if (j) {
+            Buf e(&a, 256);
+            print(&e, (i64)j);
+            print(&e, j==1 ? Str(" session between turns has background jobs running")
+                           : Str(" sessions between turns have background jobs running"));
+            print(&e, ", which quitting kills. In the background they go on, and "
+                      "an agent waiting for one picks up when it ends.");
+            ImGui::TextUnformatted(cstr0(&a, finish(&e)));
+        }
+        if (!n && !j && !t) {
             ImGui::TextUnformatted("Nothing is running here any more.");
         }
-        if (t) {
-            Buf e(&a, 128);
-            print(&e, (i64)t);
-            print(&e, t==1 ? Str(" terminal tab is running a program")
-                           : Str(" terminal tabs are running programs"));
-            print(&e, ", which quitting hangs up.");
-            ImGui::TextUnformatted(cstr0(&a, finish(&e)));
+        if (t > e) {
+            Buf w(&a, 128);
+            print(&w, (i64)(t - e));
+            print(&w, t-e==1 ? Str(" terminal tab is running a program")
+                             : Str(" terminal tabs are running programs"));
+            print(&w, ", which quitting hangs up.");
+            ImGui::TextUnformatted(cstr0(&a, finish(&w)));
+        }
+        if (e) {
+            Buf w(&a, 128);
+            print(&w, (i64)e);
+            print(&w, e==1 ? Str(" editor tab has a file open, which quitting hangs up, "
+                                 "losing what it has not saved.")
+                           : Str(" editor tabs have files open, which quitting hangs up, "
+                                 "losing what they have not saved."));
+            ImGui::TextUnformatted(cstr0(&a, finish(&w)));
         }
         if (m) {
             Buf e(&a, 128);
@@ -10974,12 +14485,12 @@ static void drawclose(Gui *g)
             ImGui::TextUnformatted(cstr0(&a, finish(&e)));
             g->elseshown = 1;
         }
-        b32 stop = ImGui::Button(cstr0(&a, n ? label : Str("Quit")));
+        b32 stop = ImGui::Button(cstr0(&a, n+j ? label : Str("Quit")));
         itemrect(g, RECT_CLOSESTOP);
         if (stop) {
-            startquit(g);
+            startquit(g, a);
         }
-        if (n) {
+        if (n + j) {
             ImGui::SameLine();
             ImGui::BeginDisabled(g->whynobg.len != 0);
             b32 bg = ImGui::Button("Keep running in background");
@@ -10987,6 +14498,11 @@ static void drawclose(Gui *g)
             itemrect(g, RECT_CLOSEBG);
             if (g->whynobg.len) {
                 itemtip("Not here: %s", cstr0(&a, g->whynobg));
+            } else if (e) {
+                itemtip("Close the window and its terminal tabs, and keep this "
+                        "process running its sessions, unattended, with a tray icon "
+                        "to bring it back. Its editor tabs lose what they have not "
+                        "saved");
             } else {
                 itemtip("Close the window and its terminal tabs, and keep this "
                         "process running its sessions, unattended, with a tray icon "
@@ -11017,6 +14533,18 @@ static void drawoutput(Gui *g)
 {
     Arena    a = g->frame;
     OutFile *o = &g->out;
+    // Where the title bar's X is, for the scripted checklist: none
+    // while docked, as a tab's X is elsewhere
+    ImGuiWindow *win = ImGui::GetCurrentWindow();
+    g->rects[RECT_OUTCLOSE] = {};
+    if (!win->DockIsActive && !(win->Flags & ImGuiWindowFlags_NoTitleBar)) {
+        ImGuiStyle &st = ImGui::GetStyle();
+        ImRect      t  = win->TitleBarRect();
+        f32         sz = ImGui::GetFontSize();
+        f32         x  = t.Max.x - st.FramePadding.x - sz;
+        f32         y  = t.Min.y + st.FramePadding.y;
+        g->rects[RECT_OUTCLOSE] = {x, y, x+sz, y+sz};
+    }
     if (!o->s) {
         ImGui::TextDisabled("Nothing to show: a tool row's Output shows its output here.");
         return;
@@ -11075,6 +14603,8 @@ static void drawoutput(Gui *g)
     if (t.len) {
         ImGui::InputTextMultiline("##out", (char *)t.data, (size_t)t.len + 1, v2(-FLT_MIN, -FLT_MIN),
                                   ImGuiInputTextFlags_ReadOnly);
+        axname(g, "Output");
+        fieldmenu(g, a, (char const *)t.data, 1);
         g->outshown = 1;
     }
     ImGui::PopFont();
@@ -11119,13 +14649,64 @@ static b32 textfit(Arena a, Str s, f32 width, u32 color, Str tip = {})
     return cut;
 }
 
-// The Screenshot window: a screenshot whole, at its own size in the
-// screen's pixels, or fit to the window, larger or smaller. Fit comes
-// first, ahead of a description that shortens to the width, so a narrow
-// window keeps it. The window's own X closes it, as Esc does.
+// Where drawimage drew its image, if it did.
+struct ImgDrawn {
+    b32    shown;
+    ImVec2 size;  // at this size
+    ImVec2 room;  // in a child this big
+};
+
+// An image whole, w by h pixels, its texture tex (null while it has
+// none), at its own size in the screen's pixels, or fit to the room
+// left, larger or smaller. Fit comes first, its tooltip fittip, ahead of
+// a description that
+// shortens to the width, so a narrow window keeps it; then a note, in
+// red if bad, as "Loading..." or why it cannot be shown. The Screenshot
+// window's, and a Files tab's for an image file.
+static ImgDrawn drawimage(Gui *g, Arena scratch, GuiTex *tex, i32 w, i32 h, b32 *fit, Str desc,
+                          Str fittip, Str note = {}, b32 bad = 0)
+{
+    Arena    a = scratch;
+    ImgDrawn r = {};
+    checkbox("Fit", fit);
+    itemnamed(g, "Fit");
+    itemtip("%s", cstr0(&a, fittip));
+    ImGui::SameLine();
+    textfit(a, desc, ImGui::GetContentRegionAvail().x,
+            ImGui::GetColorU32(ImGuiCol_TextDisabled));
+    if (note.len && bad) {
+        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
+        ImGui::TextWrapped("%s", cstr0(&a, note));
+        ImGui::PopStyleColor();
+    } else if (note.len) {
+        ImGui::TextDisabled("%s", cstr0(&a, note));
+    }
+    ImGui::BeginChild("##shot", v2(0, 0), ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    if (tex && w>0 && h>0) {
+        f32    fb   = ImGui::GetIO().DisplayFramebufferScale.x;
+        ImVec2 size = v2((f32)w/(fb>0 ? fb : 1), (f32)h/(fb>0 ? fb : 1));
+        ImVec2 room = ImGui::GetContentRegionAvail();
+        if (*fit) {
+            f32 s = room.x/size.x < room.y/size.y ? room.x/size.x : room.y/size.y;
+            s    = s>0 ? s : 1;
+            size = v2(size.x*s, size.y*s);
+        }
+        ImGui::Image(tex->td.GetTexRef(), size);
+        r.shown = 1;
+        r.size  = size;
+        r.room  = room;
+    }
+    ImGui::EndChild();
+    return r;
+}
+
+// The Screenshot window: a screenshot whole (drawimage). The window's
+// own X closes it, as Esc does.
 static void drawshot(Gui *g)
 {
-    Arena    a = g->frame;
+    // From g->frame itself: drawimage takes a copy of it for scratch
+    Arena   *a = &g->frame;
     ImgView *v = &g->img.view;
     if (!v->s) {
         return;
@@ -11147,49 +14728,29 @@ static void drawshot(Gui *g)
 
     i32 w = v->tex ? v->tex->td.Width  : v->w;
     i32 h = v->tex ? v->tex->td.Height : v->h;
-    checkbox("Fit", &v->fit);
-    itemnamed(g, "Fit");
-    itemtip("Scale it to fit the window");
-    ImGui::SameLine();
-    Buf b(&a, 512);
+    Buf b(a, 512);
     print(&b, imgstr(&v->path));
     print(&b, " of ");
     print(&b, sesstitle(v->s));
     if (v->s->host->kind != GH_ENGINE) {
         print(&b, ", on ");
-        print(&b, hostlabel(g, &a, v->s->host));
+        print(&b, hostlabel(g, a, v->s->host));
     }
     print(&b, ": ");
     print(&b, (i64)w);
     putbyte(&b, 'x');
     print(&b, (i64)h);
     print(&b, " pixels");
-    textfit(a, finish(&b), ImGui::GetContentRegionAvail().x,
-            ImGui::GetColorU32(ImGuiCol_TextDisabled));
-    if (v->state == IMG_FAILED) {
-        ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
-        ImGui::TextWrapped("Cannot show the screenshot: %s", cstr0(&a, imgstr(&v->err)));
-        ImGui::PopStyleColor();
-    } else if (v->state != IMG_READY) {
-        ImGui::TextDisabled("Loading...");
-    }
-    ImGui::BeginChild("##shot", v2(0, 0), ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_HorizontalScrollbar);
-    if (v->state == IMG_READY) {
-        f32    fb   = ImGui::GetIO().DisplayFramebufferScale.x;
-        ImVec2 size = v2((f32)w/(fb>0 ? fb : 1), (f32)h/(fb>0 ? fb : 1));
-        ImVec2 room = ImGui::GetContentRegionAvail();
-        if (v->fit) {
-            f32 s = room.x/size.x < room.y/size.y ? room.x/size.x : room.y/size.y;
-            s    = s>0 ? s : 1;
-            size = v2(size.x*s, size.y*s);
-        }
-        ImGui::Image(v->tex->td.GetTexRef(), size);
+    Str desc = finish(&b);
+    Str note = v->state==IMG_FAILED ? concat(a, "Cannot show the screenshot: ", imgstr(&v->err)) :
+               v->state!=IMG_READY  ? Str("Loading...") : Str{};
+    ImgDrawn d = drawimage(g, g->frame, v->state==IMG_READY ? v->tex : 0, w, h, &v->fit, desc,
+                           "Scale it to fit the window", note, v->state==IMG_FAILED);
+    if (d.shown) {
         g->shotshown = 1;
-        g->shotsize  = size;
-        g->shotroom  = room;
+        g->shotsize  = d.size;
+        g->shotroom  = d.room;
     }
-    ImGui::EndChild();
     if (close) {
         imgclose(g);
     }
@@ -11218,6 +14779,7 @@ static void addsection(Gui *g, Str kind)
 {
     g->addkind = kind;
     g->openadd = 1;
+    navjump(g);
     setpane(g, PANE_SETTINGS, 1);
 }
 
@@ -11277,6 +14839,7 @@ static void drawremote(Gui *g, Arena a, Str name, i32 rect)
         ImGui::SameLine();
         if (ImGui::SmallButton("Settings")) {
             guiconfigset(g, "remote", name, "wsl", auto_->wsl);
+            navjump(g);
             cfgselect(g, "remote", name);
             g->cfgshowsel = 1;
             setpane(g, PANE_SETTINGS, 1);
@@ -11305,7 +14868,7 @@ static void drawremote(Gui *g, Arena a, Str name, i32 rect)
         ImGui::PopStyleColor();
     }
     // Not with a path in its section, which names the engine there
-    Str why = deploywhy(g, h, name);
+    Str why = deploywhy(g, a, h, name);
     if (!live && !closing && !(h && h->r) && !remoteset(g, name, "path").len) {
         ImGui::BeginDisabled(why.len > 0);
         if (ImGui::SmallButton("Deploy engine")) {
@@ -11331,6 +14894,396 @@ static void drawremote(Gui *g, Arena a, Str name, i32 rect)
                                               "start it once nothing runs");
     }
     ImGui::PopID();
+}
+
+// Where a workspace root of the Permissions pane comes from, in words.
+static Str permwhy(Str why)
+{
+    return why=="cwd"     ? Str("The session's folder") :
+           why=="session" ? Str("A folder added to this session") :
+           why=="config"  ? Str("[guard] roots in the configuration") :
+           why=="scratch" ? Str("The session's scratch folder") :
+           why=="memory"  ? Str("The agent's memory, which only its memory tool writes") :
+           why=="temp"    ? Str("The system's temporary folder") : why;
+}
+
+// The row of p's of a kind and name (and host), else null.
+static PermRow *permrow(Perms *p, Str kind, Str name, Str host = {})
+{
+    for (iz i = 0; i < p->rows.len; i++) {
+        PermRow *r = &p->rows[i];
+        if (r->kind==kind && r->name==name && r->host==host) {
+            return r;
+        }
+    }
+    return 0;
+}
+
+// A checkbox of the pane, named for a tool: whether it was clicked.
+static b32 permcheck(Gui *g, char const *label, b32 on, Str name)
+{
+    bool v = on;
+    b32  r = ImGui::Checkbox(label, &v);
+    itemnamed(g, name);
+    return r;
+}
+
+// The Permissions pane: what the agent of the session shown may reach
+// without asking, in it and its subagents, each a toggle (onperms).
+// The paths' rows set read, write or deny; the other kinds' grant or
+// take back. Its controls wait while a change is under way.
+static void drawperms(Gui *g)
+{
+    GuiSession *s    = g->sess;
+    Perms      *p    = &g->perms;
+    Arena       a    = g->frame;
+    Palette    *pal  = g->pal;
+    View       *v    = s ? s->view : 0;
+    Str         note = s ? hostwhy(g, s, "grants") : Str("No session");
+    if (!note.len && p->s!=s) {
+        note = "Reading\xe2\x80\xa6";
+    } else if (!note.len && p->err.len) {
+        note = p->err;
+    }
+    if (note.len) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", cstr0(&a, note));
+        ImGui::PopTextWrapPos();
+        return;
+    }
+    ImGuiStyle &st   = ImGui::GetStyle();
+    b32         busy = p->sending || p->id;
+    b32         ro   = s->readonly;
+
+    ImGui::PushTextWrapPos(0);
+    if (hostcap(s->host, "command")) {
+        ImGui::TextDisabled("For this session and its subagents. These rules hold the "
+                            "file tools and the paths given to commands, not shell "
+                            "commands. The agent is told of each change before its "
+                            "next step.");
+    } else {
+        ImGui::TextDisabled("For this session and its subagents. These rules hold the "
+                            "file tools, not shell commands. The agent is told of each "
+                            "change before its next step.");
+    }
+    if (v && v->bypass) {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+        ImGui::TextUnformatted("Bypass mode: nothing asks, but denied paths are refused.");
+        ImGui::PopStyleColor();
+    } else if (v && v->plan) {
+        ImGui::TextDisabled("Plan mode: the agent writes nothing but its plan, "
+                            "whatever is granted.");
+    }
+    if (ro) {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+        ImGui::TextUnformatted("Another process has this session open: "
+                               "its permissions can only be read here.");
+        ImGui::PopStyleColor();
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::BeginDisabled(busy || ro);
+
+    // Paths: the workspace, fixed, then each grant and deny
+    ImGui::SeparatorText("Folders and files");
+    for (iz i = 0; i < p->rows.len; i++) {
+        PermRow *r = &p->rows[i];
+        if (r->kind != "root") {
+            continue;
+        }
+        ImGui::PushID((i32)i);
+        ImGui::BeginDisabled();
+        bool rd = 1, wr = r->access=="write", dn = 0;
+        ImGui::Checkbox("##r", &rd);
+        ImGui::SameLine();
+        ImGui::Checkbox("##w", &wr);
+        ImGui::SameLine();
+        ImGui::Checkbox("##d", &dn);
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        f32 w   = ImGui::GetContentRegionAvail().x;
+        Str tip = concat(&a, permwhy(r->why), wr ? Str(": read and written")
+                                                 : Str(": read only"));
+        textfit(a, r->name, w, 0, tip);
+        ImGui::PopID();
+    }
+    // Sorted, so that a deny sits under the folder it is in
+    Slice<iz> order = {};
+    for (iz i = 0; i < p->rows.len; i++) {
+        if (p->rows[i].kind == "path") {
+            iz k = order.len;
+            order = push(&a, order, i);
+            for (; k>0 && compare(p->rows[order[k-1]].name, p->rows[i].name)>0; k--) {
+                order[k] = order[k-1];
+            }
+            order[k] = i;
+        }
+    }
+    for (iz n = 0; n < order.len; n++) {
+        PermRow *r  = &p->rows[order[n]];
+        b32      rd = r->access=="read" || r->access=="write";
+        b32      wr = r->access=="write";
+        b32      dn = r->access=="deny";
+        Str      to = {};
+        ImGui::PushID((i32)order[n]);
+        if (permcheck(g, "##r", rd, concat(&a, "perm read ", r->name))) {
+            to = rd ? Str("none") : Str("read");
+        }
+        itemtip("Read: the agent may read it, and everything in it, without asking");
+        ImGui::SameLine();
+        if (permcheck(g, "##w", wr, concat(&a, "perm write ", r->name))) {
+            to = wr ? Str("read") : Str("write");
+        }
+        itemtip("Write: the agent may change it too, and everything in it, "
+                "without asking");
+        ImGui::SameLine();
+        if (permcheck(g, "##d", dn, concat(&a, "perm deny ", r->name))) {
+            to = dn ? Str("none") : Str("deny");
+        }
+        itemtip("Deny: the agent's file tools ask here, even inside its folder "
+                "or a grant, never offering Always; searches leave it out, and "
+                "Bypass mode refuses it");
+        ImGui::SameLine();
+        Str src = r->access=="none" ? Str("Off: check a box to grant it again") :
+                  dn                ? Str("Denied here") :
+                  r->pane           ? Str("Granted here") :
+                                      Str("Allowed always, when the agent asked");
+        Str mark = r->config ? Str("configuration") :
+                   r->holds && wr ? Str("its configuration files still ask") : Str{};
+        f32 mw   = mark.len ? ImGui::CalcTextSize(cstr0(&a, mark)).x + st.ItemSpacing.x : 0;
+        f32 w    = ImGui::GetContentRegionAvail().x - mw;
+        u32 col  = r->access=="none" ? ImGui::GetColorU32(ImGuiCol_TextDisabled) : 0;
+        textfit(a, r->name, w, col, src);
+        if (mark.len) {
+            ImGui::SameLine();
+            if (r->config) {
+                ImGui::PushStyleColor(ImGuiCol_Text, pal->amber);
+                text(mark);
+                ImGui::PopStyleColor();
+                itemtip("Prospero's own configuration: the agent may write it "
+                        "unasked, and each write reloads it");
+            } else {
+                ImGui::TextDisabled("%s", cstr0(&a, mark));
+                itemtip("A write to Prospero's configuration still asks, unless "
+                        "the file itself is granted");
+            }
+        }
+        ImGui::PopID();
+        if (to.len) {
+            guigrantpath(g, s, r->name, to);
+        }
+    }
+
+    // The add row: a path, what it gets, and Add (or Enter)
+    char const *as[] = {"Read", "Write", "Deny"};
+    char const *add  = "Add";
+    f32 cw = ImGui::CalcTextSize("Write").x + ImGui::GetFrameHeight() + 2*st.FramePadding.x;
+    f32 aw = ImGui::CalcTextSize(add).x + 2*st.FramePadding.x;
+    b32 enter = 0;
+    ImGui::SetNextItemWidth(-(cw + aw + 2*st.ItemSpacing.x));
+    PathField pf = pathbefore(g, s->host, p->add, &enter, busy || ro);
+    b32 typed = ImGui::InputTextWithHint("##cwd", "A folder or file to add",
+                                         p->add, sizeof(p->add),
+                                         pf.flags | ImGuiInputTextFlags_EnterReturnsTrue,
+                                         pathcb, &pf.cb);
+    axname(g, "Path to add");
+    itemnamed(g, "perm path");
+    pathafter(g, &pf, p->add);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(cw);
+    ImGui::Combo("##as", &p->addas, as, countof(as));
+    axname(g, "Access to add");
+    itemnamed(g, "perm access");
+    ImGui::SameLine();
+    Str path = trim(Str{(u8 *)p->add, (iz)__builtin_strlen(p->add)});
+    ImGui::BeginDisabled(!path.len);
+    b32 go = ImGui::Button(add) || (typed && !enter && path.len);
+    ImGui::EndDisabled();
+    itemnamed(g, "perm add");
+    if (go && path.len) {
+        Str to = p->addas==2 ? Str("deny") : p->addas==1 ? Str("write") : Str("read");
+        guigrantpath(g, s, path, to);
+        p->add[0] = 0;
+    }
+    if (p->fail[0]) {
+        ImGui::PushStyleColor(ImGuiCol_Text, pal->bad);
+        ImGui::TextWrapped("%s", p->fail);
+        ImGui::PopStyleColor();
+    }
+
+    // Desktop: its classes, input covering observe
+    ImGui::SeparatorText("Desktop");
+    if (!p->desktop && !permrow(p, "desktop", "observe") && !permrow(p, "desktop", "input") &&
+            !permrow(p, "desktop", "windows")) {
+        ImGui::TextDisabled("The desktop tool is not offered to this session.");
+    } else {
+        struct { char const *label; Str name; char const *tip; } cls[] = {
+            {"Observe", "observe", "Screenshots, and listing windows, without asking"},
+            {"Input",   "input",   "Clicks, keys and typing, and observing, without asking"},
+            {"Windows", "windows", "Focusing and closing windows without asking"},
+        };
+        b32 input = permrow(p, "desktop", "input") != 0;
+        for (i32 i = 0; i < countof(cls); i++) {
+            b32 on      = permrow(p, "desktop", cls[i].name) != 0;
+            b32 covered = i==0 && input && !on;
+            ImGui::BeginDisabled(covered);
+            if (permcheck(g, cls[i].label, on || covered,
+                          concat(&a, "perm desktop ", cls[i].name))) {
+                guigrantkind(g, s, "desktop", cls[i].name, {}, !on);
+            }
+            ImGui::EndDisabled();
+            itemtip("%s", covered ? "Input covers it" : cls[i].tip);
+            if (i+1 < countof(cls)) {
+                ImGui::SameLine();
+            }
+        }
+        ImGui::TextDisabled("Starting programs always asks.");
+    }
+
+    // MCP servers: each of the session's, and grants of servers gone
+    ImGui::SeparatorText("MCP servers");
+    b32 anymcp = 0;
+    for (iz i = 0; i < p->mcp.len; i++) {
+        Str every = concat(&a, "mcp__", p->mcp[i]);
+        b32 on    = permrow(p, "mcp", every) != 0;
+        ImGui::PushID((i32)i);
+        if (permcheck(g, cstr0(&a, p->mcp[i]), on, concat(&a, "perm mcp ", p->mcp[i]))) {
+            guigrantkind(g, s, "mcp", p->mcp[i], {}, !on);
+        }
+        itemtip("Every tool of this server, without asking");
+        ImGui::PopID();
+        anymcp = 1;
+    }
+    for (iz i = 0; i < p->rows.len; i++) {
+        PermRow *r = &p->rows[i];
+        b32 listed = 0;
+        for (iz k = 0; r->kind=="mcp" && k < p->mcp.len && !listed; k++) {
+            listed = r->name == concat(&a, "mcp__", p->mcp[k]);
+        }
+        if (r->kind!="mcp" || listed || !r->on) {
+            continue;
+        }
+        ImGui::PushID((i32)(1000 + i));
+        b32 proj = startswith(r->name, "project");
+        Str label = proj ? Str("A project's servers (.mcp.json)") : r->name;
+        if (permcheck(g, cstr0(&a, label), 1, concat(&a, "perm mcp ", r->name))) {
+            guigrantkind(g, s, "mcp", r->name, {}, 0);
+        }
+        itemtip("%s", proj ? "Approved when asked: uncheck to be asked again"
+                           : "A grant of one tool, or of a server not in this session: "
+                             "uncheck to take it back");
+        ImGui::PopID();
+        anymcp = 1;
+    }
+    if (!anymcp) {
+        ImGui::TextDisabled("No MCP servers in this session.");
+    }
+
+    // The web: searches, and pages of each host
+    ImGui::SeparatorText("Web");
+    PermRow *srch  = permrow(p, "web", "search");
+    b32      unask = !p->webask && (p->search || p->fetch);
+    if (p->search || srch) {
+        ImGui::BeginDisabled(unask);
+        if (permcheck(g, "Searches", srch!=0 || unask, "perm web search")) {
+            guigrantkind(g, s, "web", "search", {}, !srch);
+        }
+        ImGui::EndDisabled();
+        itemtip("%s", unask ? "[web] ask = false in the configuration"
+                            : "Web searches without asking");
+    } else {
+        ImGui::TextDisabled("Web search is not set up.");
+    }
+    if (unask) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("The configuration's [web] ask = false lets every "
+                            "search and page read go unasked.");
+        ImGui::PopTextWrapPos();
+        itemnamed(g, "perm web unasked");
+    }
+    for (iz i = 0; i < p->rows.len; i++) {
+        PermRow *r = &p->rows[i];
+        if (r->kind!="web" || r->name!="fetch") {
+            continue;
+        }
+        ImGui::PushID((i32)(2000 + i));
+        Str label = concat(&a, "Pages of ", r->host);
+        if (permcheck(g, cstr0(&a, label), r->on, concat(&a, "perm fetch ", r->host))) {
+            guigrantkind(g, s, "web", "fetch", r->host, !r->on);
+        }
+        ImGui::PopID();
+    }
+    if (p->fetch) {
+        f32 bw = ImGui::CalcTextSize("Add##host").x + 2*st.FramePadding.x;
+        ImGui::SetNextItemWidth(-(bw + st.ItemSpacing.x));
+        b32 hent = ImGui::InputTextWithHint("##host", "A site whose pages to fetch",
+                                            p->host, sizeof(p->host),
+                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        axname(g, "Site to add");
+        itemnamed(g, "perm host");
+        ImGui::SameLine();
+        Str host = trim(Str{(u8 *)p->host, (iz)__builtin_strlen(p->host)});
+        ImGui::BeginDisabled(!host.len);
+        b32 hgo = ImGui::Button("Add##host") || (hent && host.len);
+        ImGui::EndDisabled();
+        itemnamed(g, "perm host add");
+        if (hgo && host.len) {
+            guigrantkind(g, s, "web", "fetch", host, 1);
+            p->host[0] = 0;
+        }
+    } else {
+        ImGui::TextDisabled("Web fetch is off.");
+    }
+
+    // Containers: the images subagents may run in
+    ImGui::SeparatorText("Containers");
+    b32 anyimg = 0;
+    for (iz i = 0; i < p->rows.len; i++) {
+        PermRow *r = &p->rows[i];
+        if (r->kind != "image") {
+            continue;
+        }
+        ImGui::PushID((i32)(3000 + i));
+        if (permcheck(g, cstr0(&a, r->name), r->on, concat(&a, "perm image ", r->name))) {
+            guigrantkind(g, s, "image", r->name, {}, !r->on);
+        }
+        itemtip("Subagents in this image without asking");
+        ImGui::PopID();
+        anyimg = 1;
+    }
+    if (p->images.len) {
+        Buf b(&a, 256);
+        print(&b, "In the configuration ([container] images): ");
+        for (iz i = 0; i < p->images.len; i++) {
+            print(&b, i ? Str(", ") : Str(""));
+            print(&b, p->images[i]);
+        }
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("%s", cstr0(&a, finish(&b)));
+        ImGui::PopTextWrapPos();
+        anyimg = 1;
+    }
+    if (p->containers) {
+        f32 bw = ImGui::CalcTextSize("Add##image").x + 2*st.FramePadding.x;
+        ImGui::SetNextItemWidth(-(bw + st.ItemSpacing.x));
+        b32 ient = ImGui::InputTextWithHint("##image", "An image for subagents",
+                                            p->image, sizeof(p->image),
+                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        axname(g, "Image to add");
+        itemnamed(g, "perm image");
+        ImGui::SameLine();
+        Str image = trim(Str{(u8 *)p->image, (iz)__builtin_strlen(p->image)});
+        ImGui::BeginDisabled(!image.len);
+        b32 igo = ImGui::Button("Add##image") || (ient && image.len);
+        ImGui::EndDisabled();
+        itemnamed(g, "perm image add");
+        if (igo && image.len) {
+            guigrantkind(g, s, "image", image, {}, 1);
+            p->image[0] = 0;
+        }
+    } else if (!anyimg) {
+        ImGui::TextDisabled("Subagents in containers are not available here.");
+    }
+    ImGui::EndDisabled();
 }
 
 // This process's engine, the background hosts on this machine, and the
@@ -11540,6 +15493,63 @@ static Str provenance(Gui *g, Arena *a, CfgRow *r, i64 now)
 // and booleans (true or false) are picked from their choices, paths
 // edited one a line, and the rest typed. The checklist's target row
 // records its field's rectangle (RECT_*, or -1 for none).
+// Seconds read as a time, "1 h 30 min", or null when they are not
+// seconds or under a minute, which reads as well as it is (#59).
+// Fractions round to the nearest second.
+static Str secsread(Arena *a, Str v)
+{
+    Float f = parsesecs(trim(v));
+    if (!f.ok || f.val<59.5 || f.val>=1e7) {
+        return {};
+    }
+    Buf b(a, 32);
+    printsecs(&b, (i64)(f.val + 0.5));
+    return finish(&b);
+}
+
+// A row's field as it shows: the text typed, else the hint under it.
+static Str cfgrowshown(CfgRow *r)
+{
+    Str typed = {(u8 *)r->buf, (iz)__builtin_strlen(r->buf)};
+    if (trim(typed).len) {
+        return typed;
+    }
+    return r->isdflt || r->like.len ? r->value : Str{};
+}
+
+// A list of seconds read as times, "1 min, 2 min, 5 min", or null when
+// one is not seconds, or none reaches a minute.
+static Str timesread(Arena *a, Str v)
+{
+    Buf b(a, 64);
+    b32 long_ = 0;
+    for (Str rest = v; rest.len;) {
+        Str w = cfgnextword(&rest);
+        if (!w.len) {
+            continue;
+        }
+        Float f = parsesecs(w);
+        if (!f.ok || f.val<=0 || f.val>=1e7) {
+            return {};
+        }
+        long_ |= f.val >= 59.5;
+        print(&b, b.len ? Str(", ") : Str(""));
+        print(&b, duration(a, (i64)(f.val*1000 + 0.5)));
+    }
+    return long_ ? finish(&b) : Str{};
+}
+
+// What a seconds setting's field comes to as a time, else null.
+static Str cfgrowread(Arena *a, CfgRow *r)
+{
+    if (r->type == "seconds") {
+        return secsread(a, cfgrowshown(r));
+    } else if (r->type == "times") {
+        return timesread(a, cfgrowshown(r));
+    }
+    return {};
+}
+
 // A setting's tooltip: its description, type and default.
 static Str cfgrowtip(Arena *a, CfgRow *r)
 {
@@ -11560,9 +15570,9 @@ static b32 cfgfocused(Gui *g, CfgRow *r)
            r->name==g->cfgfname;
 }
 
-static void drawcfgrow(Gui *g, CfgRow *r, i32 target, b32 wide)
+static void drawcfgrow(Gui *g, Arena scratch, CfgRow *r, i32 target, b32 wide)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     ImGui::TableNextRow();
     b32 focus = cfgfocused(g, r);
     if (focus && g->sched.now<g->cfgmarkend) {
@@ -11606,12 +15616,14 @@ static void drawcfgrow(Gui *g, CfgRow *r, i32 target, b32 wide)
         Str    named = concat(&a, concat(&a, concat(&a, "cfg ", r->kind), " "),
                               concat(&a, concat(&a, r->name, " "), r->key));
         f32    fw    = ImGui::GetContentRegionAvail().x;
+        axnextname(g, r->key);
         if (ImGui::BeginCombo("##v", cstr0(&a, shown))) {
             for (iz i = 0; i < r->choices.len; i++) {
                 Str c = r->choices[i];
                 if (ImGui::Selectable(cstr0(&a, c), c==shown)) {
                     pick = c;
                 }
+                axselected(g, c==shown);
                 if (theme && i<THEME_COUNT) {
                     itemrect(g, RECT_THEME0+(i32)i);
                 }
@@ -11626,7 +15638,7 @@ static void drawcfgrow(Gui *g, CfgRow *r, i32 target, b32 wide)
         }
         if (pick.len && pick!=shown && !(r->sent && pick==r->sentval)) {
             if (theme) {
-                settheme(g, themeparse(pick));
+                settheme(g, pick);
             } else if (r->kind=="ui" && r->key=="thinking") {
                 setthinking(g, thinkparse(pick));
             } else if (r->kind=="ui" && r->key=="tools") {
@@ -11651,7 +15663,9 @@ static void drawcfgrow(Gui *g, CfgRow *r, i32 target, b32 wide)
         n = n<8 ? n : 8;
         f32 h = (f32)n*ImGui::GetTextLineHeight() + 2*ImGui::GetStyle().FramePadding.y;
         ImGui::InputTextMultiline("##v", r->buf, (uz)r->cap, v2(-1, h));
+        axname(g, r->key);
         r->typed |= ImGui::IsItemEdited();
+        fieldmenu(g, a, r->buf);
         r->active = ImGui::IsItemActive();
         if (target >= 0) {
             itemrect(g, target);
@@ -11672,8 +15686,60 @@ static void drawcfgrow(Gui *g, CfgRow *r, i32 target, b32 wide)
         ImGui::PopTextWrapPos();
     } else {
         Str hint  = r->isdflt || r->like.len ? r->value : Str{};
+        // A theme's color: its base's as the hint, and a swatch after the
+        // field of the color typed, else the base's
+        u32 swatch = 0;
+        f32 sw     = ImGui::GetFrameHeight();
+        if (r->kind=="theme" && r->type=="color") {
+            Palette base = themebuild(cfgrowval(g, "theme", r->name, "base"),
+                                      [](Str) { return Str{}; });
+            for (iz i = 0; i < countof(themekeys); i++) {
+                if (themekeys[i].key == r->key) {
+                    swatch = *themecolor(&base, themekeys[i].off);
+                }
+            }
+            if (swatch) {
+                Buf h(&a, 8);
+                putbyte(&h, '#');
+                for (i32 s = 0; s < 24; s += 8) {
+                    printhex(&h, swatch>>s & 255, 2);
+                }
+                hint = finish(&h);
+            }
+            CfgColor typed = cfgcolor({(u8 *)r->buf, (iz)__builtin_strlen(r->buf)});
+            swatch = typed.ok ? rgb(typed.r, typed.g, typed.b) : swatch;
+            ImGui::SetNextItemWidth(-(sw + ImGui::GetStyle().ItemSpacing.x));
+        }
         b32 enter = ImGui::InputTextWithHint("##v", hint.len ? cstr0(&a, hint) : "", r->buf, (uz)r->cap,
                                              ImGuiInputTextFlags_EnterReturnsTrue|ImGuiInputTextFlags_AutoSelectAll);
+        axname(g, r->key);
+        fieldmenu(g, a, r->buf);
+        // What the seconds come to, dimmed at the field's right end,
+        // while there is room beside the text
+        Str read = cfgrowread(&a, r);
+        r->read  = 0;
+        if (read.len && r->type!="times") {
+            ImVec2 fmin  = ImGui::GetItemRectMin();
+            ImVec2 fmax  = ImGui::GetItemRectMax();
+            ImVec2 pad   = ImGui::GetStyle().FramePadding;
+            f32    readw = ImGui::CalcTextSize(cstr0(&a, read)).x;
+            f32    textw = ImGui::CalcTextSize(cstr0(&a, cfgrowshown(r))).x;
+            if (textw + readw + 4*pad.x <= fmax.x - fmin.x) {
+                ImVec2 at = v2(fmax.x - pad.x - readw, fmin.y + pad.y);
+                ImGui::GetWindowDrawList()->AddText(at, ImGui::GetColorU32(ImGuiCol_TextDisabled),
+                                                    read.cdata, read.cdata+read.len);
+                r->read = 1;
+            }
+        }
+        if (swatch) {
+            ImVec2 fmin = ImGui::GetItemRectMin();
+            ImVec2 fmax = ImGui::GetItemRectMax();
+            ImVec2 p0   = v2(fmax.x + ImGui::GetStyle().ItemSpacing.x, fmin.y);
+            ImVec2 p1   = v2(p0.x + sw, fmin.y + sw);
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p0, p1, swatch, 3*g->scale);
+            dl->AddRect(p0, p1, g->pal->rule, 3*g->scale);
+        }
         itemnamed(g, concat(&a, concat(&a, concat(&a, "cfg ", r->kind), " "),
                             concat(&a, concat(&a, r->name, " "), r->key)));
         r->typed |= ImGui::IsItemEdited();
@@ -11691,6 +15757,13 @@ static void drawcfgrow(Gui *g, CfgRow *r, i32 target, b32 wide)
                 r->sentval = clone(&g->cfgmem, v);
                 guiconfigset(g, r->kind, r->name, r->key, v.len ? v : Str{});
             }
+        }
+        if (read.len && r->type=="times") {
+            // A list, too long for the field's end: a line under it
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextDisabled("%.*s", (int)read.len, read.cdata);
+            ImGui::PopTextWrapPos();
+            r->read = 1;
         }
     }
     if (target>=0 && target==g->reveal) {
@@ -11756,10 +15829,11 @@ static Str cfgpagekey(Arena *a, Str kind, Str name)
 
 // One page in the list: selected on a click. In the combo its label is
 // whole, the popup as wide as it needs; in the list it is cut to fit,
-// whole in its tooltip then. Its rectangle goes to rect, if not null.
-// Its scratch is a, after what the caller keeps there (label).
+// whole in its tooltip then, after its icon if it has one, which is not
+// in its name. Its rectangle goes to rect, if not null. Its scratch is
+// a, after what the caller keeps there (label).
 static b32 cfgitem(Gui *g, Arena a, b32 combo, Str label, b32 selected, Str tip,
-                   u32 color, Rect *rect)
+                   u32 color, Rect *rect, Str icon = {})
 {
     b32 click = 0;
     if (color) {
@@ -11777,17 +15851,28 @@ static b32 cfgitem(Gui *g, Arena a, b32 combo, Str label, b32 selected, Str tip,
         f32         w   = ImGui::GetContentRegionAvail().x;
         char const *beg = label.cdata;
         char const *end = label.cdata + label.len;
-        b32         cut = ImGui::CalcTextSize(beg, end).x > w;
+        f32         iw  = 0;
+        if (icon.len) {
+            iw = ImGui::CalcTextSize(icon.cdata, icon.cdata+icon.len).x +
+                 ImGui::GetStyle().ItemInnerSpacing.x;
+        }
+        b32 cut = ImGui::CalcTextSize(beg, end).x > w - iw;
         click = ImGui::Selectable("##page", selected);
+        axname(g, label);
         f32 h = ImGui::GetTextLineHeight();
-        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), p, v2(p.x+w, p.y+h), p.x+w,
-                                  beg, end, 0);
+        if (icon.len) {
+            ImGui::GetWindowDrawList()->AddText(p, ImGui::GetColorU32(ImGuiCol_Text),
+                                                icon.cdata, icon.cdata+icon.len);
+        }
+        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), v2(p.x+iw, p.y),
+                                  v2(p.x+w, p.y+h), p.x+w, beg, end, 0);
         if (cut || tip.len) {
             Str t = cut && tip.len ? concat(&a, concat(&a, label, "\n"), tip) :
                     cut ? label : tip;
             itemtip("%s", cstr0(&a, t));
         }
     }
+    axselected(g, selected);
     if (color) {
         ImGui::PopStyleColor();
     }
@@ -11817,21 +15902,33 @@ static void cfgreveal(Gui *g, Str key, b32 sel)
     }
 }
 
-static void cfgheading(Gui *g, Arena a, b32 combo, Str label)
+// A heading of the list, which sets its pages apart from those above:
+// bold, in the pane's text, a rule under it, room above it (in lines)
+// but at the top. Not dimmed, as a page that cannot be picked would be
+// (#67). The model pickers' headings are these too, with less room.
+static void cfgheading(Gui *g, Arena a, b32 combo, Str label, b32 first, f32 room)
 {
-    ImGui::Spacing();
-    textfit(a, label, combo ? 1e6f : ImGui::GetContentRegionAvail().x,
-            ImGui::GetColorU32(ImGuiCol_TextDisabled));
+    if (!first) {
+        ImGui::Dummy(v2(0, room*ImGui::GetTextLineHeight()));
+    }
+    ImGui::PushFont(g->fonts.bold, 0);
+    textfit(a, label, combo ? 1e6f : ImGui::GetContentRegionAvail().x, g->pal->paneltext);
+    ImGui::PopFont();
+    ImVec2 p  = ImGui::GetCursorScreenPos();
+    f32    w  = ImGui::GetContentRegionAvail().x;
+    ImGui::GetWindowDrawList()->AddLine(v2(p.x, p.y), v2(p.x+w, p.y), g->pal->border,
+                                        g->scale);
+    ImGui::Dummy(v2(0, 2*g->scale));
 }
 
 // The list of pages, in the list beside the page or in the combo above
 // it: General's, each named kind's sections and its Add, Diagnostics.
-static void drawcfglist(Gui *g, b32 combo)
+static void drawcfglist(Gui *g, Arena scratch, b32 combo)
 {
-    Arena a     = g->frame;
+    Arena a     = scratch;
     f32   sc    = g->scale;
     Json *kinds = jsonget(g->cfg, "kinds");
-    cfgheading(g, a, combo, "General");
+    cfgheading(g, a, combo, "General", 1);
     ImGui::Indent(8*sc);
     for (Json *k = kinds->child; k; k = k->next) {
         Str kind = jsonstr(jsonget(k, "kind"));
@@ -11848,6 +15945,7 @@ static void drawcfglist(Gui *g, b32 combo)
         pushstr(kind);
         Str label = cfgkindlabel(&a, kind, 0);
         if (cfgitem(g, a, combo, label, sel, tip, 0, first ? &first->page : 0)) {
+            navjump(g);
             cfgselect(g, kind, "");
         }
         cfgreveal(g, kind, sel);
@@ -11875,6 +15973,7 @@ static void drawcfglist(Gui *g, b32 combo)
             b32 sel = !g->cfgdiag && g->cfgpkind==kind && g->cfgpname==r->name;
             pushstr(r->name);
             if (cfgitem(g, a, combo, r->name, sel, {}, 0, &r->page)) {
+                navjump(g);
                 cfgselect(g, kind, r->name);
             }
             cfgreveal(g, cfgpagekey(&a, kind, r->name), sel);
@@ -11906,6 +16005,7 @@ static void drawcfglist(Gui *g, b32 combo)
                 if (cfgitem(g, a, combo, pn, sel, "A server of projects' .mcp.json: "
                             "its page turns its tools on or off, for every "
                             "project's server of this name", 0, 0)) {
+                    navjump(g);
                     cfgselect(g, kind, pn);
                 }
                 cfgreveal(g, cfgpagekey(&a, kind, pn), sel);
@@ -11918,9 +16018,11 @@ static void drawcfglist(Gui *g, b32 combo)
         print(&ab, "...");
         Rect at   = {};
         Str  what = finish(&ab);
+        // In the link's color, with a +, as what can be clicked: dimmed,
+        // it read as not to be (#67)
         b32  add  = cfgitem(g, a, combo, what, 0, jsonstr(jsonget(k, "desc")),
-                            ImGui::GetColorU32(ImGuiCol_TextDisabled), &at);
-        if (group < 6) {
+                            g->pal->link, &at, ICON_ADD);
+        if (group < RECT_ADDOPENS) {
             g->rects[RECT_ADDOPEN+group] = at;
         }
         cfgreveal(g, concat(&a, "add ", kind), 0);
@@ -11940,7 +16042,12 @@ static void drawcfglist(Gui *g, b32 combo)
         b32 bad = jsonstr(jsonget(d, "severity")) == "error";
         color = bad || color==g->pal->bad ? g->pal->bad : g->pal->amber;
     }
-    ImGui::Spacing();
+    // Apart from the last kind's pages, as a heading sets each kind's
+    ImGui::Dummy(v2(0, 0.5f*ImGui::GetTextLineHeight()));
+    ImVec2 rp = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddLine(rp, v2(rp.x + ImGui::GetContentRegionAvail().x, rp.y),
+                                        g->pal->border, g->scale);
+    ImGui::Dummy(v2(0, 2*g->scale));
     Buf db(&a, 32);
     print(&db, "Diagnostics");
     if (jsonlen(diags)) {
@@ -11952,8 +16059,10 @@ static void drawcfglist(Gui *g, b32 combo)
     Str  label = finish(&db);
     if (cfgitem(g, a, combo, label, g->cfgdiag, "Problems found in the files, "
                 "with where each is", color, &at)) {
+        navjump(g);
         g->cfgdiag = 1;
     }
+    cfgreveal(g, "diagnostics", g->cfgdiag);
     g->rects[RECT_DIAGPAGE] = at;
 }
 
@@ -12115,9 +16224,12 @@ static void drawcfgfind(Gui *g, Arena a, Slice<i32> found, b32 enter)
         ImVec2  p    = ImGui::GetCursorScreenPos();
         f32     w    = ImGui::GetContentRegionAvail().x;
         ImGui::PushID((int)i);
-        if (ImGui::Selectable("##found", cfgfocused(g, r), 0, v2(0, 2*lh + gap/2))) {
+        b32 picked = ImGui::Selectable("##found", cfgfocused(g, r), 0, v2(0, 2*lh + gap/2));
+        axitemtop(g, lh + gap);  // its title line, as a session row's
+        if (picked) {
             cfggoto(g, r);
         }
+        axname(g, concat(&t, concat(&t, r->key, ", "), page));
         itemtip("%s", cstr0(&t, cfgrowtip(&t, r)));
         ImDrawList *dl = ImGui::GetWindowDrawList();
         ImGui::RenderTextEllipsis(dl, p, v2(p.x+w, p.y+lh), p.x+w,
@@ -12134,7 +16246,7 @@ static void drawcfgfind(Gui *g, Arena a, Slice<i32> found, b32 enter)
 // The settings of one section, in a table: three columns when the
 // value has room beside the others, else two, with where each is set
 // under its key.
-static void drawcfgtable(Gui *g, Str kind, Str name)
+static void drawcfgtable(Gui *g, Arena scratch, Str kind, Str name)
 {
     // As if without a scrollbar, so that pages long and short agree
     f32          sc    = g->scale;
@@ -12174,16 +16286,16 @@ static void drawcfgtable(Gui *g, Str kind, Str name)
         } else if (r->value.len >= FIELD_MAX) {
             target = RECT_LONGFIELD;  // more than the slack
         }
-        drawcfgrow(g, r, target, wide);
+        drawcfgrow(g, scratch, r, target, wide);
     }
     ImGui::EndTable();
 }
 
 // A model's chat template argument: a name and a value, side by side
 // when they fit, else one above the other.
-static void drawcfgtemplate(Gui *g, Str model)
+static void drawcfgtemplate(Gui *g, Arena scratch, Str model)
 {
-    Arena       a  = g->frame;
+    Arena       a  = scratch;
     f32         sc = g->scale;
     ImGuiStyle &st = ImGui::GetStyle();
     ImGui::Spacing();
@@ -12196,11 +16308,13 @@ static void drawcfgtemplate(Gui *g, Str model)
     f32 fw    = row ? (avail - bw - 2*st.ItemSpacing.x)/2 : -1;
     ImGui::SetNextItemWidth(fw);
     ImGui::InputTextWithHint("##tplname", "template.NAME", g->tplname, FIELD_MAX);
+    fieldmenu(g, a, g->tplname);
     if (row) {
         ImGui::SameLine();
     }
     ImGui::SetNextItemWidth(fw);
     ImGui::InputTextWithHint("##tplval", "value", g->tplval, FIELD_MAX);
+    fieldmenu(g, a, g->tplval);
     if (row) {
         ImGui::SameLine();
     }
@@ -12221,15 +16335,69 @@ static void drawcfgtemplate(Gui *g, Str model)
     }
 }
 
-static void drawcfgdiags(Gui *g)
+// Text as Markdown shows it as it is: every ASCII punctuation mark
+// escaped, as CommonMark allows any to be.
+static void putmdtext(Buf *b, Str s)
 {
-    Arena a     = g->frame;
-    Json *diags = jsonget(g->cfg, "diags");
-    ImGui::TextUnformatted("Diagnostics");
-    ImGui::PushTextWrapPos(0);
-    if (!jsonlen(diags)) {
-        ImGui::TextDisabled("None: every line of every file was understood.");
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = s[i];
+        if ((c>='!' && c<='/') || (c>=':' && c<='@') || (c>='[' && c<='`') ||
+                (c>='{' && c<='~')) {
+            putbyte(b, '\\');
+        }
+        putbyte(b, c);
     }
+}
+
+// Lines as a fenced code block, its fence longer than any run of
+// backticks in them.
+static Str mdcodeblock(Arena *a, Slice<Str> lines)
+{
+    iz longest = 0;
+    iz bytes   = 0;
+    for (iz i = 0; i < lines.len; i++) {
+        bytes += lines[i].len + 1;
+        for (iz k = 0, run = 0; k < lines[i].len; k++) {
+            run     = lines[i][k]=='`' ? run+1 : 0;
+            longest = run>longest ? run : longest;
+        }
+    }
+    iz  n = longest<3 ? 3 : longest+1;
+    Buf b(a, bytes + 2*n + 4);
+    for (iz i = 0; i < n; i++) putbyte(&b, '`');
+    putbyte(&b, '\n');
+    for (iz i = 0; i < lines.len; i++) {
+        print(&b, lines[i]);
+        putbyte(&b, '\n');
+    }
+    for (iz i = 0; i < n; i++) putbyte(&b, '`');
+    putbyte(&b, '\n');
+    return finish(&b);
+}
+
+// "Copy all" on the line with what is to its left: copies text.
+static void copyallbutton(Gui *g, Arena a, Str text, char const *name, char const *tip)
+{
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!text.len);
+    if (ImGui::SmallButton(cstr0(&a, concat(&a, "Copy all##", Str{(u8 *)name, (iz)__builtin_strlen(name)})))) {
+        ImGui::SetClipboardText(cstr0(&a, text));
+    }
+    ImGui::EndDisabled();
+    itemnamed(g, Str{(u8 *)name, (iz)__builtin_strlen(name)});
+    itemtip("%s", tip);
+}
+
+// The configuration's diagnostics, compiler style, as a document whose
+// text is selectable and copied as the Plan's is (issue #36), each led
+// by its severity in bold, and Copy all for every one of them as text,
+// to paste where they are wanted.
+static void drawcfgdiags(Gui *g, Arena scratch)
+{
+    Arena a     = scratch;
+    Json *diags = jsonget(g->cfg, "diags");
+    Buf   plain(&a, 1024);
+    Buf   md(&a, 1024);
     for (Json *d = diags->child; d; d = d->next) {
         Str sev = jsonstr(jsonget(d, "severity"));
         Buf b(&a, 256);
@@ -12239,14 +16407,44 @@ static void drawcfgdiags(Gui *g)
         putbyte(&b, ':');
         print(&b, jsonint(jsonget(d, "col"), 0));
         print(&b, ": ");
-        print(&b, sev);
-        print(&b, ": ");
-        print(&b, jsonstr(jsonget(d, "message")));
-        ImGui::PushStyleColor(ImGuiCol_Text, sev=="error" ? g->pal->bad : g->pal->amber);
-        ImGui::TextUnformatted(cstr0(&a, finish(&b)));
-        ImGui::PopStyleColor();
+        Str where = finish(&b);
+        Str msg   = jsonstr(jsonget(d, "message"));
+        print(&plain, where);
+        print(&plain, sev);
+        print(&plain, ": ");
+        print(&plain, msg);
+        putbyte(&plain, '\n');
+        print(&md, "**");
+        print(&md, sev);
+        print(&md, "** ");
+        putmdtext(&md, where);
+        putmdtext(&md, msg);
+        print(&md, "\n\n");
     }
-    ImGui::PopTextWrapPos();
+    Str text = finish(&plain);
+    Str doc  = finish(&md);
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("Diagnostics");
+    copyallbutton(g, a, text, "diagnostics copy",
+                  "Copy every diagnostic as text, a line each");
+    if (!jsonlen(diags)) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextDisabled("None: every line of every file was understood.");
+        ImGui::PopTextWrapPos();
+        return;
+    }
+    if (!g->diagdoc) {
+        g->diagdoc = newdocview(&g->perm, g->os, g->vcache);
+    }
+    if (hash(doc) != g->diaghash) {
+        docset(g->diagdoc, doc);
+        g->diaghash = hash(doc);
+    }
+    Str link = drawdoc(g, a, g->diagdoc, "##diags", "Diagnostics");
+    if (link.len) {
+        followlink(g, a, link);
+    }
 }
 
 // What a section a web include gives the url of would send there, on its
@@ -12455,6 +16653,7 @@ static void drawmcptools(Gui *g, Arena a, Str name, Json *m)
             b32 hit = ImGui::Checkbox("##on", &box);
             ImGui::EndDisabled();
             itemnamed(g, concat(&tmp, "mcp tool ", tool));
+            axname(g, tool);
             if (bwhy.len) {
                 whytip(bwhy);
             }
@@ -12521,6 +16720,7 @@ static void drawmcptools(Gui *g, Arena a, Str name, Json *m)
             b32 hit = ImGui::Checkbox("##on", &box);
             ImGui::EndDisabled();
             itemnamed(g, concat(&tmp, "mcp tool ", w));
+            axname(g, w);
             if (hit) {
                 Str err = mcptset(g, &tmp, name, w, box);
                 if (err.len) {
@@ -12618,6 +16818,112 @@ static void drawmcp(Gui *g, Arena a, Str name)
     ImGui::PopID();
 }
 
+// A command's page, above its settings: whether a session would be
+// offered it and what it runs, as the engine judged at config.get
+// (commands), which roles have it, its forms as the agent sees them, and
+// the configuration's warnings within its section of your file.
+static void drawcmdpage(Gui *g, Arena a, Str name)
+{
+    f32         sc   = g->scale;
+    ImGuiStyle &st   = ImGui::GetStyle();
+    Json       *list = jsonget(g->cfg, "commands");
+    Json       *c    = 0;
+    for (Json *e = list->child; e; e = e->next) {
+        c = jsonstr(jsonget(e, "name"))==name ? e : c;
+    }
+    CfgHead *own     = cfghead(g, "command", name, 1);
+    Str      problem = jsonstr(jsonget(c, "problem"));
+    Str      program = jsonstr(jsonget(c, "program"));
+    u32      dot     = g->pal->dim;
+    Buf      b(&a, 256);
+    if (list->type != JSON_ARRAY) {
+        print(&b, "The engine is too old to show whether sessions are offered it");
+    } else if (!own) {
+        print(&b, "Not offered: a command comes only from your own file");
+        dot = g->pal->bad;
+    } else if (!c) {
+        print(&b, "Not offered: see the warnings");
+        dot = g->pal->bad;
+    } else if (problem.len) {
+        print(&b, "Not offered: ");
+        print(&b, problem);
+        dot = g->pal->amber;
+    } else {
+        print(&b, "Offered to sessions whose role allows it. It runs ");
+        print(&b, program);
+        print(&b, ", with no shell, unless that is in a directory the session's "
+                  "agent may write to.");
+        dot = g->pal->ok;
+    }
+    pushstr(concat(&a, "command ", name));
+    ImVec2 p  = ImGui::GetCursorScreenPos();
+    f32    lh = ImGui::GetTextLineHeight();
+    drawdot(ImGui::GetWindowDrawList(), v2(p.x + 4*sc, p.y + lh/2 + st.FramePadding.y),
+            3.5f*sc, dot);
+    ImGui::Dummy(v2(10*sc, 0));
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushTextWrapPos(0);
+    text(finish(&b));
+    itemnamed(g, concat(&a, "command state ", name));
+
+    // The roles that have it; a session with none has every command,
+    // but on the built-in model
+    Buf r(&a, 256);
+    for (Json *k = jsonget(g->cfg, "roles")->child; k; k = k->next) {
+        for (Json *n = jsonget(k, "commands")->child; n; n = n->next) {
+            if (jsonstr(n) == name) {
+                print(&r, r.len ? Str(", ") : Str("Roles that have it: "));
+                print(&r, jsonstr(jsonget(k, "name")));
+            }
+        }
+    }
+    if (c && !problem.len) {
+        ImGui::TextDisabled("%s", cstr0(&a, r.len ? finish(&r) : Str("No role has it.")));
+    }
+
+    // Its forms as the agent sees them, {words} left out
+    Json *forms = jsonget(c, "forms");
+    if (forms->child) {
+        ImGui::TextDisabled("%s", forms->child->next ? "The agent sees these forms:"
+                                                     : "The agent sees this form:");
+        ImGui::PushFont(g->fonts.mono, 0);
+        for (Json *f = forms->child; f; f = f->next) {
+            ImGui::Indent();
+            text(jsonstr(f));
+            ImGui::Unindent();
+        }
+        ImGui::PopFont();
+    }
+
+    // The warnings on its lines, which end at the next section's header
+    i64 lo = own ? own->line : 0;
+    i64 hi = 0;
+    for (iz i = 0; own && i < g->cfgheads.len; i++) {
+        CfgHead *h = &g->cfgheads[i];
+        if (h->file==own->file && h->line>lo && (!hi || h->line<hi)) {
+            hi = h->line;
+        }
+    }
+    for (Json *d = own ? jsonget(g->cfg, "diags")->child : 0; d; d = d->next) {
+        i64 line = jsonint(jsonget(d, "line"), 0);
+        if (jsonstr(jsonget(d, "file"))!=own->file || line<lo || (hi && line>=hi)) {
+            continue;
+        }
+        b32 err = jsonstr(jsonget(d, "severity")) == "error";
+        Buf m(&a, 256);
+        print(&m, "Line ");
+        print(&m, line);
+        print(&m, ": ");
+        print(&m, jsonstr(jsonget(d, "message")));
+        ImGui::PushStyleColor(ImGuiCol_Text, err ? g->pal->bad : g->pal->amber);
+        text(finish(&m));
+        ImGui::PopStyleColor();
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::PopID();
+}
+
 // A chatgpt endpoint's sign-in, on its page: who is signed in, as the
 // main host's engine lists it (models, asked as the page shows), with
 // Sign in and Sign out.
@@ -12707,12 +17013,12 @@ static void drawsignin(Gui *g, Arena a, Str name, b32 copilot)
 // named one of the user's own file, Connect for a remote, an MCP
 // server's state and sign-in, its settings, and a model's template
 // argument.
-static void drawcfgpage(Gui *g)
+static void drawcfgpage(Gui *g, Arena scratch)
 {
-    Arena       a  = g->frame;
+    Arena       a  = scratch;
     ImGuiStyle &st = ImGui::GetStyle();
     if (g->cfgdiag) {
-        drawcfgdiags(g);
+        drawcfgdiags(g, a);
         return;
     }
     Str   kind  = g->cfgpkind;
@@ -12792,11 +17098,15 @@ static void drawcfgpage(Gui *g)
         drawremote(g, a, name, RECT_PAGECONNECT);
     } else if (kind=="mcp" && name.len) {
         drawmcp(g, a, name);
+    } else if (kind=="command" && name.len) {
+        drawcmdpage(g, a, name);
     } else if (kind=="endpoint" && name.len) {
         drawapprove(g, a, kind, name);
         Str epkind = cfgepkind(g, name);
         if (epkind=="chatgpt" || epkind=="copilot") {
             drawsignin(g, a, name, epkind=="copilot");
+        } else if (epkind == "builtin") {
+            bldrawpage(g, a);
         }
     }
     ImGui::Spacing();
@@ -12815,42 +17125,53 @@ static void drawcfgpage(Gui *g)
         ImGui::TextDisabled("Loading...");
         return;
     }
-    drawcfgtable(g, kind, name);
+    drawcfgtable(g, a, kind, name);
     if (kind == "model") {
-        drawcfgtemplate(g, name);
+        drawcfgtemplate(g, a, name);
     }
 }
 
 // The kind of section's first key, which a new one is written with: a
-// remote's ssh and a shell's program are aliases of its name.
+// remote's ssh and a shell's or command's program are aliases of its name.
 static void cfgseed(Str kind, Str name, Str *key, Str *val)
 {
     *key = kind=="endpoint" ? Str("url") :
            kind=="model"    ? Str("reasoning") :
            kind=="remote"   ? Str("ssh") :
            kind=="shell"    ? Str("program") :
-           kind=="mcp"      ? Str("url") : Str("tools");
+           kind=="command"  ? Str("program") :
+           kind=="mcp"      ? Str("url") :
+           kind=="theme"    ? Str("base") : Str("tools");
     *val = kind=="endpoint" ? Str("http://localhost/") :
            kind=="model"    ? Str("reasoning_content") :
            kind=="remote"   ? name :
            kind=="shell"    ? name :
+           kind=="command"  ? name :
            kind=="mcp"      ? Str("https://mcp.example.com/mcp") :
+           kind=="theme"    ? Str("dark") :
                               Str("read write edit shell");
 }
 
 // A new named section: its name, then its page. A remote's asks how it
 // is reached as well, over ssh or by a command, and where prospero is.
-static void drawcfgadd(Gui *g)
+static void drawcfgadd(Gui *g, Arena scratch)
 {
-    Arena a  = g->frame;
+    Arena a  = scratch;
     f32   sc = g->scale;
-    if (g->openadd) {
+    // Opened once Settings shows: a tab just selected in its dock node,
+    // as beside the transcript, is hidden its first frame, and a popup
+    // opened from it then is lost
+    ImGuiWindow *sw = ImGui::GetCurrentWindow();
+    if (g->openadd && !sw->Hidden && !ImGui::IsWindowAppearing()) {
         ImGui::OpenPopup("New section");
         g->openadd    = 0;
         g->addname[0] = g->remdest[0] = g->rempath[0] = 0;
         g->adderr     = {};
         g->addepkind  = EP_OPENAI;
     }
+    // Centered each time, not where a layout file last kept it
+    ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing,
+                            v2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(v2(380*sc, 0));
     if (!ImGui::BeginPopupModal("New section", 0, ImGuiWindowFlags_AlwaysAutoResize)) {
         return;
@@ -12879,7 +17200,9 @@ static void drawcfgadd(Gui *g)
     ImGui::SetNextItemWidth(-1);
     b32 enter = ImGui::InputTextWithHint("##addname", "NAME", g->addname, FIELD_MAX,
                                          ImGuiInputTextFlags_EnterReturnsTrue);
+    axname(g, "Name");
     itemrect(g, RECT_ADDNAME);
+    fieldmenu(g, a, g->addname);
     if (ep) {
         // By kind (EP_*)
         static char const *kinds[] = {
@@ -12888,17 +17211,20 @@ static void drawcfgadd(Gui *g)
             "responses: OpenAI's Responses API",
             "chatgpt: ChatGPT, signed in to your account",
             "copilot: GitHub Copilot, signed in to your account",
+            "builtin: the built-in model, Gemma 4 E2B, on this computer",
         };
         static_assert(countof(kinds) == countof(epkinds), "a label for each kind");
         i32 k = g->addepkind>=0 && g->addepkind<(i32)countof(kinds) ? g->addepkind : 0;
         ImGui::SetNextItemWidth(-1);
         ImVec2 at = ImGui::GetCursorScreenPos();
         f32    cw = ImGui::GetContentRegionAvail().x;
+        axnextname(g, "Kind");
         if (ImGui::BeginCombo("##addkind", kinds[k])) {
             for (i32 i = 0; i < (i32)countof(kinds); i++) {
                 if (ImGui::Selectable(kinds[i], i==k)) {
                     g->addepkind = i;
                 }
+                axselected(g, i==k);
                 itemnamed(g, concat(&a, "addkind ", epkindname(i)));
             }
             ImGui::EndCombo();
@@ -12906,7 +17232,10 @@ static void drawcfgadd(Gui *g)
         namedrect(g, "addkind", at, v2(at.x+cw, at.y+ImGui::GetFrameHeight()));
         Str url = epkindurl(g->addepkind);
         ImGui::PushTextWrapPos(0);
-        ImGui::TextDisabled("%s", cstr0(&a, epsigned(g->addepkind) ?
+        ImGui::TextDisabled("%s", cstr0(&a, g->addepkind==EP_BUILTIN ?
+            Str("No URL: Prospero's window runs it, slowly, and its file is "
+                "a 3.3 GB download") :
+            epsigned(g->addepkind) ?
             concat(&a, concat(&a, "URL ", url), ": then Sign in on its page, with "
                    "the account whose subscription it uses") :
             url.len ? concat(&a, "URL ", url) :
@@ -12917,8 +17246,18 @@ static void drawcfgadd(Gui *g)
         static char const *how[] = {"ssh", "command"};
         i32 hw = g->remexec;
         ImGui::SetNextItemWidth(100*sc);
-        if (ImGui::Combo("##remhow", &hw, how, countof(how))) {
-            g->remexec = hw;
+        axnextname(g, "Reached by");
+        if (ImGui::BeginCombo("##remhow", how[hw])) {
+            for (i32 i = 0; i < (i32)countof(how); i++) {
+                if (ImGui::Selectable(how[i], i==hw)) {
+                    g->remexec = i;
+                }
+                axselected(g, i==hw);
+                if (i == hw) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
         }
         itemtip("How it is reached: over ssh, or by a command that runs "
                 "another there, docker exec -i NAME, say");
@@ -12928,15 +17267,20 @@ static void drawcfgadd(Gui *g)
                                                                   : "ssh destination",
                                           g->remdest, FIELD_MAX,
                                           ImGuiInputTextFlags_EnterReturnsTrue);
+        axname(g, g->remexec ? Str("Command") : Str("SSH destination"));
         itemrect(g, RECT_ADDDEST);
         itemtip(g->remexec ? "A command that runs another inside it, without a "
                              "shell; it needs /bin/sh there"
-                           : "user@host, or a host from ~/.ssh/config");
+                           : "user@host, user@host:port for another port, or a "
+                             "host from ~/.ssh/config");
+        fieldmenu(g, a, g->remdest);
         ImGui::SetNextItemWidth(-1);
         enter |= ImGui::InputTextWithHint("##rempath", "prospero there (optional)",
                                           g->rempath, FIELD_MAX,
                                           ImGuiInputTextFlags_EnterReturnsTrue);
+        axname(g, "Path to prospero there");
         itemrect(g, RECT_ADDPATH);
+        fieldmenu(g, a, g->rempath);
     }
     if (g->adderr.len) {
         ImGui::PushStyleColor(ImGuiCol_Text, g->pal->bad);
@@ -12956,6 +17300,12 @@ static void drawcfgadd(Gui *g)
             g->adderr = "A section needs a name";
         } else if (!iniword(name, 0)) {
             g->adderr = "A name is one word, without [ or ]";
+        } else if (kind=="command" && cmdnamebad(name).data) {
+            // Not a tool's name, which the agent would never be offered
+            Str msg = clone(&g->perm, cmdnamebad(name));
+            msg.data[0] = msg.data[0]>='a' && msg.data[0]<='z' ? msg.data[0]-32
+                                                                 : msg.data[0];
+            g->adderr = msg;
         } else if (cfghas(g, kind, name)) {
             // Its first key would be overwritten: leave it be, and show it
             Buf eb(&a, 128);
@@ -12992,7 +17342,9 @@ static void drawcfgadd(Gui *g)
             // The kind first, then its URL, so the file reads in that order
             Str url = epkindurl(g->addepkind);
             guiconfigset(g, kind, name, "kind", epkindname(g->addepkind));
-            guiconfigset(g, kind, name, "url", url.len ? url : val);
+            if (g->addepkind != EP_BUILTIN) {
+                guiconfigset(g, kind, name, "url", url.len ? url : val);
+            }
             cfgselect(g, kind, name);
             g->cfgshowsel = 1;
             ImGui::CloseCurrentPopup();
@@ -13008,9 +17360,9 @@ static void drawcfgadd(Gui *g)
 }
 
 // Before deleting the page's section: what goes, from where.
-static void drawcfgdel(Gui *g)
+static void drawcfgdel(Gui *g, Arena scratch)
 {
-    Arena a  = g->frame;
+    Arena a  = scratch;
     f32   sc = g->scale;
     if (g->opendel) {
         ImGui::OpenPopup("Delete section?");
@@ -13082,7 +17434,7 @@ static void cfgeditbutton(Gui *g, Arena a, Str path, b32 exists)
         ImGui::TextDisabled("%s", what);
         ImGui::SameLine();
         if (ImGui::Button("Cancel##cfgedit")) {
-            editcancel(g);
+            editcancel(g, a);
         }
         itemnamed(g, "cancel config editor");
         itemtip("Stop the editor: the file is as it left it, read again");
@@ -13107,7 +17459,7 @@ static void cfgeditbutton(Gui *g, Arena a, Str path, b32 exists)
 // What the latest change in Settings came to, as a toast over the foot
 // of the page (r0 to r1), as the transcript's (drawtoast): an error stays until
 // dismissed or replaced, and anything else fades.
-static void drawcfgtoast(Gui *g, ImVec2 r0, ImVec2 r1)
+static void drawcfgtoast(Gui *g, Arena scratch, ImVec2 r0, ImVec2 r1)
 {
     b32 fresh = !g->cfgok || g->sched.now-g->cfgstatusat<TOAST_LIFE;
     if (!g->cfgstatus.len || !fresh) {
@@ -13117,7 +17469,7 @@ static void drawcfgtoast(Gui *g, ImVec2 r0, ImVec2 r1)
         schedat(&g->sched, g->cfgstatusat + TOAST_LIFE, DUE_CLOCK);
     }
     u32 c = g->cfgok ? g->pal->ok : g->pal->bad;
-    if (toastbox(g, g->cfgstatus, c, g->cfgok ? g->pal->rule : c,
+    if (toastbox(g, scratch, g->cfgstatus, c, g->cfgok ? g->pal->rule : c,
                  "\xc3\x97", "settings dismiss", "Dismiss", -1, r0, r1, 1)) {  // a multiplication sign
         g->cfgstatus = {};
     }
@@ -13211,6 +17563,7 @@ static void drawsettings(Gui *g)
                                          ImGuiInputTextFlags_EnterReturnsTrue|
                                          ImGuiInputTextFlags_EscapeClearsAll);
     itemrect(g, RECT_CFGFIND);
+    fieldmenu(g, a, g->cfgfind);
     g->cfgfindon = ImGui::IsItemActive();
     if (ImGui::IsItemActivated() || ImGui::IsItemEdited()) {
         g->cfgfindhid = 0;
@@ -13249,7 +17602,7 @@ static void drawsettings(Gui *g)
             if (find) {
                 drawcfgfind(g, a, found, enter);
             } else {
-                drawcfglist(g, 0);
+                drawcfglist(g, a, 0);
             }
             hs = ImGui::GetScrollMaxX();
         }
@@ -13267,9 +17620,10 @@ static void drawsettings(Gui *g)
                       g->cfgpname.len ? key : cfgkindlabel(&a, g->cfgpkind, 0);
         ImVec2 at   = ImGui::GetCursorScreenPos();
         ImGui::SetNextItemWidth(-1);
+        axnextname(g, "Page");
         if (ImGui::BeginCombo("##pages", cstr0(&a, show), ImGuiComboFlags_HeightLarge)) {
             g->cfgcombo = 1;
-            drawcfglist(g, 1);
+            drawcfglist(g, a, 1);
             ImGui::EndCombo();
         }
         g->rects[RECT_PAGECOMBO] = {at.x, at.y, at.x+w, at.y+ImGui::GetFrameHeight()};
@@ -13279,7 +17633,7 @@ static void drawsettings(Gui *g)
     ImVec2 t1 = v2(t0.x + ImGui::GetWindowSize().x, t0.y + ImGui::GetWindowSize().y);
     if (!(find && !g->cfgtwopane && !g->cfgfindhid)) {
         if (ImGui::BeginChild("##page", v2(0, 0))) {
-            drawcfgpage(g);
+            drawcfgpage(g, a);
             f32 m = ImGui::GetScrollMaxX();
             hs = hs>m ? hs : m;
         }
@@ -13287,9 +17641,9 @@ static void drawsettings(Gui *g)
         t0 = ImGui::GetItemRectMin();
         t1 = ImGui::GetItemRectMax();
     }
-    drawcfgtoast(g, t0, t1);
-    drawcfgadd(g);
-    drawcfgdel(g);
+    drawcfgtoast(g, a, t0, t1);
+    drawcfgadd(g, a);
+    drawcfgdel(g, a);
     f32 m = ImGui::GetScrollMaxX();
     g->cfghscroll = hs>m ? hs : m;
     g->cfgframe   = g->total.frames;
@@ -13300,6 +17654,72 @@ static void drawsettings(Gui *g)
 }
 
 // Metrics overlay and log
+
+static void printmib(Buf *b, i64 bytes)
+{
+    if (bytes < 0) {
+        print(b, "?");
+    } else {
+        printfloat(b, (f64)bytes/(1<<20), 1);
+    }
+}
+
+// The memory report, taken again with each metrics snapshot: the
+// system's figures, the regions', the gauges, then the sites holding
+// the most.
+static void drawmemory(Gui *g, Arena a)
+{
+    if (g->memsnapat != g->snap.at) {
+        g->memmem.beg = g->membase;
+        g->memsnap    = memreport(g->os, &g->memmem);
+        g->memsnapat  = g->snap.at;
+    }
+    MemReport *r = &g->memsnap;
+    Buf        b(&a, 256);
+    print(&b, "memory MiB: commit ");
+    printmib(&b, r->os.commit);
+    print(&b, "  resident ");
+    printmib(&b, r->os.resident);
+    print(&b, "  regions ");
+    printmib(&b, r->committed);
+    print(&b, " of ");
+    printmib(&b, r->reserved);
+    print(&b, " in ");
+    print(&b, r->count);
+    text(finish(&b));
+
+    Str names[MEMGAUGES];
+    i64 vals[MEMGAUGES];
+    memgauges(g, names, vals);
+    b.len = 0;
+    for (iz i = 0; i < MEMGAUGES; i++) {
+        print(&b, i ? Str("  ") : Str(""));
+        print(&b, names[i]);
+        putbyte(&b, ' ');
+        if (names[i]=="imheap" || names[i]=="vcache") {
+            printmib(&b, vals[i]);
+        } else {
+            print(&b, vals[i]);
+        }
+    }
+    text(finish(&b));
+
+    for (iz i = 0; i<r->sites.len && i<8; i++) {
+        MemSite *s = &r->sites[i];
+        b.len = 0;
+        print(&b, "  ");
+        printmib(&b, s->committed);
+        print(&b, "  ");
+        print(&b, s->file);
+        putbyte(&b, ':');
+        print(&b, (i64)s->line);
+        if (s->count > 1) {
+            print(&b, " x");
+            print(&b, (i64)s->count);
+        }
+        text(finish(&b));
+    }
+}
 
 static void drawmetrics(Gui *g)
 {
@@ -13398,6 +17818,8 @@ static void drawmetrics(Gui *g)
     }
     text(finish(&b));
 
+    drawmemory(g, a);
+
     if (checkbox("Staleness probe", &g->sched.probing)) {
         g->sched.shadowat = 0;
     }
@@ -13405,15 +17827,33 @@ static void drawmetrics(Gui *g)
     ImGui::SameLine();
     checkbox("Aggressive", &g->sched.aggressive);
     itemtip("Probe every second while idle");
+    axmetrics(g, a);
 }
 
+// The GUI's log, its latest lines, as a code block in a document whose
+// text is selectable and copied as the Plan's is, and Copy all.
 static void drawlog(Gui *g)
 {
-    ImGui::BeginChild("##log");
+    Arena a = g->frame;
+    Buf   all(&a, 4096);
     for (iz i = 0; i < g->logs.len; i++) {
-        text(g->logs[i]);
+        print(&all, g->logs[i]);
+        putbyte(&all, '\n');
     }
-    ImGui::EndChild();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%d lines, the latest", (int)g->logs.len);
+    copyallbutton(g, a, finish(&all), "log copy", "Copy the log's lines as text");
+    if (!g->logs.len) {
+        return;
+    }
+    if (!g->logdoc) {
+        g->logdoc = newdocview(&g->perm, g->os, g->vcache);
+    }
+    if (g->logshown != g->logn) {
+        docset(g->logdoc, mdcodeblock(&a, g->logs));
+        g->logshown = g->logn;
+    }
+    drawdoc(g, a, g->logdoc, "##log", "Log");
 }
 
 // The fonts' licenses, which their files ask to be shown.
@@ -13461,6 +17901,10 @@ static void drawhelp(Gui *g)
         g->helpdoc->section = g->helpsect;  // a link's, once laid out
         g->helpsect         = {};
     }
+    if (g->navhelp && !ImGui::IsWindowAppearing()) {
+        g->helpdoc->scrollto = g->navhelpy;  // Back or Forward (navapply)
+        g->navhelp           = 0;
+    }
 
     // The search: Ctrl+F (Cmd+F) to it while Help has the focus, as in
     // Settings; Escape or its X empties it, Enter takes the best hit
@@ -13477,6 +17921,7 @@ static void drawhelp(Gui *g)
                                          ImGuiInputTextFlags_EnterReturnsTrue|
                                          ImGuiInputTextFlags_EscapeClearsAll);
     itemnamed(g, "help search");
+    fieldmenu(g, a, g->helpfind);
     if (*g->helpfind) {
         ImVec2 mx = ImGui::GetItemRectMax();
         ImVec2 mn = ImGui::GetItemRectMin();
@@ -13548,6 +17993,7 @@ static void drawhelp(Gui *g)
                 if (ImGui::Selectable(cstr0(&a, t), i==cur)) {
                     pick = i;
                 }
+                axselected(g, i==cur);
                 itemnamed(g, concat(&a, "help topic ", t));
             }
         }
@@ -13556,6 +18002,7 @@ static void drawhelp(Gui *g)
     } else {
         ImVec2 at = ImGui::GetCursorScreenPos();
         ImGui::SetNextItemWidth(-1);
+        axnextname(g, "Topic");
         if (ImGui::BeginCombo("##topics", cstr0(&a, helptitle(cur)),
                               ImGuiComboFlags_HeightLarge)) {
             for (i32 i = 0; i < HELP_COUNT; i++) {
@@ -13563,14 +18010,18 @@ static void drawhelp(Gui *g)
                 if (ImGui::Selectable(cstr0(&a, t), i==cur)) {
                     pick = i;
                 }
+                axselected(g, i==cur);
                 itemnamed(g, concat(&a, "help topic ", t));
             }
             ImGui::EndCombo();
         }
         namedrect(g, "help topics", at, v2(at.x+w, at.y+ImGui::GetFrameHeight()));
     }
-    Str link = drawdoc(g, g->helpdoc, "##helppage");
+    Str link = drawdoc(g, a, g->helpdoc, "##helppage", "Help");
     itemnamed(g, "help text");
+    if (pick>=0 && pick!=cur) {
+        navjump(g);  // a topic picked from the list
+    }
     helppick(g, pick);
     if (hit >= 0) {
         // Its page, at its heading, or from the top for a page's opening;
@@ -13585,7 +18036,7 @@ static void drawhelp(Gui *g)
         scheddirty(&g->sched);
     }
     if (link.len) {
-        followlink(g, link);
+        followlink(g, a, link);
     }
 }
 
@@ -13644,16 +18095,32 @@ static char const *cmdkey(Gui *g, Arena *a, Str key)
     return cstr0(a, concat(a, g->mac ? Str("Cmd+") : Str("Ctrl+"), key));
 }
 
+// The Terminal's chord, Ctrl+` or with Shift, as the menus show it. It is
+// the key left of 1 by position (physical Ctrl on macOS too), named by
+// what that key types under the layout: Ctrl+^ on German, Ctrl+| on
+// Norwegian, and ` where the layout gives no character.
+static Str termkey(Gui *g, Arena *a, b32 shift)
+{
+    u32 cp = os_guikeycp(g->os, ImGuiKey_GraveAccent, 0);
+    cp     = !cp ? '`' : cp>='a' && cp<='z' ? cp - 0x20 : cp;
+    u8  buf[4];
+    Str key = {buf, utf8encode(buf, (i32)cp)};  // concat copies it
+    return concat(a, shift ? Str("Ctrl+Shift+") : Str("Ctrl+"), key);
+}
+
 // Whether a new session can start now.
 static b32 cannew(Gui *g)
 {
     return g->enginekind!=ENGINE_FAKE && g->engineok && !g->quitting;
 }
 
-static void newsession(Gui *g)
+// The new session dialog, for a session in group, if named: a "+"
+// under a group's heading.
+static void newsession(Gui *g, Str group)
 {
-    g->opennew = 1;
-    g->newerr  = {};
+    g->opennew  = 1;
+    g->newerr   = {};
+    g->newgroup = g->newgroup==group ? g->newgroup : clone(&g->perm, group);
 }
 
 // Why a session with no folder can't start straight away, here with
@@ -13671,10 +18138,10 @@ static Str newfreewhy(Gui *g)
 
 // A session with no folder, with the defaults and no dialog: its
 // prompt takes the focus once it's made, for its first message.
-static void newfree(Gui *g)
+static void newfree(Gui *g, Arena scratch)
 {
     if (!newfreewhy(g).len) {
-        guinew(g, g->main, {}, {}, {}, {}, 0, 1);
+        guinew(g, g->main, {}, {}, {}, defaultrole(g, &scratch, g->main), 0, 1);
     }
 }
 
@@ -13702,14 +18169,13 @@ static void palopen(Gui *g)
 // are now, and the settings and Help's sections the query finds, and
 // order them for the query. The pick stays on its item if keep, else goes to
 // the top.
-static void palbuild(Gui *g, b32 keep)
+static void palbuild(Gui *g, Arena scratch, b32 keep)
 {
     PalWin *p = &g->palw;
     if (!p->base) {
         p->mem  = newarena(os_reserve(g->os, (iz)1<<24));
         p->base = p->mem.beg;
     }
-    Arena scratch = g->frame;
     Str   pick    = {};
     if (keep && p->sel>=0 && p->sel<p->order.len) {
         pick = clone(&scratch, p->items[p->order[p->sel]].id);
@@ -13848,6 +18314,9 @@ static b32 palrow(Gui *g, Arena a, i32 i, b32 sel, i64 nowms)
     ImVec2 at = ImGui::GetCursorScreenPos();
     f32    w  = ImGui::GetContentRegionAvail().x;
     b32    hit = ImGui::Selectable("##r", sel, 0, v2(0, 2*lineh + 4*sc));
+    axitemtop(g, lineh + ImGui::GetStyle().ItemSpacing.y);  // as a session row
+    axname(g, it->title);
+    axselected(g, sel);
     ImGui::PopID();
     if (sel && p->follow) {
         ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);
@@ -13928,17 +18397,20 @@ static void palgo(Gui *g, i32 i)
         picklayoutnum(g, it->ref);
         break;
     case PAL_PANE:
+        navjump(g);
         setpane(g, it->ref, 1);
         break;
     case PAL_SETTING:
         // Its row, unless the configuration came again since (palbuild
         // then ran again too)
         if (it->ref<g->cfgrows.len && g->cfgrows[it->ref].key==it->title) {
+            navjump(g);
             setpane(g, PANE_SETTINGS, 1);
             cfggoto(g, &g->cfgrows[it->ref]);
         }
         break;
     case PAL_HELP:
+        navjump(g);
         helppick(g, it->ref);
         g->helpsect = it->arg.len ? clone(&g->perm, it->arg) : Str{};
         setpane(g, PANE_HELP, 1);
@@ -13956,7 +18428,7 @@ static void drawpalette(Gui *g)
         p->q[0]   = 0;
         p->sel    = 0;
         p->follow = 1;
-        palbuild(g, 0);
+        palbuild(g, g->frame, 0);
         ImGui::OpenPopup("##palette");
     }
     ImGuiViewport *vp = ImGui::GetMainViewport();
@@ -14025,8 +18497,10 @@ static void drawpalette(Gui *g)
                              ImGuiInputTextFlags_CallbackHistory |
                              ImGuiInputTextFlags_CallbackEdit, palcb, &cb);
     itemnamed(g, "palette query");
+    axname(g, "Go to");
+    fieldmenu(g, a, p->q);
     if (cb.edited) {
-        palbuild(g, 0);
+        palbuild(g, a, 0);
         p->follow = 1;
         n = (i32)p->order.len;
     }
@@ -14069,7 +18543,8 @@ static void drawpalette(Gui *g)
     }
     ImGui::TextDisabled("Enter to open, Esc to close");
 
-    // A click outside closes it, as Esc and Ctrl/Cmd+K do
+    // A click outside closes it, as Esc and Ctrl/Cmd+K do (a11y: not a
+    // control, and a tool closes it with Esc)
     b32 outside = !appearing && ImGui::IsMouseClicked(0) &&
                   !ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
                                           ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
@@ -14088,11 +18563,49 @@ static void drawpalette(Gui *g)
     ImGui::EndPopup();
 }
 
+// Whether Files has the focus, its own popups (a tab's menu, the text's)
+// and its children included, and no dialog is up.
+static b32 filesfocused(Gui *g)
+{
+    ImGuiWindow *nav = GImGui->NavWindow;
+    while (g->fileswindow && nav && nav!=g->fileswindow) {
+        nav = nav->ParentWindow;
+    }
+    return !ImGui::GetTopMostPopupModal() && g->fileswindow && nav;
+}
+
+// The text keys that may zoom (zoomkey), or type ? for Help on macOS,
+// which the backends name by their US position, all but digits,
+// letters, Space and `.
+static ImGuiKey const zoomkeys[] = {
+    ImGuiKey_Minus, ImGuiKey_Equal, ImGuiKey_LeftBracket, ImGuiKey_RightBracket,
+    ImGuiKey_Semicolon, ImGuiKey_Apostrophe, ImGuiKey_Backslash, ImGuiKey_Comma,
+    ImGuiKey_Period, ImGuiKey_Slash, ImGuiKey_Oem102,
+    ImGuiKey_0, ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4,
+    ImGuiKey_5, ImGuiKey_6, ImGuiKey_7, ImGuiKey_8, ImGuiKey_9,
+};
+
+// Whether a Ctrl (Cmd) chord's text key zooms, by the character it types
+// under the layout, not by its position: + or = zooms in (1), - out (-1),
+// else 0. So Ctrl++ is Ctrl+Shift+= on US, Ctrl++ on German and Nordic
+// layouts, where - is where US has /, and = is Shift+0. Not the key left
+// of 1, Ctrl+`'s by position, and not an unshifted digit, Ctrl+1 to
+// Ctrl+9's (AZERTY's - is on 6).
+static i32 zoomkey(Gui *g, ImGuiKey k, b32 shift)
+{
+    if (k==ImGuiKey_GraveAccent || (!shift && k>=ImGuiKey_0 && k<=ImGuiKey_9)) {
+        return 0;
+    }
+    u32 cp = os_guikeycp(g->os, k, shift);
+    return cp=='+' || cp=='=' ? 1 : cp=='-' ? -1 : 0;
+}
+
 // The menus' shortcuts, wherever the focus is (a global route, which a
 // focused field's own use of a key goes ahead of): a new session, zoom
-// by key or by Ctrl+wheel (Cmd on macOS), find and the session's
-// folding toggles, Settings, the palette, up to a parent, and quitting on Linux, where
-// no system shortcut does (macOS has Cmd+Q, Windows Alt+F4). While the
+// by key or by Ctrl+wheel (Cmd on macOS), find (the Files find while
+// Files has the focus) and the session's folding toggles, Settings, Help, the
+// palette, up to a parent, and quitting on Linux, where no system
+// shortcut does (macOS has Cmd+Q, Windows Alt+F4). While the
 // terminal holds the keyboard, which culls global routes, the ones it
 // leaves the app (termkept) route over it; the rest are its.
 static void menukeys(Gui *g)
@@ -14108,27 +18621,87 @@ static void menukeys(Gui *g)
         newsession(g);
     }
     if (ImGui::Shortcut(ctrl|ImGuiMod_Shift|ImGuiKey_N, keep)) {
-        newfree(g);
+        newfree(g, g->frame);
     }
-    if (ImGui::Shortcut(ctrl|ImGuiKey_Equal, keep) ||
-            ImGui::Shortcut(ctrl|ImGuiMod_Shift|ImGuiKey_Equal, keep) ||
-            ImGui::Shortcut(ctrl|ImGuiKey_KeypadAdd, keep)) {
-        zoomby(g, 1);
+    // Zoom by the character typed (zoomkey). Both Shift chords route each
+    // frame, since a route holds from the frame after it is asked for.
+    i32 zoom = 0;
+    zoom = ImGui::Shortcut(ctrl|ImGuiKey_KeypadAdd, keep)      ?  1 : zoom;
+    zoom = ImGui::Shortcut(ctrl|ImGuiKey_KeypadSubtract, keep) ? -1 : zoom;
+    for (iz i = 0; i < countof(zoomkeys); i++) {
+        for (i32 shift = 0; shift < 2; shift++) {
+            ImGuiKey k   = zoomkeys[i];
+            i32      dir = zoomkey(g, k, shift);
+            ImGuiKeyChord mods = ctrl | (shift ? (ImGuiKeyChord)ImGuiMod_Shift : 0);
+            if (dir && ImGui::Shortcut(mods|k, keep)) {
+                zoom = dir;
+            }
+        }
     }
-    if (ImGui::Shortcut(ctrl|ImGuiKey_Minus, keep) ||
-            ImGui::Shortcut(ctrl|ImGuiKey_KeypadSubtract, keep)) {
-        zoomby(g, -1);
+    if (zoom) {
+        zoomby(g, zoom);
     }
     if (ImGui::Shortcut(ctrl|ImGuiKey_0, keep) ||
             ImGui::Shortcut(ctrl|ImGuiKey_Keypad0, keep)) {
         setzoom(g, 1);
     }
-    // Find, and the session's toggles of its tool output and reasoning
-    if (g->sess && ImGui::Shortcut(ctrl|ImGuiKey_F, glob)) {
-        gui_find_open(g);
+    // Find, in the file Files shows while it has the focus, else in the
+    // transcript; and the session's toggles of its tool output and
+    // reasoning
+    if (ImGui::Shortcut(ctrl|ImGuiKey_F, glob)) {
+        if (filesfocused(g)) {
+            filefindopen(g);
+        } else if (g->sess) {
+            gui_find_open(g);
+        }
     }
     if (ImGui::Shortcut(ctrl|ImGuiKey_Comma, glob)) {
         opensettings(g);
+    }
+    // Help: F1, and on macOS Cmd+?, by the character typed, as macOS
+    // apps open theirs. Not from the terminal, whose F1 is its program's.
+    b32 help = ImGui::Shortcut(ImGuiKey_F1, glob);
+    for (iz i = 0; g->mac && i < countof(zoomkeys); i++) {
+        ImGuiKey k = zoomkeys[i];
+        if (os_guikeycp(g->os, k, 1)=='?' && ImGui::Shortcut(ctrl|ImGuiMod_Shift|k, glob)) {
+            help = 1;
+        }
+    }
+    if (help) {
+        navjump(g);
+        setpane(g, PANE_HELP, 1);
+    }
+    // Open file, never over another dialog; unavailable, saying why
+    if (ImGui::Shortcut(ctrl|ImGuiKey_O, glob) && !ImGui::GetTopMostPopupModal()) {
+        Str why = fileaskwhy(g);
+        if (why.len && g->sess) {
+            setnote(g, g->sess, why, 0);
+        } else {
+            fileaskopen(g, g->frame);
+        }
+    }
+    // Close the front file tab while Files has the focus, its own popups
+    // (a tab's menu) included, and no dialog is up. On macOS, Cmd+W
+    // otherwise closes the window, as the Window menu's Close did: that
+    // item now posts it here (gui_sdl.cpp), and other windows' Close is
+    // its own. Elsewhere a focused terminal keeps Ctrl+W, the shell's
+    #if defined(__APPLE__)
+    ImGuiInputFlags wflags = keep;
+    #else
+    ImGuiInputFlags wflags = glob;
+    #endif
+    b32 closekey = ImGui::Shortcut(ctrl|ImGuiKey_W, wflags) || g->closekey;
+    g->closekey = 0;
+    if (closekey) {
+        if (filesfocused(g)) {
+            fileclosefront(g);
+        } else {
+            #if defined(__APPLE__)
+            GuiEvent e = {};
+            e.kind = GEV_CLOSE;
+            os_guiinject(g->os, &e);
+            #endif
+        }
     }
     // The palette: again to close it, and never over another dialog
     if (ImGui::Shortcut(ctrl|ImGuiKey_K, glob)) {
@@ -14148,6 +18721,46 @@ static void menukeys(Gui *g)
         goup(g, g->sess);
     }
     #endif
+    // Back and forward through jumps (navgui.cpp), never over a dialog
+    // or popup: the mouse's side buttons and the keyboard's browser keys,
+    // which never reach the shell; on macOS Cmd+[ and Cmd+], by the
+    // character typed, as zoom goes (holding Cmd releases the terminal's
+    // keyboard), asked each frame; elsewhere Alt+Left and Alt+Right,
+    // from a field too, but not from the terminal, whose they are.
+    // a11y: View > Back and View > Forward do as the side buttons do.
+    i32 nav = -1;
+    nav = ImGui::IsMouseClicked(3) ? (i32)NAV_BACK : nav;
+    nav = ImGui::IsMouseClicked(4) ? (i32)NAV_FWD : nav;
+    nav = ImGui::IsKeyPressed(ImGuiKey_AppBack, false) ? (i32)NAV_BACK : nav;
+    nav = ImGui::IsKeyPressed(ImGuiKey_AppForward, false) ? (i32)NAV_FWD : nav;
+    #if defined(__APPLE__)
+    for (iz i = 0; i < countof(zoomkeys); i++) {
+        ImGuiKey k  = zoomkeys[i];
+        u32      cp = os_guikeycp(g->os, k, 0);
+        if ((cp=='[' || cp==']') && ImGui::Shortcut(ctrl|k, glob)) {
+            nav = cp=='[' ? (i32)NAV_BACK : (i32)NAV_FWD;
+        }
+    }
+    #else
+    if (!c.ActiveId || c.ActiveId!=g->termid) {
+        ImGuiIO &kio = ImGui::GetIO();
+        if (kio.KeyAlt && !kio.KeyCtrl && !kio.KeyShift && !kio.KeySuper) {
+            // Not also ImGui's keyboard nav in the pane being left
+            ImGuiID id = ImGui::GetID("##navkeys");
+            ImGui::SetKeyOwner(ImGuiKey_LeftArrow, id);
+            ImGui::SetKeyOwner(ImGuiKey_RightArrow, id);
+        }
+        b32 back = ImGui::IsKeyChordPressed(ImGuiMod_Alt|ImGuiKey_LeftArrow);
+        b32 fwd  = ImGui::IsKeyChordPressed(ImGuiMod_Alt|ImGuiKey_RightArrow);
+        nav = back ? (i32)NAV_BACK : fwd ? (i32)NAV_FWD : nav;
+    }
+    #endif
+    if (nav>=0 && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)) {
+        b32 field = c.ActiveId && c.ActiveId==c.InputTextState.ID;
+        if (navgo(g, nav) && field) {
+            ImGui::ClearActiveID();  // a field takes no arrow key too
+        }
+    }
     if (ImGui::Shortcut(ctrl|ImGuiMod_Shift|ImGuiKey_S, keep)) {
         setsessionshell(g, 0, !sessionshell(g));
     }
@@ -14165,7 +18778,7 @@ static void menukeys(Gui *g)
     }
     #if !defined(_WIN32) && !defined(__APPLE__)
     if (ImGui::Shortcut(ctrl|ImGuiKey_Q, glob)) {
-        gui_close(g);
+        gui_close(g, g->frame);
     }
     #endif
 
@@ -14277,7 +18890,7 @@ static char const *dockguests[] = {"Output", "Screenshot"};
 // at pos: its tree, each pane's home in it, shown or not, and each
 // leaf's front tab. The panes it does not place float, at its place
 // for them if it has one, as they are next drawn (beginpane). On a
-// first run, Help and those of Settings and Hosts shown float in front
+// first run, Help and Settings (Hosts) if shown float in front
 // instead, centered, Help selected.
 static void applylayout(Gui *g, ImGuiID id, ImVec2 pos, ImVec2 size)
 {
@@ -14298,9 +18911,13 @@ static void applylayout(Gui *g, ImGuiID id, ImVec2 pos, ImVec2 size)
         shown |= g->panes[i] ? 1u<<i : 0;
     }
     // A terminal shown gets its home under the prompt; hidden, it floats
-    // until shown (dockwindows), so that its room stays the prompt's
-    g->termhome = !g->panes[PANE_TERMINAL] || !dockaddterm(l);
-    g->termhome = g->termhome && !(dockplaced(l)>>PANE_TERMINAL & 1);
+    // until shown (dockwindows), so that its room stays the prompt's.
+    // Files, which takes no room of its own, is a tab beside Plan's.
+    b32 term  = !g->panes[PANE_TERMINAL] || !dockaddterm(l);
+    b32 files = !dockaddfiles(l);
+    g->homeless  = 0;
+    g->homeless |= term && !(dockplaced(l)>>PANE_TERMINAL & 1) ? 1u<<PANE_TERMINAL : 0;
+    g->homeless |= files && !(dockplaced(l)>>PANE_FILES & 1) ? 1u<<PANE_FILES : 0;
     i32     at     = 0;
     ImGuiID center = id;
     applypart(l, &at, id, shown, &center, g->scale);
@@ -14517,14 +19134,14 @@ static char const *layoutkey(Gui *g, Arena *a, i32 n)
     return cmdkey(g, a, Str{(u8 *)d, 1});
 }
 
-static void drawlayoutmenu(Gui *g)
+static void drawlayoutmenu(Gui *g, Arena scratch)
 {
     b32 menu = ImGui::BeginMenu("Layout");
     itemnamed(g, "menu Layout");
     if (!menu) {
         return;
     }
-    Arena a = g->frame;
+    Arena a = scratch;
     for (i32 i = 0; i < PRESET_COUNT; i++) {
         b32 pick = ImGui::MenuItem(presetnames[i].cdata, layoutkey(g, &a, i));
         itemnamed(g, concat(&a, "layout ", presetnames[i]));
@@ -14594,7 +19211,9 @@ static void drawlayoutdialogs(Gui *g)
         ImGui::SetNextItemWidth(-1);
         b32 enter = ImGui::InputTextWithHint("##layoutname", "Name", g->layoutbuf, FIELD_MAX,
                                              ImGuiInputTextFlags_EnterReturnsTrue);
+        axname(g, "Layout name");
         itemnamed(g, "layout name");
+        fieldmenu(g, a, g->layoutbuf);
         Str name = trim({(u8 *)g->layoutbuf, (iz)__builtin_strlen(g->layoutbuf)});
         Str why  = docknamewhy(name);
         b32 dup  = 0;
@@ -14693,13 +19312,21 @@ static void drawmenubar(Gui *g)
         if (menutip(g, &a, "New session, no folder", newfreewhy(g),
                     "Start a session with no working folder, with the default "
                     "model, and type its prompt", cmdkey(g, &a, "Shift+N"))) {
-            newfree(g);
+            newfree(g, a);
         }
         Str iwhy = !cannew(g) ? Str("No engine") : importwhy(g, g->main);
         if (menuitem(g, a, "Import session...", iwhy)) {
-            importstart(g, 0);
+            importstart(g, a, 0);
         }
         itemtip("A session from its raw log, exported here or elsewhere");
+        GuiHost *fah = fileaskhost(g);
+        Str      fat = concat(&a, concat(&a, "Show a file on ",
+                                         filehostname(g, &a, fah ? fah->uid : 0)),
+                          " in the Files pane, with :N after its path for a line");
+        if (menutip(g, &a, "Open file...", fileaskwhy(g), fat, cmdkey(g, &a, "O"))) {
+            fileaskopen(g, a);
+        }
+        itemnamed(g, "menu open file");
         if (menutip(g, &a, "Empty Trash...", emptywhy(g),
                     "Remove every session in the Trash for good now, once you confirm")) {
             askempty(g);
@@ -14730,7 +19357,7 @@ static void drawmenubar(Gui *g)
             ImGui::MenuItem("Move to Trash");
             ImGui::Separator();
             ImGui::MenuItem("Open in external terminal");
-            ImGui::MenuItem("New terminal tab", "Ctrl+Shift+`");
+            ImGui::MenuItem("New terminal tab", cstr0(&a, termkey(g, &a, 1)));
             ImGui::MenuItem("Close");
             ImGui::EndDisabled();
         }
@@ -14748,20 +19375,23 @@ static void drawmenubar(Gui *g)
         char const *quit = "Ctrl+Q";
         #endif
         if (ImGui::MenuItem("Quit", quit)) {
-            gui_close(g);
+            gui_close(g, a);
         }
         ImGui::EndMenu();
     }
 
-    // The transcript's selection, as its own context menu has it
-    if (ImGui::BeginMenu("Edit")) {
+    // The transcript's selection, as its own context menu has it, and
+    // the finds
+    menu = ImGui::BeginMenu("Edit");
+    itemnamed(g, "menu Edit");
+    if (menu) {
         View *v   = g->view;
         b32   any = !selempty(&v->sel);
         if (ImGui::MenuItem("Copy", cmdkey(g, &a, "C"), false, any)) {
-            copyout(g, v, COPY_TEXT);
+            copyout(g, a, v, COPY_TEXT);
         }
         if (ImGui::MenuItem("Copy as Markdown", cmdkey(g, &a, "Shift+C"), false, any)) {
-            copyout(g, v, COPY_MARKDOWN);
+            copyout(g, a, v, COPY_MARKDOWN);
         }
         if (ImGui::MenuItem("Select all", cmdkey(g, &a, "A"), false, v->msgs.len>0)) {
             selall(v);
@@ -14770,20 +19400,51 @@ static void drawmenubar(Gui *g)
         if (ImGui::MenuItem("Find...", cmdkey(g, &a, "F"), false, g->sess!=0)) {
             gui_find_open(g);
         }
+        char const *fkey = cmdkey(g, &a, "F");
+        Str         ftip = concat(&a, "Find in the file the Files pane shows (",
+                                  Str{(u8 *)fkey, (iz)__builtin_strlen(fkey)});
+        ftip = concat(&a, ftip, " while it has the focus)");
+        if (menutip(g, &a, "Find in file...", filefindwhy(g), ftip)) {
+            filefindopen(g);
+        }
+        if (menutip(g, &a, "Go to line...", filefindwhy(g),
+                    "Go to a line of the file the Files pane shows (Ctrl+G while it has "
+                    "the focus)", "Ctrl+G")) {
+            filelineopen(g);
+        }
         ImGui::EndMenu();
     }
 
     menu = ImGui::BeginMenu("View");
     itemrect(g, RECT_MENU);
     if (menu) {
-        Arena k = a;  // let go before drawlayoutmenu takes the frame's arena
+        Arena k = a;
         if (ImGui::MenuItem("Go to...", cmdkey(g, &k, "K"))) {
             palopen(g);
         }
         itemtip("Find a session by its title, folder or group, or a layout, pane, setting or Help topic");
+        // Back and forward through jumps (navgui.cpp), as the mouse's
+        // side buttons go
+        #if defined(__APPLE__)
+        char const *backkey = cmdkey(g, &k, "[");
+        char const *fwdkey  = cmdkey(g, &k, "]");
+        #else
+        char const *backkey = "Alt+Left";
+        char const *fwdkey  = "Alt+Right";
+        #endif
+        NavSpot *to  = navwhereto(g, NAV_BACK);
+        Str      tip = to ? concat(&k, "Back to ", navname(g, &k, to)) : Str{};
+        if (menutip(g, &k, "Back", to ? Str{} : Str("Nothing to go back to"), tip, backkey)) {
+            navgo(g, NAV_BACK);
+        }
+        to  = navwhereto(g, NAV_FWD);
+        tip = to ? concat(&k, "Forward to ", navname(g, &k, to)) : Str{};
+        if (menutip(g, &k, "Forward", to ? Str{} : Str("Nothing to go forward to"), tip, fwdkey)) {
+            navgo(g, NAV_FWD);
+        }
         ImGui::Separator();
         // Layouts first, the quickest to reach, then the panes
-        drawlayoutmenu(g);
+        drawlayoutmenu(g, k);
         ImGui::Separator();
         for (i32 i = 0; i < PANE_COUNT; i++) {
             if (!paneoffered(i)) {
@@ -14794,6 +19455,9 @@ static void drawmenubar(Gui *g)
             bool        on  = g->panes[i];
             char const *key = i==PANE_SETTINGS ? cmdkey(g, &a, ",") : 0;
             if (ImGui::MenuItem(panenames[i], key, &on)) {
+                if (on) {
+                    navjump(g);
+                }
                 setpane(g, i, on);
             }
             itemrect(g, RECT_PANE0+i);
@@ -14833,15 +19497,35 @@ static void drawmenubar(Gui *g)
         }
         ImGui::Separator();
         if (ImGui::BeginMenu("Theme")) {
-            static char const *labels[] = {"System", "Dark", "Light", "Gruvbox"};
+            // The built-in themes, then the configuration's, by name
+            static char const *labels[] = {"System", "Dark", "Light"};
             static_assert(countof(labels) == THEME_COUNT);
+            Str pick = {};
             for (i32 i = 0; i < THEME_COUNT; i++) {
-                if (ImGui::MenuItem(labels[i], 0, g->themeset==i) && g->themeset!=i) {
-                    // As the settings window picks it: at once, then kept
-                    settheme(g, i);
-                    if (g->enginekind!=ENGINE_FAKE && engineup(g)) {
-                        guiconfigset(g, "ui", "", "theme", themenames[i]);
-                    }
+                b32 on = !g->themehas && g->themeset==i;
+                if (ImGui::MenuItem(labels[i], 0, on) && !on) {
+                    pick = themenames[i];
+                }
+            }
+            b32 sep = 0;
+            for (iz i = 0; i < g->cfgheads.len; i++) {
+                CfgHead *h = &g->cfgheads[i];
+                if (!themehead(g, i)) {
+                    continue;
+                } else if (!sep) {
+                    ImGui::Separator();
+                    sep = 1;
+                }
+                b32 on = g->themehas && g->themename==h->name;
+                if (ImGui::MenuItem(cstr0(&a, h->name), 0, on) && !on) {
+                    pick = clone(&a, h->name);
+                }
+            }
+            if (pick.len) {
+                // As the settings window picks it: at once, then kept
+                settheme(g, pick);
+                if (g->enginekind!=ENGINE_FAKE && engineup(g)) {
+                    guiconfigset(g, "ui", "", "theme", pick);
                 }
             }
             ImGui::EndMenu();
@@ -14860,9 +19544,10 @@ static void drawmenubar(Gui *g)
     menu = ImGui::BeginMenu("Help");
     itemnamed(g, "menu Help");
     if (menu) {
-        b32 help = ImGui::MenuItem("Help");
+        b32 help = ImGui::MenuItem("Help", g->mac ? "Cmd+?" : "F1");
         itemnamed(g, "open Help");
         if (help) {
+            navjump(g);
             setpane(g, PANE_HELP, 1);
         }
         if (ImGui::MenuItem("About Prospero")) {
@@ -14930,6 +19615,7 @@ static void drawdialogs(Gui *g)
         ImGui::BulletText("FreeType: Copyright 1996 The FreeType Project (FTL)");
         ImGui::BulletText("MD4C: Copyright 2016 Martin Mitas (MIT)");
         ImGui::BulletText("Wuffs: Copyright 2017 The Wuffs Authors (Apache 2.0 or MIT)");
+        ImGui::BulletText("gemma4.c: Copyright 2026 Qmog AI (MIT)");
         #ifndef _WIN32
         ImGui::BulletText("SDL: Copyright 1997 Sam Lantinga (zlib)");
         ImGui::BulletText("cpp-httplib: Copyright 2017 Yuji Hirose (MIT)");
@@ -14950,6 +19636,68 @@ static void drawdialogs(Gui *g)
     drawlayoutdialogs(g);
 }
 
+// Panes whose tabs show what changed behind another tab (#122): a dot
+// in place of the close button, as ImGui marks a document unsaved, until
+// the pane is in front. What counts is what the pane is there to tell
+// of: messages, todo lists, jobs begun and ended, plans written. Not a
+// job's output, nor text streaming into a message already there.
+static b32 panetracked(i32 pane)
+{
+    return pane==PANE_TRANSCRIPT || pane==PANE_TODO || pane==PANE_PLAN ||
+           pane==PANE_JOBS;
+}
+
+// What pane shows of view v, as a signature, never 0.
+static u64 panesig(View *v, i32 pane)
+{
+    Hash64 h = {(u64)pane};
+    switch (pane) {
+    case PANE_TRANSCRIPT:
+        hashword(&h, (u64)v->msgs.len);
+        break;
+    case PANE_TODO:
+        for (iz i = 0; i < v->todos.len; i++) {
+            hashword(&h, (u64)v->todos[i].status);
+            hashbytes(&h, v->todos[i].content.data, v->todos[i].content.len);
+        }
+        hashword(&h, (u64)v->todos.len);
+        break;
+    case PANE_PLAN:
+        hashword(&h, (u64)v->planwrites);
+        break;
+    case PANE_JOBS:
+        for (iz i = 0; i < v->jobs.len; i++) {
+            hashword(&h, (u64)v->jobs[i].n);
+            hashword(&h, (u64)v->jobs[i].status);
+        }
+        hashword(&h, (u64)v->jobs.len);
+        break;
+    }
+    return hashfinal(&h) | 1;
+}
+
+// Whether pane, about to be drawn, changed since it was last drawn for
+// the session shown. What its view had as it was first shown here, or
+// replays as it opens, up to the record the open's reply named
+// (histseq), is no news: it sets what was seen. Another session's
+// changes wait for it to be shown, then mark. Its signature goes to sig
+// (0: not tracked), what is seen once it is drawn.
+static b32 paneunread(Gui *g, i32 pane, u64 *sig)
+{
+    GuiSession *s = g->sess;
+    View       *v = s ? s->view : 0;
+    *sig = 0;
+    if (!panetracked(pane) || !v || s->gone) {
+        return 0;
+    }
+    *sig = panesig(v, pane);
+    b32 history = s->openid || (s->histseq && v->lastseq<s->histseq);
+    if (history || !s->paneseen[pane]) {
+        s->paneseen[pane] = *sig;
+    }
+    return *sig != s->paneseen[pane];
+}
+
 // Begin a pane shown: its tab's close button hides it, until the View
 // menu shows it again. Returns whether its contents are visible. End
 // it with ImGui::End.
@@ -14957,6 +19705,46 @@ static b32 beginpane(Gui *g, i32 pane)
 {
     if (g->panefocus == pane+1) {
         g->panefocus = 0;
+        ImGui::SetNextWindowFocus();
+        // Its tab in front outright, as setpane says: a node selects the
+        // focused window's tab, but the focus may move on at once, as to
+        // the prompt from the Transcript behind Settings in its node
+        ImGuiWindow *w = ImGui::FindWindowByName(panenames[pane]);
+        if (w && w->DockNode && w->DockNode->TabBar) {
+            w->DockNode->TabBar->NextSelectedTabId = w->TabId;
+        }
+    }
+    if (pane==PANE_SETTINGS && g->settingswide) {
+        // Asked for whole (setpane): floated as the first run floats
+        // Help, if its place, the dock node it shows in or the size it
+        // floats at, is too narrow for its list beside its page, or it
+        // has none yet; else left where it is
+        g->settingswide = 0;
+        ImGuiWindow   *w    = ImGui::FindWindowByName(panenames[pane]);
+        f32            sc   = g->scale;
+        f32            need = (CFG_TWOPANE+40)*sc;
+        ImGuiDockNode *n    = w && w->DockId ? ImGui::DockBuilderGetNode(w->DockId) : 0;
+        f32            wide = !w ? 0 : w->DockId ? (n ? n->Size.x : 0) : w->Size.x;
+        if (wide < need) {
+            ImGuiViewport *vp = ImGui::GetMainViewport();
+            ImVec2 fs = v2(vp->WorkSize.x*0.6f, vp->WorkSize.y*0.7f);
+            fs.x = fs.x<(CFG_TWOPANE+40)*sc ? (CFG_TWOPANE+40)*sc : fs.x;
+            fs.x = fs.x<1100*sc ? fs.x : 1100*sc;
+            fs.x = fs.x<vp->WorkSize.x ? fs.x : vp->WorkSize.x;
+            fs.y = fs.y<800*sc ? fs.y : 800*sc;
+            ImGui::SetNextWindowDockID(0, ImGuiCond_Always);
+            ImGui::SetNextWindowSize(fs, ImGuiCond_Always);
+            ImGui::SetNextWindowPos(vp->GetWorkCenter(), ImGuiCond_Always, v2(0.5f, 0.5f));
+        }
+        ImGui::SetNextWindowFocus();
+    }
+    if (g->dockpane == pane+1) {
+        // The checklist's docking of a pane beside another (OP_DOCKWITH)
+        g->dockpane    = 0;
+        ImGuiWindow *w = ImGui::FindWindowByName(panenames[g->dockwith]);
+        if (w && w->DockId) {
+            ImGui::SetNextWindowDockID(w->DockId, ImGuiCond_Always);
+        }
         ImGui::SetNextWindowFocus();
     }
     if (g->floatpane == pane+1) {
@@ -14995,11 +19783,53 @@ static b32 beginpane(Gui *g, i32 pane)
     if ((g->restored && ImGui::GetFrameCount()<=1) || g->layoutquiet) {
         flags |= ImGuiWindowFlags_NoFocusOnAppearing;
     }
+    // Its tab's dot, unless it is in front: the tab its dock node selected
+    // this frame, already (DockSpace runs before any pane begins), or a
+    // floating pane shown last frame. Unread is reckoned before the pane
+    // is drawn and so seen, and would mark the front tab for a frame.
+    // A pane left alone in a floating node keeps the node but no host: it
+    // draws as a plain window, with its own title bar, so not docked.
+    u64            sig    = 0;
+    b32            unread = paneunread(g, pane, &sig);
+    ImGuiWindow   *tab    = ImGui::FindWindowByName(panenames[pane]);
+    ImGuiDockNode *node   = tab ? tab->DockNode : 0;
+    b32            docked = node && node->HostWindow;
+    ImGuiTabBar   *bar    = docked ? node->TabBar : 0;
+    b32            front  = docked
+                          ? !bar || bar->VisibleTabId==tab->TabId
+                          : g->panedrawn[pane] >= g->total.frames-1;
+    b32            dot    = unread && !front;
+    if (dot) {
+        flags |= ImGuiWindowFlags_UnsavedDocument;
+    }
+    // A docked pane's tab was drawn already, by DockSpace, from the flags
+    // it had last frame: a dot come or gone shows only the frame after,
+    // and a new dot one frame later still (ImGui holds back a tab just
+    // unsaved). Ask for those frames, lest nothing else does and the
+    // screen keep the old tab (a stale probe frame on the Mac's drive
+    // checklist).
+    if (docked) {
+        ImGuiWindowFlags was = tab->Flags;
+        ImGuiWindowFlags pre = tab->FlagsPreviousFrame;
+        b32 change = !(was & ImGuiWindowFlags_UnsavedDocument) != !dot;
+        b32 held   = (was ^ pre) & ImGuiWindowFlags_UnsavedDocument;
+        if (change || held) {
+            scheddirty(&g->sched);
+        }
+    }
     bool open = 1;
     b32  vis  = ImGui::Begin(panenames[pane], &open, flags);
     if (!open) {
         setpane(g, pane, 0);
     }
+    if (vis && sig) {
+        g->sess->paneseen[pane] = sig;  // seen now
+    }
+    if (vis && pane==PANE_TRANSCRIPT) {
+        sessseen(g, g->sess);
+    }
+    g->paneunread &= ~(1u << pane);
+    g->paneunread |= (u32)(unread && !vis) << pane;
     // What is drawn now is this pane's, which a deployment begun from it
     // notes (deploystart); and it was shown this frame (drawhosttoast)
     g->inpane = pane + 1;
@@ -15009,13 +19839,81 @@ static b32 beginpane(Gui *g, i32 pane)
     return vis;
 }
 
+// A pane shown with no home in the dock space, the Terminal or Files:
+// its first showing, or after a layout left it none (homeless). The
+// layout as it is, with the pane given its home (dockaddterm,
+// dockaddfiles), is applied the next frame.
+static void panehome(Gui *g, i32 pane)
+{
+    char const *name  = panenames[pane];
+    b32         known = saveddock(name) || ImGui::FindWindowByName(name) ||
+                        ImGui::FindWindowSettingsByID(ImHashStr(name));
+    b32         left  = g->homeless>>pane & 1;
+    if ((!left && known) || g->layoutpending || g->layoutnow) {
+        return;
+    }
+    g->homeless &= ~(1u << pane);
+    b32        ok = 0;
+    DockLayout l  = capturelayout(g, &ok);
+    if (left) {
+        // Floating only as its node went with the layout, where a pane
+        // floated by hand would have kept it
+        l.floats &= ~(1u << pane);
+    }
+    b32 added = pane==PANE_TERMINAL ? dockaddterm(&l) : dockaddfiles(&l);
+    if (ok && added) {
+        l.name = g->layout.name;
+        l.keep = ~(u32)0;
+        picklayout(g, &l);
+        g->panefocus = pane + 1;
+    }
+}
+
+// For a while after the zoom changes: what it is now and how to go
+// back, over the top of the window, so that a zoom by a stray key is
+// seen and undone (#67). It takes no input.
+enum : i64 { ZOOMHINT_LIFE = 2500*1000 };  // µs
+static void drawzoomhint(Gui *g)
+{
+    if (!g->zoomat || g->sched.now-g->zoomat >= ZOOMHINT_LIFE) {
+        return;
+    }
+    schedat(&g->sched, g->zoomat + ZOOMHINT_LIFE, DUE_CLOCK);
+    Arena a = g->frame;
+    Buf   b(&a, 64);
+    print(&b, "Zoom ");
+    print(&b, (i64)(g->zoom*100 + 0.5f));
+    putbyte(&b, '%');
+    if (g->zoom != 1) {
+        print(&b, " \xc2\xb7 ");
+        print(&b, g->mac ? Str("Cmd+0") : Str("Ctrl+0"));
+        print(&b, " for actual size");
+    }
+    Str             s   = finish(&b);
+    f32             sc  = g->scale;
+    ImGuiViewportP *vp  = (ImGuiViewportP *)ImGui::GetMainViewport();
+    ImRect          wr  = vp->GetWorkRect();
+    ImVec2          ts  = ImGui::CalcTextSize(s.cdata, s.cdata+s.len);
+    ImVec2          pad = v2(12*sc, 6*sc);
+    ImVec2          p0  = v2(wr.Min.x + (wr.GetWidth() - ts.x)/2 - pad.x, wr.Min.y + 48*sc);
+    ImVec2          p1  = v2(p0.x + ts.x + 2*pad.x, p0.y + ts.y + 2*pad.y);
+    ImDrawList     *dl  = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(p0, p1, g->pal->tabbaron, 6*sc);
+    dl->AddRect(p0, p1, g->pal->border, 6*sc, 1*sc);
+    dl->AddText(v2(p0.x + pad.x, p0.y + pad.y), g->pal->paneltext, s.cdata, s.cdata+s.len);
+    namedrect(g, "zoom hint", p0, p1);
+}
+
 static void dockwindows(Gui *g)
 {
     termsweep(g);
+    filesweep(g);
+    navtrack(g);
     termhotkeys(g);
     menukeys(g);
     termgrab(g);
     drawmenubar(g);
+    drawzoomhint(g);
     ImGuiViewportP *vp   = (ImGuiViewportP *)ImGui::GetMainViewport();
     ImRect          work = vp->GetBuildWorkRect();
 
@@ -15088,13 +19986,17 @@ static void dockwindows(Gui *g)
     drawdialogs(g);
     ImGui::End();
 
+    g->paneunread = 0;  // as each pane is drawn
     b32 *show = g->panes;
     if (show[PANE_SESSIONS]) {
         if (beginpane(g, PANE_SESSIONS)) {
-            escapecancel(g);
+            // Not Esc: the shown session's turn is not the rows' business
             backgroundkey(g);
             drawsessions(g);
-            drawtrashtoast(g, PANE_SESSIONS, drawhosttoast(g, PANE_SESSIONS));
+            // Toasts above the selection's bar, while it shows
+            ImVec4 pr  = g->pickrect;
+            f32    bar = pr.w>pr.y ? ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - pr.y : 0;
+            drawtrashtoast(g, PANE_SESSIONS, bar + drawhosttoast(g, PANE_SESSIONS, bar));
         }
         ImGui::End();
     }
@@ -15147,10 +20049,13 @@ static void dockwindows(Gui *g)
         if (g->helpfocus && !--g->helpfocus) {
             ImGui::SetNextWindowFocus();
         }
-        // A floating node of Help alone keeps its tab bar, and with it
-        // the node, rather than leaving Help a loose window
+        // The first run's pane, of Help alone, keeps its tab bar, and
+        // with it the node that stays centered, rather than leaving Help
+        // a loose window. Once that pane is moved (at the drag's end),
+        // Help floats as any other pane does, a loose window alone (#73).
+        g->helptabbar = g->firstpane || (g->helptabbar && ImGui::IsMouseDown(0));
         ImGuiWindowClass wc;
-        wc.DockingAlwaysTabBar = 1;
+        wc.DockingAlwaysTabBar = g->helptabbar;
         ImGui::SetNextWindowClass(&wc);
         if (beginpane(g, PANE_HELP)) {
             drawhelp(g);
@@ -15174,6 +20079,20 @@ static void dockwindows(Gui *g)
     if (show[PANE_SETTINGS]) {
         if (beginpane(g, PANE_SETTINGS)) {
             drawsettings(g);
+        }
+        ImGui::End();
+    }
+    g->permsshown = 0;
+    if (show[PANE_PERMISSIONS]) {
+        // A layout saved before it lacks it: beside Changes, or Plan
+        near = saveddock("Changes");
+        near = near ? near : saveddock("Plan");
+        if (near) {
+            ImGui::SetNextWindowDockID(near, ImGuiCond_FirstUseEver);
+        }
+        g->permsshown = beginpane(g, PANE_PERMISSIONS);
+        if (g->permsshown) {
+            drawperms(g);
         }
         ImGui::End();
     }
@@ -15244,25 +20163,7 @@ static void dockwindows(Gui *g)
     if (show[PANE_TERMINAL]) {
         // Its first showing, or after a layout left it no home: under the
         // prompt, as the layout with it applied the next frame
-        b32 known = saveddock("Terminal") || ImGui::FindWindowByName("Terminal") ||
-                    ImGui::FindWindowSettingsByID(ImHashStr("Terminal"));
-        if ((g->termhome || !known) && !g->layoutpending && !g->layoutnow) {
-            b32 left = g->termhome;
-            g->termhome = 0;
-            b32        ok = 0;
-            DockLayout l  = capturelayout(g, &ok);
-            if (left) {
-                // Floating only as its node went with the layout, where
-                // a terminal floated by hand would have kept it
-                l.floats &= ~(1u << PANE_TERMINAL);
-            }
-            if (ok && dockaddterm(&l)) {
-                l.name = g->layout.name;
-                l.keep = ~(u32)0;
-                picklayout(g, &l);
-                g->panefocus = PANE_TERMINAL + 1;
-            }
-        }
+        panehome(g, PANE_TERMINAL);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, v2(4*g->scale, 4*g->scale));
         b32 vis = beginpane(g, PANE_TERMINAL);
         ImGui::PopStyleVar();
@@ -15270,6 +20171,29 @@ static void dockwindows(Gui *g)
             drawterm(g);
         }
         ImGui::End();
+    }
+    g->filesdrawn  = 0;
+    g->ffind.drawn = 0;
+    if (show[PANE_FILES]) {
+        // Its first showing, or after a layout left it no home: beside
+        // Plan, as the layout with it applied the next frame
+        panehome(g, PANE_FILES);
+        g->filesdrawn = beginpane(g, PANE_FILES);
+        if (g->filesdrawn) {
+            g->fileswindow = ImGui::GetCurrentWindow();
+            drawfiles(g);
+        }
+        ImGui::End();
+    }
+    if (!g->filesdrawn) {
+        g->fileswindow = 0;
+    }
+    if (!g->filesdrawn) {
+        fetchtick(g, 0);  // a far read only for the front tab shown
+    }
+    if (!g->ffind.drawn) {
+        g->ffind.active = 0;  // its field is gone with it
+        g->ffind.held   = 0;
     }
     g->inpane = 0;
 }

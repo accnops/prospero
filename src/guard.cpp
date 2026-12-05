@@ -124,8 +124,10 @@ static Str normpath(Arena *a, Str cwd, Str path, b32 win)
                 full = concat(a, concat(a, takehead(full, 2), "/"), rest);
             }
         } else if (win && full.len>=1 && issep(full[0], 1)) {
-            // Rooted on the working directory's drive
-            full = concat(a, takehead(cwd, pathroot(cwd, 1) - 1), full);
+            // Rooted on the working directory's drive, if it has one: a
+            // working directory from elsewhere (a log's) may not
+            iz croot = pathroot(cwd, 1);
+            full = croot ? concat(a, takehead(cwd, croot - 1), full) : full;
         } else {
             full = concat(a, concat(a, cwd, "/"), full);
         }
@@ -182,6 +184,26 @@ static b32 within(Str root, Str path, b32 win)
     return path.len==root.len || root[root.len-1]=='/' || path[root.len]=='/';
 }
 
+// Whether dir, absolute, is where a launcher leaves a process rather
+// than a folder anyone works in (#90): the root, as the Dock and Finder
+// leave it, or on Windows the Windows folder or below, sysroot (its
+// %SystemRoot%), as the Start menu leaves it in System32.
+static b32 launcherdir(Arena scratch, Str dir, Str sysroot, b32 win)
+{
+    if (!pathroot(dir, win)) {
+        return 0;
+    }
+    Str d = normpath(&scratch, dir, dir, win);
+    if (!win) {
+        return d == "/";
+    }
+    if (!pathroot(sysroot, 1)) {
+        return 0;
+    }
+    Str s = normpath(&scratch, sysroot, sysroot, 1);
+    return pathroot(s, 1)<s.len && within(s, d, 1);  // never a whole drive
+}
+
 // "~" and "~/x" in the home directory, given one; anything else as is.
 static Str expandhome(Arena *a, Str path, Str home, b32 win)
 {
@@ -209,6 +231,195 @@ static Str msysdrive(Arena *a, Str path)
     putbyte(&b, ':');
     print(&b, p.len>2 ? cuthead(p, 2) : Str("/"));
     return finish(&b);
+}
+
+// A Windows path past its "\\?\" and "\\.\" prefixes, either separator,
+// with *dot set if any was "\\.\".
+static Str winunprefix(Str p, b32 *dot)
+{
+    *dot = 0;
+    while (p.len>=4 && issep(p[0], 1) && issep(p[1], 1) && (p[2]=='?' || p[2]=='.') &&
+           issep(p[3], 1)) {
+        *dot |= p[2] == '.';
+        p = cuthead(p, 4);
+    }
+    return p;
+}
+
+// Whether a name is one Win32 opens as a device in any folder: CON,
+// PRN, AUX, NUL, COM and LPT with a digit (or ¹²³), CONIN$ and CONOUT$,
+// in any case, with any extension, trailing spaces ignored.
+static b32 windevname(Str name)
+{
+    iz n = 0;
+    for (; n<name.len && name[n]!='.'; n++) {}
+    for (; n>0 && name[n-1]==' '; n--) {}
+    Str base = takehead(name, n);
+    if (equalfold(base, "CON") || equalfold(base, "PRN") || equalfold(base, "AUX") ||
+            equalfold(base, "NUL") || equalfold(base, "CONIN$") ||
+            equalfold(base, "CONOUT$")) {
+        return 1;
+    }
+    if (base.len<4 || (!equalfold(takehead(base, 3), "COM") &&
+                       !equalfold(takehead(base, 3), "LPT"))) {
+        return 0;
+    }
+    Str num = cuthead(base, 3);
+    return (num.len==1 && digit(num[0])) || num=="\xc2\xb9" || num=="\xc2\xb2" ||
+           num=="\xc2\xb3";
+}
+
+// Whether opening a path on a Windows host (win) could reach a device
+// rather than a file: the "\\.\" and "\??\" forms, "\\?\" but for a
+// drive or UNC, a reserved name in any folder, or a ':' after the root
+// (an alternate data stream). POSIX devices are left to os_stat, which
+// sees them for what they are without opening them.
+static b32 devicepath(Str path, b32 win)
+{
+    if (!win) {
+        return 0;
+    }
+    if (path.len>=4 && issep(path[0], 1) && path[1]=='?' && path[2]=='?' &&
+            issep(path[3], 1)) {
+        return 1;  // NT's own namespace, which Win32 passes through
+    }
+    b32 dot = 0;
+    Str p   = winunprefix(path, &dot);
+    iz  root;
+    if (dot) {
+        return 1;
+    } else if (p.len < path.len) {
+        if (p.len>=3 && isdrive(p) && issep(p[2], 1)) {
+            root = 3;
+        } else if (p.len>=4 && equalfold(takehead(p, 3), "UNC") && issep(p[3], 1)) {
+            root = 4;  // and past the host and share, "UNC\h\s\"
+            for (i32 parts = 0; parts < 2; parts++) {
+                for (; root<p.len && !issep(p[root], 1); root++) {}
+                root += root < p.len;
+            }
+        } else {
+            return 1;
+        }
+    } else {
+        root = pathroot(p, 1);
+        root = !root && isdrive(p) ? 2 : root;
+    }
+    for (iz i = root; i < p.len;) {
+        iz j = i;
+        for (; j<p.len && !issep(p[j], 1); j++) {}
+        Str name = span(p.data+i, p.data+j);
+        for (iz k = 0; k < name.len; k++) {
+            if (name[k] == ':') {
+                return 1;
+            }
+        }
+        if (windevname(name)) {
+            return 1;
+        }
+        i = j + 1;
+    }
+    return 0;
+}
+
+// Whether a path on a Windows host (win) may reach over the network: a
+// UNC path, "\\h\s" or "\\?\UNC\h\s", but for WSL's own,
+// "\\wsl.localhost\" and "\\wsl$\", and any prefixed path but a
+// drive's, since the device namespace reaches the network too
+// ("\\?\GLOBALROOT\Device\Mup\h\s"). Opening one may send the
+// user's credentials (NTLM) to the host named. POSIX paths never are:
+// network mounts look like any other folder.
+static b32 netpath(Str path, b32 win)
+{
+    if (!win) {
+        return 0;
+    }
+    b32 dot = 0;
+    b32 nt  = path.len>=4 && issep(path[0], 1) && path[1]=='?' && path[2]=='?' &&
+              issep(path[3], 1);
+    Str p   = nt ? cuthead(path, 4) : winunprefix(path, &dot);
+    if (p.len < path.len) {
+        if (isdrive(p) && (p.len==2 || issep(p[2], 1))) {
+            return 0;
+        } else if (p.len<4 || !equalfold(takehead(p, 3), "UNC") || !issep(p[3], 1)) {
+            return 1;
+        }
+        p = cuthead(p, 4);
+    } else if (p.len>=2 && issep(p[0], 1) && issep(p[1], 1)) {
+        p = cuthead(p, 2);
+    } else {
+        return 0;
+    }
+    iz i = 0;
+    for (; i<p.len && !issep(p[i], 1); i++) {}
+    Str host = takehead(p, i);
+    return !equalfold(host, "wsl.localhost") && !equalfold(host, "wsl$");
+}
+
+// The drive letter a Windows path is on, in upper case, by its "C:"
+// with or without a "\\?\", "\\.\" or "\??\" before it, else 0: UNC
+// paths, the device namespace's others, and relative paths name none.
+static u8 windriveof(Str path)
+{
+    b32 dot = 0;
+    b32 nt  = path.len>=4 && issep(path[0], 1) && path[1]=='?' && path[2]=='?' &&
+              issep(path[3], 1);
+    Str p   = nt ? cuthead(path, 4) : winunprefix(path, &dot);
+    if (!isdrive(p) || (p.len>2 && !issep(p[2], 1))) {
+        return 0;
+    }
+    return (u8)(p[0] & ~0x20);
+}
+
+// What a Windows drive is, by its DOS device's target as QueryDosDeviceW
+// gives it for "X:", which only looks up the name and touches nothing
+// on the drive: far, a network redirector's, when the target is under
+// "\Device\Mup\" or has a component starting with ';', as a mapped
+// drive's has ("\Device\LanmanRedirector\;Z:000...\host\share", and
+// WebDAV's, RDP's and VirtualBox's alike), or names a UNC path
+// ("\??\UNC\"); a subst onto another drive ("\??\C:\work"), whose own
+// target the caller asks for once in turn; else local, a volume or an
+// optical or floppy drive ("\Device\HarddiskVolume3", "\Device\CdRom0"),
+// for GetDriveTypeW to tell apart.
+enum : i32 {
+    DOSDRIVE_LOCAL,
+    DOSDRIVE_FAR,
+    DOSDRIVE_SUBST,  // onto the drive DosDrive.onto
+};
+
+struct DosDrive {
+    i32 kind;
+    u8  onto;  // DOSDRIVE_SUBST's drive letter, in upper case
+};
+
+static DosDrive dosdrive(Str target)
+{
+    DosDrive r = {DOSDRIVE_LOCAL, 0};
+    Str      t = target;
+    if (t.len>=4 && t[0]=='\\' && t[1]=='?' && t[2]=='?' && t[3]=='\\') {
+        t = cuthead(t, 4);
+        if (t.len>=11 && equalfold(takehead(t, 11), "GLOBALROOT\\")) {
+            t = cuthead(t, 10);  // the NT path it names, "\Device\..."
+        } else if (t.len>=4 && equalfold(takehead(t, 4), "UNC\\")) {
+            r.kind = DOSDRIVE_FAR;
+            return r;
+        } else if (isdrive(t) && (t.len==2 || t[2]=='\\')) {
+            r.kind = DOSDRIVE_SUBST;
+            r.onto = (u8)(t[0] & ~0x20);
+            return r;
+        }
+    }
+    if ((t.len>=12 && equalfold(takehead(t, 12), "\\Device\\Mup\\")) ||
+            equalfold(t, "\\Device\\Mup")) {
+        r.kind = DOSDRIVE_FAR;
+        return r;
+    }
+    for (iz i = 0; i+1 < t.len; i++) {
+        if (t[i]=='\\' && t[i+1]==';') {
+            r.kind = DOSDRIVE_FAR;
+            return r;
+        }
+    }
+    return r;
 }
 
 // The other way: a path in the home directory as "~" or "~/x", else as
@@ -296,13 +507,15 @@ struct GuardRoot {
     b32 read;    // only for reads
     b32 hidden;  // never named to the agent, nor hinted at: the system's
                  // temporary directories, and grants from the user
+    b32 deny;    // a hole the user made (a deny, the Permissions pane)
 };
 
 // The workspace of one session.
 struct Guard {
     Slice<GuardRoot> roots;
     Slice<GuardRoot> holes;  // carved out of the roots holding them: the
-                             // worktrees of a repository (worktree.cpp)
+                             // worktrees of a repository (worktree.cpp),
+                             // and the user's denies (guarddeny)
     Str              cwd;    // normalized
     Str              home;   // for "~", empty if unknown
     b32              win;
@@ -349,6 +562,122 @@ static void guardhole(Os *os, Arena *perm, Guard *g, Str path)
     g->holes = push(perm, g->holes, h);
 }
 
+// A path the user keeps the file tools out of (a deny): a hole, which
+// also judges what lies under it outside the roots (guarddenyof).
+static void guarddeny(Os *os, Arena *perm, Guard *g, Str path)
+{
+    guardhole(os, perm, g, path);
+    g->holes[g->holes.len-1].deny = 1;
+}
+
+// The user's deny that holds a path, by the lexical or real form of its
+// paths and the roots', else null: the deepest deny the path lies in,
+// unless a root inside that deny (a grant, opening a part again) holds
+// the path too, for reads, or with read false for writes.
+static Str guarddenyform(Guard *g, Str path, b32 read, b32 real)
+{
+    GuardRoot *d = 0;
+    for (iz i = 0; i < g->holes.len; i++) {
+        GuardRoot *h  = &g->holes[i];
+        Str        at = real ? h->real : h->lex;
+        if (h->deny && within(at, path, g->win) &&
+                (!d || at.len>(real ? d->real : d->lex).len)) {
+            d = h;
+        }
+    }
+    if (!d) {
+        return {};
+    }
+    Str dat = real ? d->real : d->lex;
+    for (iz i = 0; i < g->roots.len; i++) {
+        GuardRoot *t  = &g->roots[i];
+        Str        at = real ? t->real : t->lex;
+        if ((!t->read || read) && within(dat, at, g->win) && !(at == dat) &&
+                within(at, path, g->win)) {
+            return {};
+        }
+    }
+    return d->lex;
+}
+
+// Whether the guard has a deny of the user's.
+static b32 guardhasdeny(Guard *g)
+{
+    for (iz i = 0; i < g->holes.len; i++) {
+        if (g->holes[i].deny) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The user's deny that holds a path lexically, by either form of the
+// denies and roots: for the many paths a search lists, which cost no
+// look at the file system.
+static Str guarddenylex(Guard *g, Str path)
+{
+    if (!guardhasdeny(g)) {
+        return {};
+    }
+    Str d = guarddenyform(g, path, 1, 0);
+    return d.data ? d : guarddenyform(g, path, 1, 1);
+}
+
+// The user's deny strictly under path, by the lexical or real form of
+// each, or null: a directory named to a program hands it the whole
+// subtree, which it walks with no regard for holes, as built-in grep
+// has. A grant inside the deny opens nothing here, since the program
+// reaches the rest of it too. A deny that is the path itself is not
+// under it: the guard judges that one (GuardPath deny), asking each
+// time. Real may be null. With any, a hole not the user's counts too:
+// other sessions' worktrees, which the program would be handed as well.
+static Str guarddenyunder(Guard *g, Str path, Str real, b32 any = 0)
+{
+    Str forms[2] = {path, real};
+    for (iz i = 0; i < g->holes.len; i++) {
+        GuardRoot *h = &g->holes[i];
+        if (!h->deny && !any) {
+            continue;
+        }
+        Str  at[2] = {h->lex, h->real};
+        b32  same  = 0;
+        b32  under = 0;
+        for (i32 p = 0; p < 2; p++) {
+            for (i32 d = 0; forms[p].data && d < 2; d++) {
+                b32 in  = within(forms[p], at[d], g->win);
+                b32 out = within(at[d], forms[p], g->win);
+                same  |= in && out;
+                under |= in && !out;
+            }
+        }
+        if (under && !same) {
+            return h->lex;
+        }
+    }
+    return {};
+}
+
+// Whether path, or its real path, lies in a root not only for reads:
+// the working directory, the extra roots, scratch, the temporary
+// directories, and grants for writes. Holes are ignored: this asks
+// where a write could land at all, for a program that must not be one
+// the agent could have written. Real may be null.
+static b32 guardwritable(Guard *g, Str path, Str real)
+{
+    for (iz i = 0; i < g->roots.len; i++) {
+        GuardRoot *t = &g->roots[i];
+        if (t->read) {
+            continue;
+        }
+        if (within(t->lex, path, g->win) || within(t->real, path, g->win) ||
+                (real.data && (within(t->real, real, g->win) ||
+                               within(t->lex, real, g->win)))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Whether a hole takes path out of root t.
 static b32 guardholed(Guard *g, GuardRoot *t, Str real)
 {
@@ -390,6 +719,8 @@ struct GuardPath {
     b32 inside;    // allowed without asking
     b32 diverged;  // inside lexically, but a symlink leads out
     b32 config;    // Prospero's own configuration: asked about each time
+    Str deny;      // the user's deny holding it, when not inside: asked
+                   // about each time, never always, and refused in Bypass
 };
 
 // Resolve a tool's path argument and judge it.
@@ -412,7 +743,12 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
                 (within(t->lex, r.path, g->win) || within(t->real, r.path, g->win));
     }
     if (!lexok) {
-        return r;  // the real path is not needed, nor looked for
+        // The real path is not needed, nor looked for, but for a deny
+        if (guardhasdeny(g)) {
+            Str real = realpathof(os, a, r.path, g->win);
+            r.deny = guarddenyform(g, real.data ? real : r.path, read, 1);
+        }
+        return r;
     }
 
     r.real = realpathof(os, a, r.path, g->win);
@@ -425,6 +761,9 @@ static GuardPath guardpath(Os *os, Arena *a, Guard *g, Str path, b32 read)
         r.inside = in && !cut;
     }
     r.diverged = !r.inside && !holed;
+    if (!r.inside && guardhasdeny(g)) {
+        r.deny = guarddenyform(g, r.real.data ? r.real : r.path, read, 1);
+    }
     return r;
 }
 
@@ -538,14 +877,39 @@ static Str guardwhy(Arena *a, Str tool, GuardPath *gp, Str cwd)
     print(&b, tool);
     print(&b, " of ");
     print(&b, gp->path);
-    if (gp->diverged) {
-        print(&b, " leads through a symbolic link to ");
-        print(&b, gp->real.data ? gp->real : Str("an unknown place"));
-        print(&b, ", which is outside the working directory ");
-    } else {
-        print(&b, " is outside the working directory ");
+    if (gp->deny.data) {
+        // Inside the working directory or not: the user keeps it out
+        print(&b, " is denied in the Permissions pane");
+        if (!(gp->deny == gp->path)) {
+            print(&b, " (");
+            print(&b, gp->deny);
+            putbyte(&b, ')');
+        }
+        print(&b, gp->config ? Str(", and changes Prospero's own configuration")
+                             : Str(""));
+        print(&b, ", so each use of it is asked about");
+        return finish(&b);
     }
-    print(&b, cwd);
+    if (gp->config && gp->inside) {
+        // Inside the working directory, yet asked about
+        print(&b, " changes Prospero's own configuration");
+    } else {
+        if (gp->diverged) {
+            print(&b, " leads through a symbolic link to ");
+            print(&b, gp->real.data ? gp->real : Str("an unknown place"));
+            print(&b, ", which is outside the working directory ");
+        } else {
+            print(&b, " is outside the working directory ");
+        }
+        print(&b, cwd);
+        if (gp->config) {
+            print(&b, ", and changes Prospero's own configuration");
+        }
+    }
+    if (gp->config) {
+        print(&b, ", which chooses what runs and where the agent may go, "
+                  "so each change to it is asked about");
+    }
     return finish(&b);
 }
 
@@ -567,10 +931,6 @@ static Str guarddenial(Arena *a, GuardDenial *d)
         print(&b, "Permission denied by the user: ");
         print(&b, why);
         print(&b, ". Nothing was done.");
-        if (d->note.len) {
-            print(&b, " The user's note: ");
-            print(&b, d->note);
-        }
         break;
     case DENY_TIMEOUT:
         print(&b, "Permission denied: ");
@@ -592,9 +952,15 @@ static Str guarddenial(Arena *a, GuardDenial *d)
         return "Not run: the user cancelled the turn.";
     }
 
-    print(&b, " Do not retry this path, and do not reach it or anything in "
-              "it another way, as with the shell or through another path "
-              "to it. Continue without it, working inside ");
+    print(&b, d->by==DENY_USER
+              ? Str(" Do not retry this path unless the user asks you to, "
+                    "and do not reach it or anything in it another way, as "
+                    "with the shell or through another path to it. Continue "
+                    "without it, working inside ")
+              : Str(" Do not retry this path, and do not reach it or "
+                    "anything in it another way, as with the shell or "
+                    "through another path to it. Continue without it, "
+                    "working inside "));
     print(&b, d->cwd);
     if (d->hint.path.data && d->hint.exists) {
         print(&b, ". Did you mean ");
@@ -609,20 +975,31 @@ static Str guarddenial(Arena *a, GuardDenial *d)
     }
     print(&b, " If you cannot finish without it, finish what you can, then "
               "ask the user for it in your final response.");
+    // The note last, in its own paragraph, so that none of the guidance
+    // above reads as the user's words (#108)
+    if (d->by==DENY_USER && d->note.len) {
+        print(&b, "\n\nThe user's note: ");
+        print(&b, d->note);
+    }
     return finish(&b);
 }
 
 // The tool result for a write under the harness's state directory,
 // which Bypass mode refuses, though it allows writes elsewhere outside
 // the working directory: the sessions' logs, locks and caches are there.
-static Str guardstatedenial(Arena *a, Str tool, Str path, Str statedir, Str cwd)
+// With holds, a write anywhere in a directory that holds it (a command's
+// write value).
+static Str guardstatedenial(Arena *a, Str tool, Str path, Str statedir, Str cwd,
+                            b32 holds = 0)
 {
     Buf b(a, 512 + path.len + statedir.len + cwd.len);
     print(&b, "Permission denied: ");
     print(&b, tool);
     print(&b, " of ");
     print(&b, path);
-    print(&b, " would write under the harness's state directory ");
+    print(&b, holds ? Str(" would write anywhere in it, and it holds the "
+                          "harness's state directory ")
+                    : Str(" would write under the harness's state directory "));
     print(&b, statedir);
     print(&b, ", where it keeps its sessions' logs, locks and caches. Bypass "
               "mode allows writes outside the working directory, but never "
@@ -630,5 +1007,27 @@ static Str guardstatedenial(Arena *a, Str tool, Str path, Str statedir, Str cwd)
               "somewhere else instead, for example inside ");
     print(&b, cwd);
     putbyte(&b, '.');
+    return finish(&b);
+}
+
+// The tool result for a path the user denied in the Permissions pane,
+// which Bypass mode refuses, though it asks about nothing else.
+static Str guarddenyrefusal(Arena *a, Str tool, Str path, Str deny)
+{
+    Buf b(a, 512 + path.len + deny.len);
+    print(&b, "Permission denied: ");
+    print(&b, tool);
+    print(&b, " of ");
+    print(&b, path);
+    print(&b, " is denied in the Permissions pane");
+    if (!(deny == path)) {
+        print(&b, " (");
+        print(&b, deny);
+        putbyte(&b, ')');
+    }
+    print(&b, ". Bypass mode lets the file tools go anywhere else, but the "
+              "user keeps you out of there, so nothing was done. Do not "
+              "retry this path, and do not reach it or anything in it "
+              "another way, as with the shell. Continue without it.");
     return finish(&b);
 }

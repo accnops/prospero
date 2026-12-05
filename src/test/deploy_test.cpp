@@ -44,8 +44,12 @@ static void test_deploy(Test *t)
         // cmd.exe with Git's uname on its PATH
         {"MINGW64_NT-10.0-26200 x86_64\r\nWindows_NT\r\n",
          "windows-x86_64 cmd MINGW64_NT-10.0-26200 x86_64"},
+        // 32-bit Arm: one ARMv6 engine for all
+        {"Linux armv6l\n%OS%\n", "linux-armv6 sh Linux armv6l"},
+        {"Linux armv8l\n%OS%\n", "linux-armv6 sh Linux armv8l"},
         // a chatty login, and a machine without an engine anywhere
-        {"Welcome to the machine\nLinux armv7l\n%OS%\n", "linux-armv7l sh Linux armv7l"},
+        {"Welcome to the machine\nLinux armv7l\n%OS%\n", "linux-armv6 sh Linux armv7l"},
+        {"Linux armv5tel\n%OS%\n", "linux-armv5tel sh Linux armv5tel"},
         {"FreeBSD amd64\n%OS%\n", "freebsd-x86_64 sh FreeBSD amd64"},
         // nothing to go by
         {"%OS% %PROCESSOR_ARCHITECTURE% %PROCESSOR_ARCHITEW6432%\n", "none"},
@@ -302,6 +306,78 @@ static void test_deploywsl(Test *t)
     expect(t, "deploy.wsl.good", linkbad(a, wsl), "");
     ssh.ssh = "-oX";
     expect(t, "deploy.ssh.bad", linkbad(a, ssh), "an ssh destination cannot begin with -");
+
+    // A port of the destination's own, host:port, as -p (and scp's -P);
+    // IPv6 only in brackets; anything else as it was
+    struct { Str in, dest, port, scp; } ports[] = {
+        {"pi",                "pi",            "",     "pi:/t"},
+        {"me@pi",             "me@pi",         "",     "me@pi:/t"},
+        {"localhost:2222",    "localhost",     "2222", "localhost:/t"},
+        {"me@box.lan:22022",  "me@box.lan",    "22022","me@box.lan:/t"},
+        {"[::1]:2222",        "::1",           "2222", "[::1]:/t"},
+        {"me@[fe80::1]:22",   "me@fe80::1",    "22",   "me@[fe80::1]:/t"},
+        {"[::1]",             "::1",           "",     "[::1]:/t"},
+        {"::1",               "::1",           "",     "[::1]:/t"},
+        {"fe80::1%en0",       "fe80::1%en0",   "",     "[fe80::1%en0]:/t"},
+        {"host:ssh",          "host:ssh",      "",     ""},
+        {"[::1]x",            "[::1]x",        "",     ""},
+    };
+    for (iz i = 0; i < countof(ports); i++) {
+        SshDest d = sshdest(&a, ports[i].in);
+        expect(t, "deploy.port.dest", d.dest, ports[i].dest);
+        expect(t, "deploy.port.port", d.port, ports[i].port);
+        expect(t, "deploy.port.ok", d.bad ? Str("bad") : Str("ok"), "ok");
+        if (ports[i].scp.len) {
+            expect(t, "deploy.port.scp", scptarget(&a, d, "/t"), ports[i].scp);
+        }
+    }
+    // A destination for an editor's address (editaddr): user, host and
+    // port, or why not: no option, no IPv6 zone, nothing an address or
+    // TRAMP's ssh word could misread
+    struct { Str name, in, user, host, port; b32 ipv6; b32 bad; } eds[] = {
+        {"plain",   "box",               "",   "box",               "",     0, 0},
+        {"trim",    " me@box ",          "me", "box",               "",     0, 0},
+        {"port",    "me@box:2222",       "me", "box",               "2222", 0, 0},
+        {"v6port",  "me@[fe80::1]:22",   "me", "fe80::1",           "22",   1, 0},
+        {"v6brack", "[::1]",             "",   "::1",               "",     1, 0},
+        {"v6bare",  "fe80::1",           "",   "fe80::1",           "",     1, 0},
+        {"alias",   "my_host.example-1", "",   "my_host.example-1", "",     0, 0},
+        {"zone",    "fe80::1%en0",       "",   "",                  "",     1, 1},
+        {"named",   "host:ssh",          "",   "",                  "",     1, 1},
+        {"trail",   "[::1]x",            "",   "",                  "",     1, 1},
+        {"nouser",  "@box",              "",   "",                  "",     0, 1},
+        {"twoat",   "a@b@box",           "",   "",                  "",     0, 1},
+        {"optuser", "me@-ox",            "",   "",                  "",     0, 1},
+        {"opthost", "-oProxyCommand=x",  "",   "",                  "",     0, 1},
+        {"blank",   "my host",           "",   "",                  "",     0, 1},
+        {"badport", "box:70000",         "",   "",                  "",     0, 1},
+    };
+    for (iz i = 0; i < countof(eds); i++) {
+        EditHost h  = sshedithost(&a, eds[i].in);
+        Str      nm = concat(&a, "deploy.edithost.", eds[i].name);
+        expect(t, nm, h.why.len ? Str("bad") : Str("ok"), eds[i].bad ? Str("bad") : Str("ok"));
+        expect(t, concat(&a, nm, ".ipv6"), istr(&a, h.ipv6), istr(&a, eds[i].ipv6));
+        if (!eds[i].bad) {
+            expect(t, concat(&a, nm, ".ssh"), h.ssh, trim(eds[i].in));
+            expect(t, concat(&a, nm, ".user"), h.user, eds[i].user);
+            expect(t, concat(&a, nm, ".host"), h.host, eds[i].host);
+            expect(t, concat(&a, nm, ".port"), h.port, eds[i].port);
+        }
+    }
+
+    ssh.ssh = "me@pi:2222";
+    s = linkargv(&a, {}, ssh, "uname");
+    expect(t, "deploy.port.argv", joinwords(&a, s),
+           "ssh|-T|-o|BatchMode=yes|-o|ConnectTimeout=15|-o|ServerAliveInterval=15|"
+           "-o|ServerAliveCountMax=3|-o|EscapeChar=none|-p|2222|--|me@pi|uname");
+    expect(t, "deploy.port.key", linkdest(&a, ssh), "me@pi:2222");  // a record per port
+    expect(t, "deploy.port.good", linkbad(a, ssh), "");
+    ssh.ssh = "pi:0";
+    expect(t, "deploy.port.zero", linkbad(a, ssh), "an ssh port must be from 1 to 65535");
+    ssh.ssh = "pi:65536";
+    expect(t, "deploy.port.big", linkbad(a, ssh), "an ssh port must be from 1 to 65535");
+    ssh.ssh = "[::1]:99999999999999999999";
+    expect(t, "deploy.port.huge", linkbad(a, ssh), "an ssh port must be from 1 to 65535");
     expect(t, "deploy.exec.good", linkbad(a, ex), "");
     ex.exec = "  \"-x\" y";
     expect(t, "deploy.exec.bad", linkbad(a, ex), "an exec command cannot begin with -");
@@ -375,6 +451,12 @@ static void test_deploywsl(Test *t)
     expect(t, "wsl.bare", wslpath(&a, "C:"), "/mnt/c");
     expect(t, "wsl.root", wslpath(&a, "C:\\"), "/mnt/c/");
     expect(t, "wsl.relative", wslpath(&a, "C:x"), "C:x");
+    expect(t, "wslwin.drive", wslwinpath(&a, "Deb", "/mnt/c/Users/me/a.c"), "C:\\Users\\me\\a.c");
+    expect(t, "wslwin.root", wslwinpath(&a, "Deb", "/mnt/d"), "D:\\");
+    expect(t, "wslwin.share", wslwinpath(&a, "Deb", "/home/me/a.c"),
+           "\\\\wsl.localhost\\Deb\\home\\me\\a.c");
+    expect(t, "wslwin.mntonly", wslwinpath(&a, "Deb", "/mnt/cd/x"),
+           "\\\\wsl.localhost\\Deb\\mnt\\cd\\x");
     expect(t, "wsl.typing", wslpath(&a, "/mnt/c/Users\\"), "/mnt/c/Users/");
     expect(t, "wsl.mnt", wslpath(&a, "/mnt/c\\x"), "/mnt/c/x");
     expect(t, "wsl.mntonly", wslpath(&a, "/mnt/c"), "/mnt/c");

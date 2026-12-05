@@ -14,30 +14,36 @@ first save, from Settings or by the agent, writes the file from its
 built-in copy, whose comments document every section and key: read it
 there for the full list. Changes take effect while Prospero runs.
 
-The Settings pane ([View → Settings](view:settings), or Ctrl+, and
-Cmd+, on macOS) edits the file in place, a page for each section,
+The Settings pane ([View → Settings](view:settings), or <kbd>Ctrl+,</kbd> and
+<kbd>Cmd+,</kbd> on macOS) edits the file in place, a page for each section,
 changing only the lines it sets and keeping your comments. The model
 and shell lists on the Prompt's status line end with Endpoints and models...
 and Shells..., which show their pages. Its top line says which file it edits.
 [Diagnostics](settings:diagnostics), at the end of its list, shows each
 problem found in the files, with where it is; a bad value falls back to
-its default.
+its default. Select text there to copy it, or Copy all for every one,
+a line each, to paste into a bug report or an editor.
 
-The search field above the pages (Ctrl+F, or Cmd+F on macOS, while
+The search field above the pages (<kbd>Ctrl+F</kbd>, or <kbd>Cmd+F</kbd> on macOS, while
 Settings has the focus) finds a setting by name: keys that match come
 first, then those whose section's name matches, then those whose
 description does. Every word typed must match. Pick a result, or press
-Enter for the first, to go to that setting on its page. Escape, or
+<kbd>Enter</kbd> for the first, to go to that setting on its page. <kbd>Esc</kbd>, or
 the X at the field's end, empties it.
 
 **Open in editor**, beside Reload, opens the file itself in your
 editor (`[ui] editor`, else `$VISUAL` or `$EDITOR`), to edit it by
-hand. A missing file is first created: from the built-in copy, as by
-a first save, or empty for one named by `-c`. Once the editor exits, Settings reads the file again.
+hand, in an editor with a window of its own: a `[ui] editor` that runs
+in a terminal, such as `vim`, is refused here, as for drafts (plans
+open in a Terminal tab), while on macOS one named only by `$VISUAL` or `$EDITOR` gives
+way to the default text editor. A missing file is first created: from
+the built-in copy, as by a first save, or empty for one named by `-c`.
+Once the editor exits, Settings reads the file again.
 Cancel stops the editor and keeps the file as it left it.
 
 The state directory holds the sessions, those in the Trash too, the
-window's layout and `gui.log`: `$XDG_STATE_HOME/prospero`, else
+window's layout (with the paths of the files open in Files) and
+`gui.log`: `$XDG_STATE_HOME/prospero`, else
 `~/.local/state/prospero`. On Windows `%LOCALAPPDATA%\prospero` is
 used while there is none under home. `--statedir DIR` names another,
 for a separate instance.
@@ -48,7 +54,9 @@ Ask the agent about Prospero, or to change a setting, and it reads
 Prospero's own skill ([Skills](help:instructions#skills)): this Help,
 and every setting with its type, default and meaning. Its answers link
 what they name, a Help topic, a setting or a pane, and a click there
-goes to it.
+goes to it. A link to a file opens it in the Files pane
+([Files](help:sessions#files)); a link in Help, the greeting or
+Diagnostics to a file opens nothing.
 
 It changes the file with its edit and write tools. Each change asks
 you first, with no Always, even where its writes need no asking, but
@@ -61,7 +69,8 @@ change. A session on a remote host changes that host's file.
 
 Above the first section, `include = FILE` adds a shared file, such as
 a team's endpoints and models, whose settings yours may override
-below it. An include may be an http or https URL, fetched at startup,
+below it. A relative path is from your file's directory, and `~/` is
+your home directory. An include may be an http or https URL, fetched at startup,
 kept, refreshed in the background, and optionally pinned to a
 SHA-256.
 
@@ -70,11 +79,62 @@ cannot choose what runs, so these are ignored in one:
 
 - plaintext secrets (a `key` not written as `env:NAME`), and secrets
   read from files (`file:PATH`);
-- `[remote]`, `[shell]`, `[mcp]`, `[desktop]` and `[web]` settings;
+- `[remote]`, `[shell]`, `[mcp]`, `[command]`, `[desktop]` and `[web]`
+  settings;
 - `[tools] path_prepend`, `path_append`, `shells` and `git`;
 - a `[tools] shell` other than `auto`, `sh`, `bash`, `powershell` or
   `cmd`;
-- `[ui] editor` and `[ui] terminal`.
+- `[ui] editor`, `[ui] editor_line`, `[ui] editor_remote` and
+  `[ui] terminal`.
+
+## Color themes
+
+A `[theme NAME]` section is a color theme of your own, which
+`[ui] theme = NAME` or View → Theme picks:
+
+```ini
+[ui]
+theme = dusk
+
+[theme dusk]
+base = dark
+panel = #1e2030
+text = #c8d3f5
+link = #82aaff
+```
+
+Colors are `#rgb` or `#rrggbb`. A theme starts from the built-in theme
+its `base` names, `dark` (the default) or `light`, so it sets only the
+colors it changes. Hover and pressed shades of buttons, fields and
+scrollbars follow their color unless set too. The Settings pane lists every color of
+a theme with a swatch, the base's color as the hint, and a change there
+recolors the window at once. `system`, `dark` and `light` name the
+built-in themes and cannot be reused.
+
+A theme is an ordinary section, so it may come from an include.
+
+## Session titles
+
+After a session's first turn, its model is asked for a title, on the
+conversation as it stands: a server with a prompt cache already holds
+nearly all of it, so the request costs little more than the title it
+writes. It runs only while the session is idle, and a prompt sent
+meanwhile goes at once, the title asked for again after that turn.
+Its tokens count in the session's usage, and in its cost, whether or
+not its title is used.
+
+A model of its own, small and fast, may title sessions instead, from
+the first prompt and the reply, with `titler` in the model's section,
+as `MODEL` or `ENDPOINT/MODEL`; `titler = none` keeps the first prompt
+as the title:
+
+```ini
+[model claude-opus-5-5]
+titler = claude-haiku-5-5
+
+[model local-model]
+titler = none
+```
 
 ## Approving web includes' urls
 
@@ -138,6 +198,28 @@ risk, and `integration_id` names the product the requests are for (the
 available for integrator". If the account has no Copilot, the sign-in
 fails with a link to sign up for Copilot Free.
 
+## The built-in model
+
+An endpoint of kind **builtin** is Gemma 4 E2B, a small model by Google
+(Apache 2.0) that Prospero's own window runs, on this computer's
+processor: no server, no account, nothing sent anywhere. The first-run
+card's Download sets it up; so does Add endpoint... with **builtin**,
+then Download on its page, which also shows where the file is. The file
+is 3.3 GB, from Hugging Face, kept in the state directory's `models`
+folder.
+
+It suits trying Prospero out, not real work: it is slow, and a 2B
+model makes many more mistakes than a service's. It takes a processor
+with AVX2 (x86-64) or the dot product instructions (arm64, every Apple
+processor), and 6 GB of memory; on another, its page says why it can't
+run. It answers one request at a time, so a second session's turn says
+"1 in line" until the first's is done. Its sessions wait, paused, while
+Prospero's window is closed, and go on once it opens. It reads no
+images. A remote host with no endpoint of its own can use it too, while
+this window is open: its sessions' turns run here, in the same line.
+Its sessions get fewer tools (read, write, edit, shell, grep and glob)
+and are asked to test their work, which a small model needs.
+
 ## Settings worth knowing
 
 - **API keys** never go in the file: `key = env:NAME` reads one from
@@ -146,6 +228,21 @@ fails with a link to sign up for Copilot Free.
   engine whose environment you cannot set, such as one on a remote
   host or in WSL, where the host's own configuration names a file
   there. Keep it private (`chmod 600`).
+- **`[model] price`**: the model's price for the cost in Info, in
+  dollars per million tokens, as `INPUT OUTPUT [CACHE_READ
+  [CACHE_WRITE]]`: an omitted cache read costs a tenth of input, and
+  an omitted cache write a quarter more than input. `price = 0` is
+  free, and `price = none` leaves the model unpriced. Without it,
+  Anthropic's models have Anthropic's list prices (as of November
+  2026), by the id the response names, else the one sent, whichever
+  endpoint serves them, so a proxy's alias for a Claude model is
+  priced as that model; others have no price. A ChatGPT or Copilot
+  sign-in has none, as a plan pays for it, and the built-in model is
+  free:
+
+      [model large]
+      price = 0.6 2.4
+
 - **[`[tools] path_prepend`](settings:tools#path_prepend) and
   [`path_append`](settings:tools#path_append)**: directories, separated
   by `;`, added before and after PATH, for the agent's commands, its
@@ -167,13 +264,27 @@ fails with a link to sign up for Copilot Free.
   else PowerShell, then `cmd`), `sh` (`/bin/sh`, even where that is
   bash), `bash` (not a keyword on Windows, where it is a program),
   `zsh` (likewise; the agent is told it is not bash, though it is
-  never auto's choice), `powershell`, `cmd`, a `[shell]` section's name, or a program by its
+  never auto's choice), `powershell`, `cmd`, `builtin`, a `[shell]` section's name, or a program by its
   path or name. A
   session keeps the shell it began with, until you switch it (see
   Sessions and modes).
+
+  `builtin` is **bash (builtin)**, the bash 5.3 built into Prospero:
+  the same bash on every machine, with no bash to install. Each
+  command starts in the directory the last one ended in, when that one
+  ended on its own (not stopped, timed out or killed), and inside the
+  session's folders; elsewhere it starts over in the session's folder,
+  and the agent is told. Its exports and exported functions carry
+  too; other functions, aliases and unexported variables don't. The
+  programs it runs are the machine's own: on Windows it finds Unix
+  tools for them beside `prospero.exe` (as in w64devkit's `bin`),
+  `ls.exe` on PATH, or Git for Windows, and `/` and `~` then mean what they mean
+  to those tools. It is never auto's choice, and a build without it
+  says so. Its Terminal tabs and Run blocks run it too on Linux and
+  macOS, interactive; on Windows they open auto's shell.
 - **`[shell NAME]`**: a shell you name, for `[tools] shell`, `shells`
   and the shell picker. `program` is a path, a name on PATH, or `sh`,
-  `powershell` or `cmd`, and defaults to NAME. `login = true` starts
+  `powershell`, `cmd` or `builtin`, and defaults to NAME. `login = true` starts
   it as a login shell (`sh -l`, PowerShell with your profile, cmd with
   its AutoRun). On Windows, MSYS2's and Git's profile then keep the
   working directory and Prospero's PATH, after their own directories
@@ -218,17 +329,105 @@ fails with a link to sign up for Copilot Free.
   missing, rather than asking to install them. The branch on the
   session bar needs no git. A remote host's engine uses its own
   configuration's.
-- **[`[ui] editor`](settings:ui#editor)**: the command that opens a draft (Ctrl+G) or a plan
-  in an editor, given the file as one more word. It must wait until
-  you are done and open a window of its own, as `code --wait`,
-  `subl -w` or `gvim -f` do. Empty, it is `$VISUAL`, else `$EDITOR`,
-  else on macOS the default text editor, which you then quit. Started
-  from the Finder or a desktop menu, Prospero has no `$VISUAL` or
-  `$EDITOR`: set this, with a full path if need be.
+- **`[command NAME]`**: a program the agent runs as a tool of its own,
+  named NAME, with no shell. `usage` is a form in a man page's synopsis
+  notation, and `usage.NAME` another, which the agent's words must
+  match; paths tagged `<x:read>` or `<x:write>` go through the guard,
+  and `{words}` are passed but never shown, to harden a program that
+  reads its own config. `<x:any>...` takes any words, unchecked, as
+  `usage = cymbal [<args:any>...]`, in a form with no options;
+  `readonly = yes` lets plan mode run such a form, on your word. `program` defaults to NAME, and one in a
+  directory the agent may write to is refused. Only your own file's
+  count; a role's tools list names them as it names tools. It is not a
+  sandbox: a program does as it likes with what it is given. A
+  command's page in Settings shows whether sessions are offered it and
+  why not:
+
+      [command rg]
+      usage = rg {--no-config} [-in] [-g <glob>]... [--] <pattern> [<path:read>...]
+- **[`[plan] prompt`](settings:plan#prompt)** and
+  **[`[plan] prompt_file`](settings:plan#prompt_file)**: instructions
+  of your own for Plan mode, added to what the agent is told as it
+  turns on, the file's contents after prompt, read each time:
+  absolute, under `~`, or relative to the configuration file, at most
+  256 KiB, and not from an include by URL
+  ([Plan mode](help:plan#your-own-instructions-for-plan-mode)).
+- **[`[ui] editor`](settings:ui#editor)**: the command that opens a draft (<kbd>Ctrl+G</kbd>), a plan
+  or the configuration file in an editor, given the file as one more
+  word, and the editor of the Files pane's Open in editor. For a
+  draft, a plan or the configuration file it must wait until you are
+  done, as `code --wait`, `subl -w` or `gvim -f` do, and for a draft
+  or the configuration file open a window of its own. Empty, it is
+  `$VISUAL`, else `$EDITOR`, else on macOS the default text editor,
+  which you then quit; on macOS a terminal editor named only by
+  `$VISUAL` or `$EDITOR` gives way to that default for drafts and the
+  configuration file. Open in editor and Edit plan run an
+  editor that runs in a terminal (`vim`, `nvim`, `nano`, `hx`,
+  `emacs -nw`) in a Terminal tab of the file's session
+  ([Files](help:sessions#files)), on Linux and macOS through your login
+  shell, so `$PATH` and the rest of your profile apply; a profile that
+  starts something interactive, such as `exec tmux`, can skip it where
+  `PROSPERO_TAB` is set: to `edit` there (`PROSPERO_EDIT_FILE` works
+  too). On Windows, which has no login shell, it
+  is found on PATH and runs through cmd.exe. Another host's file (over
+  ssh, in WSL or in a container) opens in a Terminal tab there
+  ([Hosts](help:hosts#sessions-on-a-remote)), with this editor only if
+  it runs in a terminal: as written on a host of the same OS family
+  (Windows, or not), else by its name alone, as `nvim`; otherwise that
+  host's own `$VISUAL` or `$EDITOR` runs there, else `vi`, never this
+  computer's. An editor with a window of its own still opens a file in
+  a container's folder mounted here, or in a WSL distro, here, and an
+  ssh remote's file and plan too when it reaches them over ssh itself
+  (`gvim`, `mvim`, `vim` or `nvim` in a window, by `scp://`; `emacs` and
+  `emacsclient` by `/ssh:`), else as `[ui] editor_remote` says. Started
+  from the Finder or a desktop menu, Prospero has no `$VISUAL` or `$EDITOR`: set this,
+  with a full path if need be. On Windows its program is looked for by
+  its full path or on PATH, and run by the full path found, so a
+  program of that name in the file's folder never runs instead, and a
+  relative path does not work.
+- **[`[ui] editor_line`](settings:ui#editor_line)**: the command that
+  the Files pane's Open in editor runs, for an editor whose arguments
+  for a line Prospero does not know: `{file}` is the file's path,
+  quoted already (do not put it in quotes), `{line}` its line and `{col}` its column (1 if none), as in
+  `myedit --goto {file}:{line}`; with no `{file}`, the path goes last.
+  Empty, it is the editor's command with the arguments its editor
+  takes: `code -g`, `cursor`, `windsurf`, `zed`, `subl`, `gvim +N`,
+  `emacs`, `gedit`, JetBrains' `--line`, `mate` and `kate`'s `-l`,
+  `notepad++ -n`. Open in editor does not wait for an editor with a
+  window of its own; one that runs in a terminal (`vim`, `nano`,
+  `emacs -nw`) runs in a Terminal tab of the file's session, as
+  `[ui] editor` says, and one opened by a terminal of its own, as
+  `alacritty -e nvim`, opens as a window would. On Linux with no editor set at all, Open in
+  editor opens a Terminal tab with your login shell's `$VISUAL` or
+  `$EDITOR`, else `vi`. Another host's file gets it only on a host of
+  the same OS family, and only when it runs in a terminal; otherwise
+  as `[ui] editor` says, an ssh remote's file opening here in an
+  editor that reaches it, `{file}` its address.
+- **[`[ui] editor_remote`](settings:ui#editor_remote)**: the command
+  that opens an ssh remote's file here, from Files' Open in editor and
+  Edit plan, in an editor that reaches it over ssh itself
+  ([Hosts](help:hosts#sessions-on-a-remote)). As `[ui] editor_line`,
+  with `{file}` the path there and `{host}` the remote's `ssh`
+  destination as written, both quoted already: `fresh ssh://{host}{file}`,
+  or `gvim --remote-silent +{line} scp://{host}/{file}`. Empty, a known
+  editor gets its own address (`scp://` or `/ssh:`), and any other a
+  Terminal tab there. It must open a window of its own, and for a plan
+  wait until you are done; its ssh has no terminal to ask for a password
+  in.
 - **[`[ui] terminal`](settings:ui#terminal)**: the terminal that Open in external terminal opens: on
   macOS an application's name (`iTerm`, `Ghostty`), elsewhere a program
   (`wt.exe`, `konsole`, `kitty`, `wezterm`), whose options for its
   folder and command Prospero knows; another gets `-e`.
+- **[`[terminal] agent`](settings:terminal#agent)**: whether the agent
+  may read the session's Terminal pane tabs (read_terminal), for which
+  the engine keeps a copy of each tab's screen. What is typed at
+  password prompts is hidden from it ([Sessions](help:sessions)).
+- **[`[terminal] integration`](settings:terminal#integration)**: whether
+  a tab's zsh, bash or PowerShell runs Prospero's hooks around your
+  startup files, marking its prompts and commands and saying its folder:
+  Run in Terminal then knows when a tab waits at its prompt, the agent
+  hears how a block it ran ended, and a tab keeps a record of its
+  commands ([Sessions](help:sessions#shell-integration)).
 - **[`[ui] notify`](settings:ui#notify)**: desktop notifications while the window is in the
   background, minimized, or showing another session: `allow` when a
   permission ask waits for your answer, `done` when a session stops by
@@ -242,12 +441,38 @@ fails with a link to sign up for Copilot Free.
 - **[`[ui] mentions`](settings:ui#mentions)**: `false` turns off the
   `@` picker of files, folders and sessions in the compose box, leaving
   `@` as plain text. On by default.
+- **[`[ui] keep_awake`](settings:ui#keep_awake)**: `true` keeps the
+  computer from going to sleep for want of input while a session open in
+  the window works, here or on another host, and lets it sleep again
+  once none does. A session waiting for your answer, or paused, doesn't
+  count. The display still turns off as it would, and a window kept
+  running in the background lets go. On Linux it asks the desktop
+  portal (GNOME, KDE), else logind. Off by default.
+- **[`[ui] accessibility`](settings:ui#accessibility)**: what assistive
+  tools (dictation, voice control, screen readers) see of the window:
+  its panes, its controls and the text being edited. `auto`, the
+  default, from when one first asks; `on` from the start; `off` for
+  nothing. Read at startup.
 - **[`[ui] font_size`](settings:ui#font_size)**: the text's size in
   pixels, 8 to 40 (17 by default). The View menu's zoom scales it until Prospero exits.
-- **[`[ui] theme`](settings:ui#theme)**: `system`, `dark`, `light` or
-  `gruvbox` (Gruvbox's dark colors, hard contrast), also in View → Theme.
+- **[`[ui] theme`](settings:ui#theme)**: `system`, `dark` or `light`,
+  or the name of a theme of your own (see [Color themes](help:config#color-themes)),
+  also in View → Theme. `system` follows the desktop's light or dark
+  setting as it changes. On Linux that is the desktop portal's, where
+  "no preference" (GNOME's default style) counts as light, and with no
+  portal it is dark.
 - **`[ui] thinking`** and **`[ui] tools`**: whether reasoning and tool
-  output show folded or open in the transcript.
+  output show folded or open in the transcript. With `tail`, reasoning
+  folds, but while it streams its last lines show in a window under its
+  header, the newest always in view, and a running command's output does
+  the same under `tools` (otherwise `tail` folds tools as `auto` does).
+  Once the reasoning ends, or the command, only the header is left,
+  after a second in which the window stays as it was. Every fold the
+  transcript makes by itself waits that second: `auto` folding a
+  command's long output as it ends, or a command moved to the
+  background. A click opens or folds at once.
+- **[`[ui] tail_lines`](settings:ui#tail_lines)**: how many lines that
+  window holds, 2 to 40 (8 by default).
 - **`[ui] count`**: whether folded reasoning's line counts `words` (the
   default) or `characters` as it streams.
 - **`[guard]`**: see [Permissions and asks](help:permissions).

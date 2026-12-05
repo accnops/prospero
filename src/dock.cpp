@@ -14,13 +14,16 @@
 //
 // The presets:
 //   Standard  Sessions over Todo, Transcript over Prompt, and a right
-//             column of Jobs and Log over Plan and Terminal
+//             column of Jobs and Log over Plan and Terminal, with Files
+//             as their tab once a file opens; Settings a tab behind
+//             Transcript, whose shape suits its list beside its page
 //   Compact   Standard without its right column: Jobs behind Todo, Plan
-//             behind Transcript, Log closed, and Terminal under Prompt
+//             and Files behind Transcript, Log closed, and Terminal a tab
+//             behind Prompt
 //   Focus     a session alone: Transcript, Todo and Plan as tabs, over
-//             Prompt
-// Compact and Focus hide Prompt's tab bar, for room; Standard, the
-// first layout, keeps it, so its menu is found.
+//             Prompt, Files among them once a file opens
+// Focus hides Prompt's tab bar, for room; Standard, the first layout,
+// keeps it, so its menu is found, and Compact, for its Terminal tab.
 //
 // A saved layout is kept in the layout file (imgui.ini), a section
 // each, with a line a part in pre-order (dockwrite, dockline):
@@ -61,7 +64,9 @@ enum : i32 {
     PANE_JOBS,
     PANE_LOG,
     PANE_TERMINAL,
+    PANE_FILES,
     PANE_HOSTS,
+    PANE_PERMISSIONS,
     PANE_SETTINGS,
     PANE_HELP,
     PANE_METRICS,
@@ -71,16 +76,19 @@ static_assert(PANE_COUNT <= 32);  // as bits of a u32
 
 static char const *panenames[] = {
     "Sessions", "Transcript", "Prompt", "Todo", "Plan", "Changes", "Jobs", "Log",
-    "Terminal", "Hosts", "Settings", "Help", "Metrics",
+    "Terminal", "Files", "Hosts", "Permissions", "Settings", "Help", "Metrics",
 };
 static_assert(countof(panenames) == PANE_COUNT);
 
 // The panes hidden until asked for: the metrics; the changes, which a
-// click on the session bar's branch shows (ui.cpp drawbranch); and the
-// terminal, which Ctrl+` shows.
+// click on the session bar's branch shows (ui.cpp drawbranch); the
+// files, which a file opened shows; and the permissions, which the
+// session bar's shield shows. The terminal is shown, as Standard shows
+// it, so that a first run finds it beside Plan (#67).
 static b32 panehidden(i32 pane)
 {
-    return pane==PANE_METRICS || pane==PANE_CHANGES || pane==PANE_TERMINAL;
+    return pane==PANE_METRICS || pane==PANE_CHANGES || pane==PANE_FILES ||
+           pane==PANE_PERMISSIONS;
 }
 
 #ifndef PROSPERO_DEVTOOLS
@@ -480,16 +488,19 @@ static Str docknamewhy(Str name)
     return {};
 }
 
-// A preset, as if read from the layout file. Help, Settings and Hosts
-// stay shown or hidden in Standard and Compact, whose side columns have
-// little room for them. Standard shows the terminal as a tab beside
-// Plan, where a first run finds it; Compact, under the prompt, as tall
-// as it, for a command or two; Focus leaves it out, and Ctrl+` brings it
+// A preset, as if read from the layout file. Help and Hosts stay shown
+// or hidden in Standard and Compact, whose side columns have little
+// room for them, and Files too, hidden until a file opens; Focus hides
+// it, and a file opened shows it in the center. Every preset closes
+// Settings, its home a tab behind Transcript, where its list fits
+// beside its page. Standard shows the terminal as a tab beside
+// Plan, where a first run finds it; Compact, as a tab behind the
+// prompt, Ctrl+` going between them; Focus leaves it out, and Ctrl+` brings it
 // back, its shells having run on, in the home dockaddterm gives it under
 // the prompt.
 static DockLayout dockpreset(i32 preset)
 {
-    u32        extras = 1u<<PANE_HELP | 1u<<PANE_SETTINGS | 1u<<PANE_HOSTS;
+    u32        extras = 1u<<PANE_HELP | 1u<<PANE_HOSTS;
     DockLayout l      = {};
     l.name = presetnames[preset];
     switch (preset) {
@@ -502,12 +513,12 @@ static DockLayout dockpreset(i32 preset)
         dockline(&l, "Tabs", "Sessions");
         dockline(&l, "Tabs", "Todo");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
-        dockline(&l, "Center", "Transcript");
+        dockline(&l, "Center", "*Transcript,Settings");
         dockline(&l, "Tabs", "Prompt");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PLAN);
-        dockline(&l, "Tabs", "*Jobs,Log,Help,Settings,Hosts");
-        dockline(&l, "Tabs", "*Plan,Terminal,Changes");
-        l.keep = extras;
+        dockline(&l, "Tabs", "*Jobs,Log,Help,Hosts");
+        dockline(&l, "Tabs", "*Plan,Terminal,Changes,Files,Permissions");
+        l.keep = extras | 1u<<PANE_FILES;
         break;
     case PRESET_COMPACT:
         dockline(&l, "Shown", "Sessions,Transcript,Prompt,Todo,Plan,Jobs,Terminal");
@@ -516,19 +527,17 @@ static DockLayout dockpreset(i32 preset)
         docksplit(&l, DOCK_Y, 1 - LAYOUT_TODO);
         dockline(&l, "Tabs", "Sessions");
         dockline(&l, "Tabs", "*Todo,Jobs,Log");
-        docksplit(&l, DOCK_Y, 1 - 2*LAYOUT_PROMPT);  // the terminal as tall
-        dockline(&l, "Center", "*Transcript,Plan,Changes,Help,Settings,Hosts");
-        docksplit(&l, DOCK_Y, 0.5f);
-        dockline(&l, "Tabs", "Prompt");
-        dockline(&l, "TabBar", "Hidden");
-        dockline(&l, "Tabs", "Terminal");
-        l.keep = extras;
+        docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
+        dockline(&l, "Center", "*Transcript,Plan,Changes,Files,Permissions,Help,"
+                               "Settings,Hosts");
+        dockline(&l, "Tabs", "*Prompt,Terminal");
+        l.keep = extras | 1u<<PANE_FILES;
         break;
     case PRESET_FOCUS:
         dockline(&l, "Shown", "Transcript,Prompt,Todo,Plan");
         docksplit(&l, DOCK_Y, 1 - LAYOUT_PROMPT);
-        dockline(&l, "Center", "*Transcript,Todo,Plan,Changes,Sessions,Jobs,Log,"
-                               "Help,Settings,Hosts");
+        dockline(&l, "Center", "*Transcript,Todo,Plan,Changes,Files,Permissions,"
+                               "Sessions,Jobs,Log,Help,Settings,Hosts");
         dockline(&l, "Tabs", "Prompt");
         dockline(&l, "TabBar", "Hidden");
         break;
@@ -589,5 +598,30 @@ static b32 dockaddterm(DockLayout *l)
     leaf->front = -1;
     docktab(leaf, PANE_TERMINAL);
     l->floats &= ~(1u << PANE_TERMINAL);
+    return 1;
+}
+
+// Give Files a home, if it has none: a tab in the leaf holding Plan,
+// else in the center. Returns whether it changed the layout.
+static b32 dockaddfiles(DockLayout *l)
+{
+    if (dockplaced(l)>>PANE_FILES & 1) {
+        return 0;
+    }
+    i32 at = -1;
+    for (i32 i = 0; i < l->nparts; i++) {
+        DockPart *p = l->parts + i;
+        for (i32 t = 0; t < p->ntabs; t++) {
+            at = p->tabs[t]==PANE_PLAN ? i : at;
+        }
+    }
+    for (i32 i = 0; at<0 && i<l->nparts; i++) {
+        at = l->parts[i].central ? i : at;
+    }
+    if (at < 0) {
+        return 0;
+    }
+    docktab(l->parts + at, PANE_FILES);
+    l->floats &= ~(1u << PANE_FILES);
     return 1;
 }

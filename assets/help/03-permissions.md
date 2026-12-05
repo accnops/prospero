@@ -8,10 +8,31 @@ symbolic link counts as where the link leads.
 Anywhere else, reading as well as writing, the tool asks you first.
 Shell commands do not ask: the agent is told to stay inside the
 working directory, to reach outside it only with the file tools, so
-that you are asked, and not to reach a denied path another way. But
-nothing holds a command to it, and files that commands change cannot
-be undone. After a denial the agent is told to go on without the path
-and, if it cannot finish, to ask you for it when it ends its turn.
+that you are asked, and not to reach a denied path another way. Files
+that commands change cannot be undone. After a denial the agent is
+told to go on without the path and, if it cannot finish, to ask you
+for it when it ends its turn.
+
+In [bash (builtin)](help:sessions#the-sessions-menu), the paths a
+command names itself (its redirections, `source`, `cd`, `test` and
+`[[`, globs, the scripts it runs) are held to these rules: a write
+outside the working directory and the write grants, or of Prospero's
+configuration, and anything at all in a denied path, fails at once
+with a message saying why, without asking, and the agent is pointed to
+the file tools. Plan mode lets such a command write only the plan file
+and the agent's scratch files, and Bypass mode anything but a denied
+path and Prospero's state directory. The programs a command runs
+(`rm`, `cp`, `sed -i`) are not held, and in other shells nothing holds
+a command. A command sees the rules as they were when it started: a
+grant made while a background job runs reaches only later commands.
+
+Commands of your own (`[command NAME]`, see
+[Configuration](help:config#settings-worth-knowing)) are held to the
+same rules for the paths they are given: one outside asks, "Allow rg
+to read PATH?", a path holding a denied one is refused, and a write
+given a folder holding the configuration asks every time. What the
+program then does with a path is its own: a folder hands it everything
+inside.
 
 ## Answering an ask
 
@@ -40,8 +61,48 @@ A write or edit of Prospero's own configuration (its file, and the
 local files it includes) asks every time, even inside the working
 directory, the roots or a directory you always allowed, and offers no
 Always: the file chooses what runs and where the agent may go. Only
-Bypass mode writes it unasked. See
+Bypass mode writes it unasked, or a write grant on the file itself in
+the [Permissions pane](help:permissions#the-permissions-pane). See
 [Configuration](help:config#the-agent-changes-it).
+
+## The Permissions pane
+
+The shield at the top right of the Transcript, or **Permissions...**
+in the Session menu, shows the [Permissions](view:permissions) pane:
+what the agent may reach without asking, in this session and its
+subagents. Grant ahead what you expect it to need, or take back what
+it no longer does. The agent is told of each change before its next
+step. These rules hold the file tools, the paths given to your
+commands, and in bash (builtin) the paths a command names itself
+(above); other shell commands the agent is told to keep to them.
+
+Under **Folders and files**, the workspace comes first: the session's
+folder, the roots and the temporary directories, which you cannot
+change here. Then each path granted or denied, with three boxes:
+
+- **Read**: read it, and everything in it, without asking.
+- **Write**: write there too.
+- **Deny**: the file tools ask there every time, with no Always, even
+  inside the session's folder or a grant; grep and glob leave it out of
+  their results; and Bypass mode refuses it. A grant inside a denied
+  folder opens that part of it again: the deepest rule wins.
+
+Grants made by Always show here too, and can be taken back. Add a path
+in the field at the end, typed with completion. A folder granted for
+writes that holds Prospero's configuration still asks for it; grant
+the file itself for writes to let the agent change it unasked, each
+write reloading it.
+
+The other sections grant the desktop tool's classes (Input covers
+Observe; starting programs always asks), each MCP server's tools, web
+searches and the pages of a site, and container images for subagents,
+as far as the session offers them.
+
+Changes reach the session and its subagents open in this window or
+process. One not open keeps what it had until you change it in its
+own pane. A subagent in a worktree of its own gets a grant or deny in
+its parent's checkout at the same place in its worktree, and a deny
+holds in both.
 
 ## Attended and unattended
 
@@ -79,6 +140,7 @@ cannot ask to plan, so that it neither waits on you nor leaves Bypass),
 and the harness still refuses:
 
 - writes under the state directory, other than the plan file;
+- paths denied in the [Permissions pane](help:permissions#the-permissions-pane);
 - a path that names nothing (one with a NUL byte);
 - a web page whose address never appeared in the conversation, or a
   local one.

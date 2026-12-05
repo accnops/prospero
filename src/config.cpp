@@ -14,31 +14,33 @@
 // settings-window group and description. Loading checks every line
 // against it and adds what it finds to the reader's diagnostics, with
 // file, line and column. Nothing stops the harness from starting: a bad
-// value is an error and falls back to its default, while an unknown
-// key, section kind or enum value is a warning. Secrets are references,
-// key = env:NAME or key = file:PATH, resolved when used. A plaintext
-// secret in the user's own file is used, with a warning; in an included
-// (shared) file it is an error and ignored, as is file:PATH there,
-// which could send any of the user's files (as could a role's
-// prompt_file, refused in a file from the web), and any setting of a
-// [remote] section, which chooses a program to run and where (ssh,
-// path, state, config, deploy), of a [shell] section, which chooses a
-// program to run, or of the [desktop] section, which lets the agent use
-// the screen, an [mcp] section's command, cwd and env.NAME, which run a
-// server, its trust = true and [web] ask = false, which let the agent
-// act unasked, and any other setting that chooses a program to run here
-// (cfgruns): [tools] path_prepend and path_append, which say where
-// programs are found, a [tools] shell other than a keyword (auto, sh,
-// powershell, cmd), [tools] shells and git, and [ui] editor and
-// terminal. A [shell] section counts only where the user's own file has
-// its header (cfgownsection), and an included file's settings in an
-// [mcp] or [web] section that the user's own file defines (its url or
-// command, its search or url) are ignored (cfgsealed): it may define
-// those, but not change the user's. The user's file may add to an
-// included one's, a token or key say. What an endpoint or MCP server
-// would send to a url a web include gives (an env:NAME, a secret or
-// header of the user's own, trust = true) holds only for a url the user
-// approved it for (cfgcreds), as the engine keeps them.
+// value is an error and falls back to its default, while an unknown key,
+// section kind or enum value is a warning. Secrets are references, key =
+// env:NAME or key = file:PATH, resolved when used. A plaintext secret in
+// the user's own file is used, with a warning; in an included (shared)
+// file it is an error and ignored, as is file:PATH there, which could
+// send any of the user's files (as could a role's prompt_file, refused
+// in a file from the web), and any setting of a [remote] section, which
+// chooses a program to run and where (ssh, path, state, config, deploy),
+// of a [shell] section, which chooses a program to run, or of a
+// [command] section, which chooses a program and what the agent may give
+// it, or of the [desktop] section, which lets the agent use the screen,
+// an [mcp] section's command, cwd and env.NAME, which run a server, its
+// trust = true and [web] ask = false, which let the agent act unasked,
+// and any other setting that chooses a program to run here (cfgruns):
+// [tools] path_prepend and path_append, which say where programs are
+// found, a [tools] shell other than a keyword (auto, sh, powershell,
+// cmd, builtin or bash (builtin)), [tools] shells and git, and [ui]
+// editor, editor_line, editor_remote and terminal. A [shell] or
+// [command] section counts only where the user's own file has its header
+// (cfgownsection), and an included file's settings in an [mcp] or [web]
+// section that the user's own file defines (its url or command, its
+// search or url) are ignored (cfgsealed): it may define those, but not
+// change the user's. The user's file may add to an included one's, a
+// token or key say. What an endpoint or MCP server would send to a url a
+// web include gives (an env:NAME, a secret or header of the user's own,
+// trust = true) holds only for a url the user approved it for
+// (cfgcreds), as the engine keeps them.
 //
 // Edits (cfgset) go to the user's file only, never into an include,
 // through iniedit: one changed line, with comments, blank lines and
@@ -78,14 +80,15 @@
 //   is an error and is ignored, never cached, so a cached copy that does
 //   match stays in use; a cached copy that does not match is never used.
 //
-// Only the user's own file chooses what runs: its [remote] and [shell]
-// sections, its MCP servers' commands, a shell, git, the editor, and
-// where programs are found. An included file's [remote], [shell],
-// [container] and [desktop] settings, those of cfgruns and plaintext secrets are
-// ignored, so a shared file, local or from the web, can point the
-// harness at endpoints, models, MCP servers by url and search services,
-// and reach the environment variables that env:NAME names, but cannot
-// run anything, nor let the agent act without asking.
+// Only the user's own file chooses what runs: its [remote], [shell] and
+// [command] sections, its MCP servers' commands, a shell, git, the
+// editor, and where programs are found. An included file's [remote],
+// [shell], [command], [container] and [desktop] settings, those of
+// cfgruns and plaintext secrets are ignored, so a shared file, local or
+// from the web, can point the harness at endpoints, models, MCP
+// servers by url and search services, and reach the environment
+// variables that env:NAME names, but cannot run anything, nor let the
+// agent act without asking.
 // (A shared [role] may list desktop in its tools, which matters only
 // once the user's own [desktop] offer says roles.)
 //
@@ -134,8 +137,8 @@
 // lists every file read, in load order. Settings list every schema key
 // of the top level and of the unnamed kinds ([guard], [tools],
 // [instructions], [skills], [ui] and [host]), and of each named [endpoint],
-// [model], [role], [shell], [remote] and [mcp] section that exists, in
-// schema order, but for families of keys (env.NAME), which only a
+// [model], [role], [shell], [remote], [mcp] and [command] section that
+// exists, in schema order, but for families of keys (env.NAME), which only a
 // model's templates (template.NAME) show. A
 // value is the one in effect as written, or its default ("default":1,
 // with file "" and line 0, or where the key is set empty); "valid":0
@@ -158,8 +161,10 @@
 // and template.
 //
 // In config.set, kind and name "" (or absent) are the top level, and a
-// null value removes the key. The reply's line is where the key now is
-// in the user's file (0 after a removal). A value invalid for its type,
+// null value removes the key, or writes it empty, the default, over an
+// include that alone sets it, the reply's over naming the include's
+// FILE:LINE. The reply's line is where the key now is in the user's
+// file (0 after a removal). A value invalid for its type,
 // or a plaintext secret, is refused before anything is written, and an
 // edit whose value is not the one in effect afterward fails, saying
 // which file decides. Both replies carry the diagnostics of the
@@ -206,22 +211,25 @@ enum : i32 {
     CFG_STRING,
     CFG_INT,      // a whole number
     CFG_NUMBER,
-    CFG_SECONDS,  // a number above 0, fractions allowed
+    CFG_SECONDS,  // above 0: a number, fractions allowed, or in units
+                  // as parsesecs reads them, 15m or 1h30m
     CFG_BOOL,     // true/false, yes/no, on/off, 1/0
     CFG_ENUM,     // one of the choices
     CFG_URL,      // http:// or https://
     CFG_SECRET,   // env:NAME, or file:PATH
     CFG_LIST,     // words from the choices, separated by blanks or commas
     CFG_PATHS,    // absolute or ~ paths, separated by ;
-    CFG_TIMES,    // seconds, each above 0, separated by blanks
+    CFG_TIMES,    // seconds as CFG_SECONDS, each above 0, separated by
+                  // blanks
     CFG_TEMPLATE, // a chat template argument: true, false, a number, else
                   // a string (always, when quoted)
+    CFG_COLOR,    // #rgb or #rrggbb
     CFG_NTYPES,
 };
 
 static Str cfgtypenames[] = {
     "string", "int", "number", "seconds", "bool", "enum", "url", "secret",
-    "list", "paths", "times", "template",
+    "list", "paths", "times", "template", "color",
 };
 static_assert(countof(cfgtypenames) == CFG_NTYPES);
 
@@ -241,11 +249,13 @@ static CfgKind cfgkinds[] = {
     {"tools",    0, "Background jobs, stopping commands, and search"},
     {"shell",    1, "A shell for the agent's commands: its program, environment and description"},
     {"instructions", 0, "Instruction files for the agent: AGENTS.md and the like"},
+    {"plan",     0, "Plan mode: instructions of your own for the agent while it plans"},
     {"skills",   0, "Skills: SKILL.md instructions the agent uses as a task calls for them"},
     {"memory",   0, "Project memory: the agent's notes for later sessions in a project"},
     {"worktree", 0, "Worktree sessions: each in a git worktree and branch of its own"},
     {"sessions", 0, "Sessions deleted: how long the Trash keeps them"},
     {"ui",       0, "How the GUI looks, and when it tells you of a session"},
+    {"theme",    1, "A color theme, which [ui] theme picks: colors laid over a built-in theme's"},
     {"terminal", 0, "The Terminal pane: the shell its tabs run, their history and copying"},
     {"desktop",  0, "The desktop tool: seeing the screen, and the mouse and keyboard"},
     {"web",      0, "Web search and reading web pages: the web_search and web_fetch tools"},
@@ -253,6 +263,7 @@ static CfgKind cfgkinds[] = {
     {"remote",   1, "An engine on another machine, reached over ssh, by a command, or in a WSL distro"},
     {"container", 0, "Container sessions: Docker or Podman containers made for sessions"},
     {"mcp",      1, "An MCP server, whose tools the agent may use"},
+    {"command",  1, "A program the agent runs as a tool of its own, with no shell: its usage and the paths it takes"},
 };
 
 // A key ending in a dot names a family: any key with that prefix, as
@@ -274,14 +285,26 @@ static CfgKey cfgschema[] = {
     {"", "model", CFG_STRING, "", {}, {}, "general",
      "Model for new sessions: ENDPOINT/MODEL, or MODEL as the endpoint "
      "names it, at the endpoint above, else at one that lists it"},
+    {"", "effort", CFG_ENUM, "", {}, "none minimal low medium high xhigh max",
+     "general", "Effort for new sessions, as picked from the Prompt: one "
+     "their model takes, else its own default ([model] effort)"},
+    {"", "role", CFG_STRING, "", {}, {}, "general",
+     "Role for new sessions you start, a [role] name or a built-in one "
+     "(explore, general), picked at first in the new session dialog; by "
+     "default none, the usual session"},
+    {"", "compactor", CFG_STRING, "", {}, {}, "general",
+     "Model that summarizes long conversations, ENDPOINT/MODEL or MODEL at "
+     "the endpoint above, for a model whose endpoint and own section name "
+     "none; by default the session's own model"},
 
     {"endpoint", "kind", CFG_ENUM, "openai", {},
-     "openai anthropic responses chatgpt copilot",
+     "openai anthropic responses chatgpt copilot builtin",
      "endpoint", "The API it speaks: openai (Chat Completions), anthropic "
      "(Messages), responses (OpenAI's Responses), chatgpt (Responses at "
-     "ChatGPT, signed in with a ChatGPT account instead of a key), or "
+     "ChatGPT, signed in with a ChatGPT account instead of a key), "
      "copilot (GitHub Copilot, signed in with a GitHub account, each model "
-     "in the format it takes)"},
+     "in the format it takes), or builtin (the built-in model, Gemma 4 "
+     "E2B, which Prospero's window runs on this computer, with no url)"},
     {"endpoint", "url", CFG_URL, "", {}, {}, "endpoint",
      "Base URL: chat requests go to URL/v1/chat/completions, for kind "
      "anthropic to URL/v1/messages, for responses and chatgpt to "
@@ -317,6 +340,11 @@ static CfgKey cfgschema[] = {
      "last repeating"},
     {"endpoint", "slow_retry_budget", CFG_SECONDS, "7200", {}, {}, "retries",
      "Seconds of slow retries before a turn gives up"},
+    {"endpoint", "compactor", CFG_STRING, "", {}, {}, "endpoint",
+     "Model that summarizes the long conversations of this endpoint's "
+     "models, MODEL or ENDPOINT/MODEL, for one whose section names none, "
+     "or own for the session's own model; by default the general "
+     "compactor, else the session's own model"},
     {"endpoint", "max_concurrent", CFG_INT, "", {}, {}, "capacity",
      "Most requests in flight at once, by default no limit"},
     {"endpoint", "max_models", CFG_INT, "", {}, {}, "capacity",
@@ -334,10 +362,21 @@ static CfgKey cfgschema[] = {
      "Field that returns the model's reasoning to it in later requests, "
      "or none"},
     {"model", "context", CFG_INT, "", {}, {}, "model",
-     "Context limit in tokens, for a server that does not report it"},
+     "Context limit in tokens, for a server that does not report it, or "
+     "less than one reports, to compact sooner"},
+    {"model", "price", CFG_STRING, "", {}, {}, "model",
+     "Dollars per million tokens, for the cost a session shows: INPUT "
+     "OUTPUT [CACHE_READ [CACHE_WRITE]] (by default a tenth of input and a "
+     "quarter more than input), 0 if free, or none for no price; by "
+     "default Anthropic's list prices for its models"},
     {"model", "compactor", CFG_STRING, "", {}, {}, "model",
      "Model that summarizes long conversations, MODEL or ENDPOINT/MODEL, "
-     "by default this one"},
+     "or own for this one; by default its endpoint's compactor, else the "
+     "general one, else this one"},
+    {"model", "titler", CFG_STRING, "", {}, {}, "model",
+     "Model that titles a session after its first turn, MODEL or "
+     "ENDPOINT/MODEL, by default this one on the conversation so far, or "
+     "none to keep the first prompt as the title"},
     {"model", "fallback", CFG_STRING, "", {}, {}, "model",
      "Models to use in turn when this one fails or hits a usage limit, "
      "each MODEL or ENDPOINT/MODEL"},
@@ -360,6 +399,12 @@ static CfgKey cfgschema[] = {
     {"model", "thinking_display", CFG_ENUM, "summarized", {},
      "summarized omitted", "model",
      "Anthropic: summarized reasoning to show, or omitted"},
+    {"model", "inline_tools", CFG_ENUM, "auto", {}, "auto yes no", "model",
+     "Anthropic: whether tools that join mid-session (an MCP server ready "
+     "late, or opened, a tool turned on) are defined in the conversation "
+     "where they join, by the inline-tools beta, which keeps the prompt "
+     "cache, rather than added to the tools, which rewrites it: auto (at "
+     "api.anthropic.com, for the models known to take it), yes, or no"},
     {"model", "effort", CFG_ENUM, "", {}, "none minimal low medium high xhigh max",
      "model", "How much the model thinks and writes, by default its own "
      "default: Anthropic's output_config.effort (low to max), the "
@@ -421,7 +466,7 @@ static CfgKey cfgschema[] = {
      "Sampling seed, sent only when set"},
     {"model", "max_tokens", CFG_INT, "", {}, {}, "sampling",
      "Most tokens in one response, sent only when set (always for kind "
-     "anthropic: by default 32000, at most the model's limit)"},
+     "anthropic: by default the model's limit as listed, else 32000)"},
     {"model", "template.", CFG_TEMPLATE, "", {}, {}, "template",
      "template.NAME = VALUE: an argument of the chat template, sent in "
      "chat_template_kwargs to an OpenAI-compatible server (never to kind "
@@ -436,19 +481,30 @@ static CfgKey cfgschema[] = {
      "A file of instructions added to the system prompt after prompt, read "
      "when a session starts: absolute, under ~, or relative to the file "
      "that sets it, at most 256 KiB; not from an include by URL"},
+    {"role", "skills", CFG_STRING, "", {}, {}, "role",
+     "Skills always loaded in the role's sessions, after [skills] load's, "
+     "read left to right: NAME adds one and -NAME takes one away, as in "
+     "\"-notes review\"; each one's instructions go in the system "
+     "prompt, so the agent need not call for them"},
     {"role", "endpoint", CFG_STRING, "", {}, {}, "role",
      "Endpoint for the role, by default the session's, or a subagent's parent's"},
     {"role", "model", CFG_STRING, "", {}, {}, "role",
      "Model for the role, MODEL or ENDPOINT/MODEL, by default the "
      "session's, or for a subagent its parent's [model] subagent_model, "
      "else the parent's own"},
-    {"role", "tools", CFG_LIST, TOOLS_DEFAULT, {}, TOOLS_DEFAULT " desktop * default",
+    {"role", "tools", CFG_LIST, TOOLS_DEFAULT, {}, TOOLS_DEFAULT " desktop enter_plan_mode exit_plan_mode ask_user * default",
      "role", "Tools the role may use, read left to right: * is every tool, "
      "default those a role has unless it says, and -NAME takes one away, "
-     "as in \"default desktop\" or \"* -shell\"; desktop also needs "
-     "[desktop] offer. MCP tools come with a role that names no tools; "
-     "one that does names them, mcp__SERVER for a server's every tool or "
-     "mcp__SERVER__TOOL for one, or * for all"},
+     "as in \"default desktop\" or \"* -shell\"; a list that begins "
+     "with +NAME or -NAME changes the tools the role has without one, as "
+     "\"+rg\" for explore's and rg; desktop also needs "
+     "[desktop] offer. Plan mode's tools and ask_user come only by name: "
+     "exit_plan_mode lets you plan in the role's sessions, "
+     "enter_plan_mode lets its agent ask to, and ask_user lets it ask "
+     "you questions where you attend it, never as a subagent. MCP tools "
+     "and commands come with a role that names no tools; one that does "
+     "names them, mcp__SERVER for a server's every tool or "
+     "mcp__SERVER__TOOL for one, a [command] by its NAME, or * for all"},
 
     {"guard", "roots", CFG_PATHS, "", {}, {}, "guard",
      "More directories the file tools may use, separated by ;"},
@@ -470,21 +526,27 @@ static CfgKey cfgschema[] = {
      "or more"},
     {"tools", "job_timeout_max", CFG_SECONDS, "7200", {}, {}, "tools",
      "Most seconds the agent may ask for a background job to run"},
-    {"tools", "auto_resume", CFG_INT, "5", {}, {}, "tools",
+    {"tools", "auto_resume", CFG_INT, "30", {}, {}, "tools",
      "Turns a session may start by itself in an hour, to report background "
-     "jobs that ended while it was idle; 0 for none"},
+     "jobs, or terminal commands it waited for, that ended while it was "
+     "idle; 0 for none, -1 for no limit"},
     {"tools", "stop_grace", CFG_SECONDS, "", {}, {}, "tools",
      "Seconds between asking a command to stop (SIGTERM, or CTRL_BREAK on "
-     "Windows) and killing it (default: 2, or 3 on Windows)"},
+     "Windows) and killing it (default: 2, or 3 on Windows). bash (builtin) "
+     "takes the ask (on Windows as an event, not CTRL_BREAK) to its "
+     "programs too, but kills any still running once its command ends, "
+     "so they get no grace of their own yet"},
     {"tools", "shell", CFG_STRING, "auto", {}, {}, "tools",
-     "The agent's shell for new sessions: auto, sh, powershell, cmd, a "
-     "[shell] section by its name, or an executable, by its path or its "
-     "name on PATH. auto is a POSIX sh, or on Windows sh.exe or busybox.exe "
-     "next to Prospero or on PATH, then PowerShell, then cmd"},
+     "The agent's shell for new sessions: auto, sh, powershell, cmd, "
+     "builtin, a [shell] section by its name, or an executable, by its "
+     "path (~/ the home directory) or its name on PATH. auto is a POSIX "
+     "sh, or on Windows sh.exe or busybox.exe next to Prospero or on PATH, "
+     "then PowerShell, then cmd. builtin is bash (builtin), the bash 5.3 "
+     "in Prospero itself, whose commands start where the last one left off"},
     {"tools", "shells", CFG_STRING, "", {}, {}, "tools",
      "Shells the agent may run a command in, besides the session's: "
-     "[shell] sections or sh, powershell and cmd, by name, separated by "
-     "blanks"},
+     "[shell] sections or sh, powershell, cmd and builtin, by name, "
+     "separated by blanks"},
     {"tools", "path_prepend", CFG_PATHS, "", {}, {}, "tools",
      "Directories to find programs in before PATH, separated by ;: for the "
      "agent's commands, its shell, ripgrep, and what Prospero runs itself "
@@ -504,10 +566,14 @@ static CfgKey cfgschema[] = {
     {"tools", "task_budget", CFG_INT, "200", {}, {}, "tools",
      "Model requests a subagent may make before it is told to wrap up and "
      "report; it is stopped at half as many again"},
+    {"tools", "mcp_lazy", CFG_BOOL, "false", {}, {}, "tools",
+     "Whether MCP servers are lazy, unless their section says: started only "
+     "once the agent opens one (open_mcp_server)"},
 
     {"shell", "program", CFG_STRING, "", {}, {}, "shell",
-     "Its executable, by its path or its name on PATH, or sh, powershell "
-     "or cmd as [tools] shell finds them; by default the section's name. "
+     "Its executable, by its path (~/ the home directory) or its name on "
+     "PATH, or sh, powershell, cmd "
+     "or builtin as [tools] shell finds them; by default the section's name. "
      "wsl runs commands in WSL's sh"},
     {"shell", "distro", CFG_STRING, "", {}, {}, "shell",
      "For program = wsl: the WSL distribution to run in, by its name as "
@@ -534,6 +600,17 @@ static CfgKey cfgschema[] = {
      "instructions", "File names to load from each directory, the first "
      "found in each, separated by blanks"},
 
+    {"plan", "prompt", CFG_STRING, "", {}, {}, "plan",
+     "Instructions of your own for plan mode, added to what Prospero tells "
+     "the agent each time plan mode turns on, and again after a "
+     "compaction while it is on, never to the system prompt; for a "
+     "session's agent, not for its subagents, which only report what "
+     "they find"},
+    {"plan", "prompt_file", CFG_STRING, "", {}, {}, "plan",
+     "A file of plan mode instructions added after prompt, read each time "
+     "plan mode turns on: absolute, under ~, or relative to the file that "
+     "sets it, at most 256 KiB; not from an include by URL"},
+
     {"skills", "enabled", CFG_BOOL, "true", {}, {}, "skills",
      "Offer skills: SKILL.md files in .claude/skills, .agents/skills, "
      ".cursor/skills and .codex/skills of the project, and in the "
@@ -547,6 +624,15 @@ static CfgKey cfgschema[] = {
     {"skills", "disabled", CFG_STRING, "", {}, {}, "skills",
      "Names of skills left out altogether, from the agent and from "
      "/NAME, separated by blanks; prospero is Prospero's own"},
+    {"skills", "load", CFG_STRING, "", {}, {}, "skills",
+     "Names of skills always loaded in every session, separated by "
+     "blanks: each one's instructions go in the system prompt, so the "
+     "agent need not call for them; a role's skills may take one away "
+     "with -NAME"},
+    {"skills", "share", CFG_STRING, "yes", {}, {}, "skills",
+     "Which of your own skills (never a project's) thin remotes may use, "
+     "as they relay through this computer: yes, no, or their names, "
+     "separated by blanks"},
 
     {"memory", "enabled", CFG_BOOL, "true", {}, {}, "memory",
      "Give new sessions in a project the memory tool and the project's "
@@ -608,18 +694,25 @@ static CfgKey cfgschema[] = {
      "once, back to images: the prompt cache then hits between those "
      "steps; 0 leaves one out at each new image"},
 
-    {"ui", "theme", CFG_ENUM, "system", {}, "system dark light gruvbox", "ui",
-     "Colors: dark, light, or system to follow the operating system"},
-    {"ui", "thinking", CFG_ENUM, "fold", {}, "fold open hide", "ui",
+    {"ui", "theme", CFG_ENUM, "system", {}, "system dark light", "ui",
+     "Colors: dark, light, system to follow the operating system, or "
+     "the name of a [theme NAME]"},
+    {"ui", "thinking", CFG_ENUM, "fold", {}, "fold tail open hide", "ui",
      "Reasoning in the transcript: fold to a line that counts it as it "
+     "streams, tail to that line with its last lines under it while it "
      "streams, open, or hide"},
     {"ui", "count", CFG_ENUM, "words", {}, "words characters", "ui",
      "What folded reasoning's line counts as it streams: words or "
      "characters"},
-    {"ui", "tools", CFG_ENUM, "auto", {}, "auto fold open", "ui",
+    {"ui", "tools", CFG_ENUM, "auto", {}, "auto tail fold open", "ui",
      "Tool output in the transcript: auto folds reads, writes, todo lists, "
-     "background jobs and long shell output and opens failures; fold or "
-     "open every row"},
+     "background jobs and long shell output and opens failures; tail does "
+     "too, but shows a running command's last lines; fold or open every "
+     "row"},
+    {"ui", "tail_lines", CFG_INT, "8", {}, {}, "ui",
+     "Lines a tail shows, 2 to 40: reasoning's while it streams (thinking "
+     "= tail), a command's while it runs (tools = tail), or a row "
+     "Ctrl+clicked"},
     {"ui", "font_size", CFG_NUMBER, "17", {}, {}, "ui",
      "Text size in pixels at 100% display scale, 8 to 40; the View "
      "menu's zoom scales it until Prospero exits"},
@@ -631,18 +724,66 @@ static CfgKey cfgschema[] = {
      "(NotoSansCJK.ttc#2); none for none. Read at startup"},
     {"ui", "editor", CFG_STRING, "", {}, {}, "ui",
      "The command that opens a draft in an editor (Ctrl+G, or the compose "
-     "box's menu), given the file as one more word; it must wait until the "
-     "editing is done, as code --wait, subl -w or gvim -f do, and run a "
-     "window of its own, since there is no terminal. Empty: $VISUAL, else "
-     "$EDITOR, else on macOS the default text editor (open -W -n -t), "
-     "which must be quit. A GUI started from the Finder or a desktop menu "
+     "box's menu), a plan or the configuration file, given the file as one "
+     "more word; for those it must wait until the editing is done, as code "
+     "--wait, subl -w or gvim -f do, and for a draft or the configuration "
+     "file run a window of its own, since there is no terminal. Empty: "
+     "$VISUAL, else $EDITOR, else on macOS the default text editor (open -W "
+     "-n -t), which must be quit; on macOS a terminal editor named only by "
+     "$VISUAL or $EDITOR gives way to it for those two. Files' Open in "
+     "editor and Edit plan run a terminal editor (vim, nvim, nano, hx, "
+     "emacs -nw) in a Terminal tab of the session, Approve waiting for a "
+     "plan's to exit, on Linux and "
+     "macOS through the login shell, which can test PROSPERO_EDIT_FILE to "
+     "skip an exec tmux (on Windows found on PATH, run by cmd.exe). "
+     "Another host's file (ssh, WSL, a container) opens in a Terminal tab "
+     "there, with this editor only if it runs in a terminal: as written on "
+     "a host of the same OS family, else by its name alone (nvim); "
+     "otherwise that host's own $VISUAL or $EDITOR runs, else vi, never "
+     "this computer's. An editor with a window of its own still opens a "
+     "container's mounted folder or a WSL distro's file here, and an ssh "
+     "remote's file here too where it reaches it by ssh itself: gvim, mvim, "
+     "and vim or nvim in a terminal window of its own, through scp://; emacs "
+     "and emacsclient through /ssh: (not for a Windows host); else [ui] "
+     "editor_remote. An ssh remote's plan opens the same way, read again "
+     "there once the editor exits. "
+     "A GUI started from the Finder or a desktop menu "
      "has no shell environment: no $VISUAL, no $EDITOR, and its PATH may "
      "lack the editor, so name it in full here, or add its directory to "
-     "[tools] path_prepend"},
+     "[tools] path_prepend. On Windows its program is looked for here, by "
+     "its full path or on PATH, and cmd.exe runs it by the full path found: "
+     "never from the file's folder, nor by a relative path"},
+    {"ui", "editor_line", CFG_STRING, "", {}, {}, "ui",
+     "The command that Files' Open in editor runs, for an editor whose "
+     "arguments for a line are not known: {file} the file's path, quoted "
+     "already: do not put it in quotes, "
+     "{line} its line, {col} its column (1 if none), as in "
+     "myedit --goto {file}:{line}; with no {file}, the path goes last. "
+     "Empty: [ui] editor's command, with the arguments its editor takes "
+     "(code -g, zed, subl, gvim +N, emacs, JetBrains --line and others). "
+     "An editor with a window of its own is not waited for; one that runs "
+     "in a terminal runs in a Terminal tab, as for [ui] editor. On Linux "
+     "with no editor set at all, the tab runs the login shell's $VISUAL or "
+     "$EDITOR, else vi. Another host's file gets it only on a host of the "
+     "same OS family, and only when it runs in a terminal; else as [ui] "
+     "editor says, except that an ssh remote's file opens here in a known "
+     "editor that reaches it by ssh (gvim, emacs), {file} its address"},
+    {"ui", "editor_remote", CFG_STRING, "", {}, {}, "ui",
+     "The command that opens an ssh remote's file here, in an editor that "
+     "reaches it by ssh itself: Files' Open in editor, and Edit plan for a "
+     "plan there, for which it must wait, as [ui] editor must. As [ui] "
+     "editor_line: {file} the path there and {host} the remote's ssh "
+     "destination as written, each quoted already: do not put them in "
+     "quotes; {line} the line, {col} the column (1 if none); with no "
+     "{file}, the path goes last. For example fresh ssh://{host}{file}, or "
+     "gvim --remote-silent +{line} scp://{host}/{file}. Empty: the address "
+     "a known editor takes (gvim, mvim, vim or nvim in a window: scp://; "
+     "emacs, emacsclient: /ssh:), else a Terminal tab there. It must open "
+     "a window of its own; its ssh has no terminal to ask in"},
     {"ui", "terminal", CFG_STRING, "", {}, {}, "ui",
      "The terminal that a session's Open in external terminal opens in its folder: "
      "on macOS an application's name (Terminal, iTerm, Ghostty), elsewhere "
-     "a program (wt.exe, konsole, kitty). Empty: Terminal on macOS, Windows "
+     "a program (wt.exe, konsole, kitty), ~/ the home directory. Empty: Terminal on macOS, Windows "
      "Terminal or else a console of its own on Windows, and elsewhere "
      "$TERMINAL or the first found of ptyxis, gnome-terminal, kgx, konsole, "
      "xfce4-terminal, x-terminal-emulator, alacritty, kitty, wezterm, foot, "
@@ -651,11 +792,105 @@ static CfgKey cfgschema[] = {
      "Whether @ at a word's start in the compose box opens the picker of "
      "the session's files and folders and other sessions; false leaves @ "
      "as plain text, and a message carries no mentioned sessions' ids"},
+    {"ui", "accessibility", CFG_ENUM, "auto", {}, "auto on off", "ui",
+     "What assistive tools see of the window, its panes, controls and the "
+     "text being edited, for dictation, voice control and screen readers: "
+     "auto from when one first asks, on from the start, off for nothing. "
+     "Read at startup"},
     {"ui", "notify", CFG_LIST, "allow done", {}, "allow done none", "ui",
      "Desktop notifications while you look elsewhere: allow when an "
      "ask waits for you (a permission, a plan to approve, the agent's "
      "questions), done when a session stops by itself "
      "(finished, failed or out of budget); none for neither"},
+    {"ui", "keep_awake", CFG_BOOL, "false", {}, {}, "ui",
+     "Whether the system is kept from sleeping for want of input while a "
+     "session open in the window works; not while it waits for your answer "
+     "or is paused. The display still turns off as it would"},
+
+    // [theme NAME]: theme.cpp maps each color to the palette (themekeys),
+    // and theme_test checks that the two lists agree
+    {"theme", "base", CFG_ENUM, "dark", {}, "dark light", "theme",
+     "The built-in theme it starts from, dark or light, which also picks the window frame's and the stock controls' shading; every color not set here is that theme's"},
+    {"theme", "gap", CFG_COLOR, "", {}, {}, "theme", "Between docked panes"},
+    {"theme", "panel", CFG_COLOR, "", {}, {}, "theme", "Panes' background, and menus'"},
+    {"theme", "panel_text", CFG_COLOR, "", {}, {}, "theme", "Text in panes, menus and dialogs"},
+    {"theme", "panel_dim", CFG_COLOR, "", {}, {}, "theme", "Hints and disabled text, on panel and field"},
+    {"theme", "field", CFG_COLOR, "", {}, {}, "theme", "Text fields' background; unset, field_hover and field_active follow it"},
+    {"theme", "field_hover", CFG_COLOR, "", {}, {}, "theme", "A field under the pointer"},
+    {"theme", "field_active", CFG_COLOR, "", {}, {}, "theme", "A field being edited or pressed"},
+    {"theme", "row_selected", CFG_COLOR, "", {}, {}, "theme", "A selected row, as the session shown in the sidebar"},
+    {"theme", "row_hover", CFG_COLOR, "", {}, {}, "theme", "A row under the pointer"},
+    {"theme", "row_pressed", CFG_COLOR, "", {}, {}, "theme", "A row pressed"},
+    {"theme", "button", CFG_COLOR, "", {}, {}, "theme", "Buttons; unset, button_hover and button_pressed follow it"},
+    {"theme", "button_hover", CFG_COLOR, "", {}, {}, "theme", "A button under the pointer"},
+    {"theme", "button_pressed", CFG_COLOR, "", {}, {}, "theme", "A button pressed"},
+    {"theme", "toggle_on", CFG_COLOR, "", {}, {}, "theme", "A toggle that is on; unset, toggle_on_hover follows it"},
+    {"theme", "toggle_on_hover", CFG_COLOR, "", {}, {}, "theme", "A toggle that is on, under the pointer"},
+    {"theme", "progress", CFG_COLOR, "", {}, {}, "theme", "Progress bars, under panel_text"},
+    {"theme", "tab_bar", CFG_COLOR, "", {}, {}, "theme", "Behind panes' tabs"},
+    {"theme", "tab_bar_focused", CFG_COLOR, "", {}, {}, "theme", "Behind the tabs of the pane with focus"},
+    {"theme", "tab", CFG_COLOR, "", {}, {}, "theme", "Panes' and terminals' tabs, under panel_text"},
+    {"theme", "tab_selected", CFG_COLOR, "", {}, {}, "theme", "The selected tab, under panel_text"},
+    {"theme", "accent", CFG_COLOR, "", {}, {}, "theme", "Check marks, sliders, the line on the focused tab, a divider under the pointer, where a dragged pane docks"},
+    {"theme", "border", CFG_COLOR, "", {}, {}, "theme", "Borders and separators"},
+    {"theme", "scrollbar", CFG_COLOR, "", {}, {}, "theme", "Scrollbars; unset, scrollbar_hover and scrollbar_pressed follow it"},
+    {"theme", "scrollbar_hover", CFG_COLOR, "", {}, {}, "theme", "A scrollbar under the pointer"},
+    {"theme", "scrollbar_pressed", CFG_COLOR, "", {}, {}, "theme", "A scrollbar dragged"},
+    {"theme", "scrollbar_track", CFG_COLOR, "", {}, {}, "theme", "Behind a scrollbar"},
+    {"theme", "menu_bar", CFG_COLOR, "", {}, {}, "theme", "The menu bar, under panel_text"},
+    {"theme", "text", CFG_COLOR, "", {}, {}, "theme", "The transcript's text"},
+    {"theme", "text_dim", CFG_COLOR, "", {}, {}, "theme", "Headers and secondary text in the transcript"},
+    {"theme", "reasoning", CFG_COLOR, "", {}, {}, "theme", "Reasoning and notes"},
+    {"theme", "link", CFG_COLOR, "", {}, {}, "theme", "Links"},
+    {"theme", "code", CFG_COLOR, "", {}, {}, "theme", "Code spans in Markdown"},
+    {"theme", "code_block", CFG_COLOR, "", {}, {}, "theme", "Code blocks' background"},
+    {"theme", "code_block_text", CFG_COLOR, "", {}, {}, "theme", "Plain text in code blocks"},
+    {"theme", "table_header", CFG_COLOR, "", {}, {}, "theme", "Table header rows' background"},
+    {"theme", "quote", CFG_COLOR, "", {}, {}, "theme", "A quote's bar"},
+    {"theme", "rule", CFG_COLOR, "", {}, {}, "theme", "Rules, table grids and borders"},
+    {"theme", "list_marker", CFG_COLOR, "", {}, {}, "theme", "List bullets and numbers"},
+    {"theme", "selection", CFG_COLOR, "", {}, {}, "theme", "Selected text's background"},
+    {"theme", "selection_text", CFG_COLOR, "", {}, {}, "theme", "Selected text"},
+    {"theme", "user_message", CFG_COLOR, "", {}, {}, "theme", "Your messages' background"},
+    {"theme", "tool_row", CFG_COLOR, "", {}, {}, "theme", "Tool rows' background"},
+    {"theme", "ask_card", CFG_COLOR, "", {}, {}, "theme", "Ask cards' background"},
+    {"theme", "tool_summary", CFG_COLOR, "", {}, {}, "theme", "A tool row's arguments, an ask's path"},
+    {"theme", "tool_output", CFG_COLOR, "", {}, {}, "theme", "A tool's output in its row; unset, it follows code"},
+    {"theme", "syntax_comment", CFG_COLOR, "", {}, {}, "theme", "Comments in code blocks"},
+    {"theme", "syntax_keyword", CFG_COLOR, "", {}, {}, "theme", "Keywords in code blocks"},
+    {"theme", "syntax_type", CFG_COLOR, "", {}, {}, "theme", "Types in code blocks"},
+    {"theme", "syntax_string", CFG_COLOR, "", {}, {}, "theme", "Strings in code blocks"},
+    {"theme", "syntax_number", CFG_COLOR, "", {}, {}, "theme", "Numbers in code blocks"},
+    {"theme", "syntax_preprocessor", CFG_COLOR, "", {}, {}, "theme", "Preprocessor lines in code blocks"},
+    {"theme", "syntax_variable", CFG_COLOR, "", {}, {}, "theme", "Variables in code blocks"},
+    {"theme", "syntax_function", CFG_COLOR, "", {}, {}, "theme", "Function names in code blocks"},
+    {"theme", "diff_inserted", CFG_COLOR, "", {}, {}, "theme", "Lines a diff adds"},
+    {"theme", "diff_deleted", CFG_COLOR, "", {}, {}, "theme", "Lines a diff removes"},
+    {"theme", "diff_header", CFG_COLOR, "", {}, {}, "theme", "A diff's headers"},
+    {"theme", "ok", CFG_COLOR, "", {}, {}, "theme", "Succeeded and done, as text"},
+    {"theme", "error", CFG_COLOR, "", {}, {}, "theme", "Failed, as text"},
+    {"theme", "waiting", CFG_COLOR, "", {}, {}, "theme", "Waiting, asking and stalled, as text"},
+    {"theme", "running", CFG_COLOR, "", {}, {}, "theme", "Running and streaming, as text"},
+    {"theme", "alarm", CFG_COLOR, "", {}, {}, "theme", "The metrics overlay's alarm"},
+    {"theme", "term_black", CFG_COLOR, "", {}, {}, "theme", "Terminal color 0, black"},
+    {"theme", "term_red", CFG_COLOR, "", {}, {}, "theme", "Terminal color 1, red"},
+    {"theme", "term_green", CFG_COLOR, "", {}, {}, "theme", "Terminal color 2, green"},
+    {"theme", "term_yellow", CFG_COLOR, "", {}, {}, "theme", "Terminal color 3, yellow"},
+    {"theme", "term_blue", CFG_COLOR, "", {}, {}, "theme", "Terminal color 4, blue"},
+    {"theme", "term_magenta", CFG_COLOR, "", {}, {}, "theme", "Terminal color 5, magenta"},
+    {"theme", "term_cyan", CFG_COLOR, "", {}, {}, "theme", "Terminal color 6, cyan"},
+    {"theme", "term_white", CFG_COLOR, "", {}, {}, "theme", "Terminal color 7, white"},
+    {"theme", "term_bright_black", CFG_COLOR, "", {}, {}, "theme", "Terminal color 8, bright black"},
+    {"theme", "term_bright_red", CFG_COLOR, "", {}, {}, "theme", "Terminal color 9, bright red"},
+    {"theme", "term_bright_green", CFG_COLOR, "", {}, {}, "theme", "Terminal color 10, bright green"},
+    {"theme", "term_bright_yellow", CFG_COLOR, "", {}, {}, "theme", "Terminal color 11, bright yellow"},
+    {"theme", "term_bright_blue", CFG_COLOR, "", {}, {}, "theme", "Terminal color 12, bright blue"},
+    {"theme", "term_bright_magenta", CFG_COLOR, "", {}, {}, "theme", "Terminal color 13, bright magenta"},
+    {"theme", "term_bright_cyan", CFG_COLOR, "", {}, {}, "theme", "Terminal color 14, bright cyan"},
+    {"theme", "term_bright_white", CFG_COLOR, "", {}, {}, "theme", "Terminal color 15, bright white"},
+    {"theme", "term_text", CFG_COLOR, "", {}, {}, "theme", "The terminal's text"},
+    {"theme", "term_background", CFG_COLOR, "", {}, {}, "theme", "The terminal's background"},
+    {"theme", "term_cursor", CFG_COLOR, "", {}, {}, "theme", "The terminal's cursor"},
 
     {"terminal", "shell", CFG_STRING, "", {}, {}, "terminal",
      "The program a terminal tab runs, with its arguments, a \"quoted\" "
@@ -670,6 +905,16 @@ static CfgKey cfgschema[] = {
     {"terminal", "copy_on_select", CFG_BOOL, "false", {}, {}, "terminal",
      "Whether selecting text in a terminal copies it at once, without "
      "the copy key"},
+    {"terminal", "agent", CFG_BOOL, "true", {}, {}, "terminal",
+     "Whether the agent may read the session's terminal tabs "
+     "(read_terminal), for which the engine keeps a copy of each "
+     "screen. Text typed at password prompts is hidden from it"},
+    {"terminal", "integration", CFG_BOOL, "true", {}, {}, "terminal",
+     "Whether a tab's zsh, bash or PowerShell runs Prospero's hooks, "
+     "which mark its prompts and commands and say its folder, so that "
+     "Run in Terminal knows when a tab is at its prompt, the agent hears "
+     "how a command it wrote ended, and a tab keeps a record of its "
+     "commands. Off, Run goes by the last key typed"},
 
     {"host", "idle_exit", CFG_SECONDS, "600", {}, {}, "host",
      "Seconds a host waits with no client connected and nothing running, "
@@ -679,7 +924,8 @@ static CfgKey cfgschema[] = {
      "its records kept for when it comes back"},
 
     {"remote", "ssh", CFG_STRING, "", {}, {}, "remote",
-     "Where ssh reaches the machine: [user@]host, or a Host of ~/.ssh/config"},
+     "Where ssh reaches the machine: [user@]host, with :PORT for another port "
+     "([ADDR]:PORT for IPv6), or a Host of ~/.ssh/config"},
     {"remote", "wsl", CFG_STRING, "", {}, {}, "remote",
      "Instead of ssh, a WSL distro on this Windows machine, by its name as "
      "wsl --list shows it, reached through wsl.exe"},
@@ -738,7 +984,8 @@ static CfgKey cfgschema[] = {
 
     {"mcp", "command", CFG_STRING, "", {}, {}, "mcp",
      "The server's program and its arguments, run without a shell (quote "
-     "words with blanks in them), speaking MCP on its standard input and "
+     "words with blanks in them; ~/ starts a program in the home "
+     "directory), speaking MCP on its standard input and "
      "output"},
     {"mcp", "url", CFG_STRING, "", {}, {}, "mcp",
      "Instead of a command, the URL of a server that speaks MCP over HTTP "
@@ -783,6 +1030,37 @@ static CfgKey cfgschema[] = {
      "session's first request waits for"},
     {"mcp", "timeout", CFG_SECONDS, "600", {}, {}, "mcp",
      "Seconds a tool call may take"},
+    {"mcp", "lazy", CFG_BOOL, "", {}, {}, "mcp",
+     "Start the server only once the agent opens it (open_mcp_server), "
+     "from a list of such servers in its prompt, so that its tools cost "
+     "nothing until then; empty for [tools] mcp_lazy"},
+    {"mcp", "description", CFG_STRING, "", {}, {}, "mcp",
+     "What the server is for, one line, which the agent reads in its list "
+     "of servers to open (lazy)"},
+
+    {"command", "program", CFG_STRING, "", {}, {}, "command",
+     "Its executable: a name found on PATH, or an absolute path (~/ the "
+     "home directory); by default the section's name. A program in a "
+     "directory the agent may write to is refused, and PATH directories "
+     "there are skipped. On Windows a .exe or .com: a name without an "
+     "extension takes .exe, else .com"},
+    {"command", "description", CFG_STRING, "", {}, {}, "command",
+     "What the agent is told the command is for, before its usage lines"},
+    {"command", "usage", CFG_STRING, "", {}, {}, "command",
+     "A usage line, as a man page's synopsis: NAME [-ab] [-m <n:int>] "
+     "<file:read>...; <x:read> and <x:write> are paths the guard checks, "
+     "<x:int> a whole number, and {words} are passed but not shown"},
+    {"command", "usage.", CFG_STRING, "", {}, {}, "command",
+     "usage.NAME = another form, tried in file order, and the first that "
+     "matches runs; NAME only tells the forms apart"},
+    {"command", "readonly", CFG_BOOL, "", {}, {}, "command",
+     "Whether it changes nothing, so plan mode runs it: by default a "
+     "command whose usage lines have no write placeholder and no any "
+     "placeholder. yes lets plan mode run its any forms (your word for it, "
+     "unchecked); no keeps it out of plan mode altogether"},
+    {"command", "timeout", CFG_SECONDS, "120", {}, {}, "command",
+     "Seconds a call may run: then it becomes a background job where the "
+     "session has the job tools, and is killed where it has not"},
 };
 
 // Value judgments
@@ -881,6 +1159,7 @@ struct Config {
     Ini        *ini;         // the current load, never null
     IniFile    *user;        // the user's file in ini, null if unread
     Slice<Str>  watch;       // the files whose stamps make the fingerprint
+    Slice<Str>  keys;        // file:PATH secrets' files, stamped too (#84)
     u64         stamp;       // fingerprint at the last load, 0 to reload
     i64         polled;      // os_ticks of the last check
     i64         rev;         // loads so far
@@ -1037,10 +1316,10 @@ static Str cfgnextword(Str *s)
 }
 
 // A list's word as its choices have it: "-NAME", which takes NAME away
-// (as a role's tools may), is NAME.
+// (as a role's tools may), and "+NAME", which adds it, are NAME.
 static Str cfglistword(Str w)
 {
-    return w.len>1 && w[0]=='-' ? cuthead(w, 1) : w;
+    return w.len>1 && (w[0]=='-' || w[0]=='+') ? cuthead(w, 1) : w;
 }
 
 static b32 cfghasword(Str words, Str w)
@@ -1054,6 +1333,57 @@ static b32 cfghasword(Str words, Str w)
 }
 
 // 1 for true, 0 for false, -1 for neither.
+// Seconds as configured: a number of them, fractions allowed, or a time
+// in units, "90s", "15m", "1h30m", "1.5h" or "2d", each unit at most
+// once and the larger first (#59). Settings keeps the text as typed.
+static Float parsesecs(Str s)
+{
+    static u8  const units[] = {'d', 'h', 'm', 's'};
+    static f64 const sizes[] = {86400, 3600, 60, 1};
+    Float plain = parsefloat(s);
+    if (plain.ok || !s.len) {
+        return plain;
+    }
+    Float r    = {};
+    i32   next = 0;
+    for (iz i = 0; i < s.len;) {
+        iz j = i;
+        for (; j<s.len && (digit(s[j]) || s[j]=='.'); j++) {}
+        Float f = parsefloat(cuthead(takehead(s, j), i));
+        if (!f.ok || j==s.len) {
+            return {};
+        }
+        i32 u = next;
+        for (; u<countof(units) && units[u]!=s[j]; u++) {}
+        if (u == countof(units)) {
+            return {};
+        }
+        r.val += f.val * sizes[u];
+        next   = u + 1;
+        i      = j + 1;
+    }
+    r.ok = 1;
+    return r;
+}
+
+// Seconds as parsesecs reads them, written as a plain number, for a
+// reader that may know only numbers: another computer's engine, an
+// older one perhaps (relayofferput). Unreadable is left as it is.
+static Str secsplain(Arena *a, Str v)
+{
+    Float f = parsefloat(v);
+    if (f.ok || !(f = parsesecs(v)).ok) {
+        return v;
+    }
+    Buf b(a, 24);
+    if (f.val == (f64)(i64)f.val) {
+        print(&b, (i64)f.val);
+    } else {
+        printfloat(&b, f.val, 3);
+    }
+    return finish(&b);
+}
+
 static i32 cfgbool(Str v)
 {
     static Str const yes[] = {"true", "yes", "on", "1"};
@@ -1125,10 +1455,12 @@ static b32 cfgruns(CfgKey *k, Str v)
     if (k->kind == "tools") {
         return k->key=="path_prepend" || k->key=="path_append" ||
                k->key=="shells" || k->key=="git" ||
-               (k->key=="shell" && !cfghasword("auto sh powershell cmd", v) &&
-                (HOST_WINDOWS || v!="bash"));
+               (k->key=="shell" && !cfghasword("auto sh powershell cmd builtin", v) &&
+                trim(v)!="bash (builtin)" &&
+                !builtinkw(trim(v)) && (HOST_WINDOWS || v!="bash"));
     }
-    return (k->kind=="ui" && (k->key=="editor" || k->key=="terminal")) ||
+    return (k->kind=="ui" && (k->key=="editor" || k->key=="editor_line" ||
+                              k->key=="editor_remote" || k->key=="terminal")) ||
            (k->kind=="terminal" && k->key=="shell");
 }
 
@@ -1136,7 +1468,9 @@ static b32 cfgruns(CfgKey *k, Str v)
 // the user's machines, and where, what may use the screen, and what the
 // agent may do unasked. An included file may define an MCP server by its
 // url, but not one that runs a command, nor trust its tools, and may set
-// up [web], but not searches and reads without asking.
+// up [web], but not searches and reads without asking. A [command] is
+// the user's alone, its usage too: an included usage.NAME would widen
+// what the agent may run.
 static b32 cfgownonly(CfgKey *k, Str v)
 {
     v = trim(v);
@@ -1147,7 +1481,34 @@ static b32 cfgownonly(CfgKey *k, Str v)
         return k->key=="ask" && cfgbool(v)==0;
     }
     return k->kind=="remote" || k->kind=="desktop" || k->kind=="shell" ||
-           k->kind=="container" || cfgruns(k, v);
+           k->kind=="container" || k->kind=="command" || cfgruns(k, v);
+}
+
+// Whether a [command]'s program is one the engine can look for: a name
+// found on PATH, else a path that is absolute or under ~. A relative
+// path would depend on the session's folder, which the agent may write.
+// On Windows a .exe or .com, or a name with no extension (cfgexebad).
+static b32 cfgexebad(Str v);
+
+static b32 cfgprogram(Str v)
+{
+    b32 sep = 0;
+    for (iz i = 0; i < v.len; i++) {
+        sep |= issep(v[i], HOST_WINDOWS);
+    }
+    return (!sep || iniroot(v) || cfgtilde(v)) && !cfgexebad(v);
+}
+
+// Whether a program is one Windows runs as a command would not: one
+// with an extension but .exe or .com, or a path with none (cmdexe).
+static b32 cfgexebad(Str v)
+{
+    b32 sep = 0;
+    for (iz i = 0; i < v.len; i++) {
+        sep |= issep(v[i], HOST_WINDOWS);
+    }
+    i32 exe = HOST_WINDOWS ? cmdexe(v) : CMDEXE_OK;
+    return exe==CMDEXE_BAD || (sep && exe==CMDEXE_NONE);
 }
 
 // A role's tools may name MCP tools: mcp__SERVER, or mcp__SERVER__TOOL.
@@ -1201,6 +1562,43 @@ static Url loopbackuri(Str v)
 
 // How a value fares as a setting of its key. A shared value comes from
 // an included file. An empty value means the default, and is fine.
+// A color as #rgb or #rrggbb, its channels 0 to 255.
+struct CfgColor {
+    u8  r, g, b;
+    b32 ok;
+};
+
+static CfgColor cfgcolor(Str v)
+{
+    CfgColor c = {};
+    v = trim(v);
+    if ((v.len!=4 && v.len!=7) || v[0]!='#') {
+        return c;
+    }
+    i32 d[6] = {};
+    for (iz i = 1; i < v.len; i++) {
+        u8 x = v[i] | 0x20;  // lower case, as for a letter
+        if (v[i]>='0' && v[i]<='9') {
+            d[i-1] = v[i] - '0';
+        } else if (x>='a' && x<='f') {
+            d[i-1] = x - 'a' + 10;
+        } else {
+            return c;
+        }
+    }
+    if (v.len == 4) {
+        c.r = (u8)(d[0]*17);
+        c.g = (u8)(d[1]*17);
+        c.b = (u8)(d[2]*17);
+    } else {
+        c.r = (u8)(d[0]<<4 | d[1]);
+        c.g = (u8)(d[2]<<4 | d[3]);
+        c.b = (u8)(d[4]<<4 | d[5]);
+    }
+    c.ok = 1;
+    return c;
+}
+
 static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
 {
     v = trim(v);
@@ -1219,12 +1617,19 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
         Int n = parseint(v);
         return n.ok && n.val>=0 && n.val<=36500 ? CFG_OK : CFG_BAD;
     } else if (cfgwaitkey(k)) {
-        Float f = parsefloat(v);
+        Float f = parsesecs(v);
         return f.ok && f.val>=0 && f.val<1e7 ? CFG_OK : CFG_BAD;
     } else if (k->kind=="model" && k->key=="effort_as") {
         return cfgeffortas(v) ? CFG_OK : CFG_BAD;
     } else if (k->kind=="model" && k->key=="effort_map") {
         return cfgeffortmap(v) ? CFG_OK : CFG_BAD;
+    } else if (k->kind=="model" && k->key=="price") {
+        Price p = {};
+        return priceparse(v, &p) ? CFG_OK : CFG_BAD;
+    } else if (k->kind=="ui" && k->key=="theme") {
+        return CFG_OK;  // or a [theme NAME], which cfgvalidate checks
+    } else if (k->kind=="command" && k->key=="program") {
+        return cfgprogram(v) ? CFG_OK : CFG_BAD;
     }
     switch (k->type) {
     case CFG_STRING:
@@ -1235,7 +1640,7 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
     case CFG_NUMBER:
         return parsefloat(v).ok ? CFG_OK : CFG_BAD;
     case CFG_SECONDS: {
-        Float f = parsefloat(v);
+        Float f = parsesecs(v);
         return f.ok && f.val>0 && f.val<1e7 ? CFG_OK : CFG_BAD;
     }
     case CFG_BOOL:
@@ -1276,12 +1681,14 @@ static i32 cfgjudge(CfgKey *k, Str v, b32 shared)
     case CFG_TIMES:
         for (Str rest = v; rest.len;) {
             Str   w = cfgnextword(&rest);
-            Float f = parsefloat(w);
+            Float f = parsesecs(w);
             if (w.len && (!f.ok || f.val<=0 || f.val>=1e7)) {
                 return CFG_BAD;
             }
         }
         return CFG_OK;
+    case CFG_COLOR:
+        return cfgcolor(v).ok ? CFG_OK : CFG_BAD;
     }
     return CFG_OK;
 }
@@ -1309,6 +1716,9 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     } else if (shared && k->kind=="shell") {
         return "a [shell] setting in an included file is ignored, since it "
                "chooses what runs: set it in your own file";
+    } else if (shared && k->kind=="command") {
+        return "a [command] setting in an included file is ignored, since it "
+               "chooses what runs: set it in your own file";
     } else if (shared && k->kind=="container") {
         return "a [container] setting in an included file is ignored, since it "
                "chooses what runs: set it in your own file";
@@ -1322,7 +1732,7 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     } else if (shared && cfgruns(k, v) && k->key=="shell") {
         return "a shell by its path or name in an included file is ignored, "
                "since it chooses what runs: set it in your own file, or "
-               "here one of auto, sh, bash, powershell, cmd";
+               "here one of auto, sh, bash, powershell, cmd, builtin";
     } else if (shared && cfgruns(k, v)) {
         Buf b(a, 128);
         print(&b, "[");
@@ -1335,25 +1745,44 @@ static Str cfgproblem(Arena *a, CfgKey *k, Str v, b32 shared)
     }
     if (k->kind=="mcp" && k->key=="redirect_uri") {
         return "expected http://127.0.0.1:PORT/PATH or http://localhost:PORT/PATH";
+    } else if (k->kind=="command" && k->key=="program") {
+        b32 sep = 0;
+        for (iz i = 0; i < v.len; i++) {
+            sep |= issep(v[i], HOST_WINDOWS);
+        }
+        if ((!sep || iniroot(v) || cfgtilde(v)) && cfgexebad(v)) {
+            return "on Windows a program is a .exe or .com, so this is ignored";
+        }
+        return "a program is a name found on PATH or an absolute path, so "
+               "this is ignored";
     } else if (k->kind=="endpoint" && k->key=="integration_id") {
         return "expected a name of letters, digits, '.', '_' and '-', at most 64";
     } else if (k->kind=="sessions" && k->key=="trash_days") {
         return "expected days, 0 or more (at most 36500): 0 turns the Trash off";
     } else if (cfgwaitkey(k)) {
-        return "expected seconds, 0 or more: 0 waits until answered";
+        return "expected seconds, 0 or more, such as 90 or 15m: 0 waits until answered";
     } else if (k->kind=="model" && k->key=="effort_as") {
         return "expected reasoning_effort, reasoning.effort, template.NAME or none";
     } else if (k->kind=="model" && k->key=="effort_map") {
         return "expected EFFORT:VALUE words, such as high:xhigh none:off, "
                "each EFFORT one of none, minimal, low, medium, high, xhigh, max";
+    } else if (k->kind=="model" && k->key=="price") {
+        return "expected dollars per million tokens, INPUT OUTPUT and "
+               "optionally CACHE_READ and CACHE_WRITE, such as 3 15 or "
+               "3 15 0.3 3.75; or 0 if free, or none";
     }
     Buf b(a, 128);
     switch (k->type) {
     case CFG_INT:     print(&b, "expected a whole number");             break;
     case CFG_NUMBER:  print(&b, "expected a number");                   break;
-    case CFG_SECONDS: print(&b, "expected seconds, a number above 0");  break;
-    case CFG_TIMES:   print(&b, "expected seconds, numbers above 0");   break;
+    case CFG_SECONDS:
+        print(&b, "expected seconds above 0, such as 90, 15m or 1h30m");
+        break;
+    case CFG_TIMES:
+        print(&b, "expected seconds above 0, separated by blanks, such as 30 5m 1h");
+        break;
     case CFG_BOOL:    print(&b, "expected true or false");              break;
+    case CFG_COLOR:   print(&b, "expected a color, #rgb or #rrggbb");   break;
     case CFG_URL:
         print(&b, "expected a URL starting with http:// or https://");
         break;
@@ -1465,14 +1894,29 @@ static iz cfgdistance(Str a, Str b)
 
 enum { CFG_LIKEMAX = 16 };
 
+// Whether an [endpoint] section is of kind builtin, which has no url.
+static b32 cfgbuiltin(IniSection *s)
+{
+    IniEntry *e = s && s->kind=="endpoint" ? inientry(s, "kind") : 0;
+    return e && trim(e->value)=="builtin";
+}
+
+// Whether [endpoint name] is an endpoint to use: it has a url, or is of
+// kind builtin.
+static b32 cfgisendpoint(Ini *ini, Str name)
+{
+    IniSection *s = name.len ? inisection(ini, "endpoint", name) : 0;
+    IniEntry   *u = s ? inientry(s, "url") : 0;
+    return (u && trim(u->value).len) || cfgbuiltin(s);
+}
+
 // MODEL split from ENDPOINT/MODEL, where ENDPOINT is a configured
 // endpoint's name, else null: a model's own name may hold a slash
 // (Qwen/Qwen3-8B).
 static Cut cfgsplitmodel(Ini *ini, Str spec)
 {
-    Cut       m = cut(spec, '/');
-    IniEntry *u = m.ok && m.head.len ? inilookup(ini, "endpoint", m.head, "url") : 0;
-    m.ok = m.ok && m.tail.len && u && trim(u->value).len;
+    Cut m = cut(spec, '/');
+    m.ok = m.ok && m.tail.len && cfgisendpoint(ini, m.head);
     return m;
 }
 
@@ -1810,7 +2254,8 @@ static Cut cfgqualified(Config *c, Str spec)
 {
     Cut m = cut(spec, '/');
     m.ok = m.ok && m.head.len && m.tail.len &&
-           trim(cfgget(c, "endpoint", m.head, "url", 0)).len;
+           (trim(cfgget(c, "endpoint", m.head, "url", 0)).len ||
+            trim(cfgget(c, "endpoint", m.head, "kind", 0))=="builtin");
     return m;
 }
 
@@ -1832,7 +2277,7 @@ static CfgDefaults cfgdefaults(Config *c)
     IniSection *s = inifirst(c->ini, "endpoint");
     for (; !r.endpoint.len && s; s = ininext(s)) {
         Str url = trim(cfgget(c, "endpoint", s->name, "url", 0));
-        if (s->name.len && endpointurl(url)) {
+        if (s->name.len && (endpointurl(url) || cfgbuiltin(s))) {
             r.endpoint = s->name;
             r.guessed  = 1;
         }
@@ -1857,7 +2302,7 @@ static Str cfgown(Config *c, Str kind, Str name, Str key)
 // A seconds setting (CFG_SECONDS) in milliseconds, at least 1.
 static i64 cfgms(Config *c, Str kind, Str name, Str key, b32 local)
 {
-    Float f  = parsefloat(trim(cfgget(c, kind, name, key, local)));
+    Float f  = parsesecs(trim(cfgget(c, kind, name, key, local)));
     i64   ms = f.ok ? (i64)(f.val * 1000) : 0;
     return ms>0 ? ms : 1;
 }
@@ -1866,7 +2311,7 @@ static i64 cfgms(Config *c, Str kind, Str name, Str key, b32 local)
 // answered.
 static i64 cfgwaitms(Config *c, Str kind, Str key)
 {
-    Float f = parsefloat(trim(cfgget(c, kind, {}, key, 0)));
+    Float f = parsesecs(trim(cfgget(c, kind, {}, key, 0)));
     if (f.ok && f.val==0) {
         return 0;
     }
@@ -1966,7 +2411,7 @@ static b32 cfgfromweb(IniFile *f)
 
 #define CFG_PROMPTMAX (256<<10)
 
-// The file a role's prompt_file names, e: ~ the home directory, and a
+// The file a role's or [plan]'s prompt_file names, e: ~ the home directory, and a
 // relative path against the directory of the file that sets it. Null
 // when unset, or when it comes from the web, which could otherwise send
 // any of the user's files to the model.
@@ -1982,17 +2427,36 @@ static Str cfgpromptpath(Config *c, Arena *perm, IniEntry *e)
     return inipath(perm, inidir(e->file->path), p);
 }
 
-// A role's prompt_file, read and trimmed: null when unset, unreadable,
-// or over CFG_PROMPTMAX.
-static Str cfgrolepromptfile(Config *c, Arena *perm, Str name)
+// A prompt_file's contents, e, read and trimmed: null when unset,
+// unreadable, or over CFG_PROMPTMAX.
+static Str cfgpromptread(Config *c, Arena *perm, IniEntry *e)
 {
-    IniEntry *e    = name.len ? inilookup(c->ini, "role", name, "prompt_file") : 0;
-    Str       path = cfgpromptpath(c, perm, e);
+    Str path = cfgpromptpath(c, perm, e);
     if (!path.len) {
         return {};
     }
     Read r = os_read(c->os, perm, path, CFG_PROMPTMAX);
     return r.err==READ_OK ? trim(r.data) : Str{};
+}
+
+// A role's prompt_file, read (cfgpromptread).
+static Str cfgrolepromptfile(Config *c, Arena *perm, Str name)
+{
+    IniEntry *e = name.len ? inilookup(c->ini, "role", name, "prompt_file") : 0;
+    return cfgpromptread(c, perm, e);
+}
+
+// Plan mode's instructions of the user's own: [plan] prompt, then its
+// prompt_file's contents, read now, a blank line between; null if
+// neither has any.
+static Str cfgplanprompt(Config *c, Arena *perm)
+{
+    Str pr   = trim(cfgget(c, "plan", "", "prompt", 0));
+    Str file = cfgpromptread(c, perm, cfgfind(c, "plan", "", "prompt_file").e);
+    if (!pr.len || !file.len) {
+        return pr.len ? pr : file;
+    }
+    return concat(perm, concat(perm, pr, "\n\n"), file);
 }
 
 // A credential's item, by its value: env:NAME, whoever wrote it, or
@@ -2205,6 +2669,96 @@ static IniEntry *cfgheeded(IniFile *user, IniSection *s, Str key)
     return x ? 0 : e;
 }
 
+// Whether a key is one of a [command]'s forms: usage, or usage.NAME.
+static b32 cfgusagekey(Str key)
+{
+    return key=="usage" || startswith(key, "usage.");
+}
+
+// A [command]'s forms, from a file's own lines in its order: each
+// usage or usage.NAME key with a value, raw, a key set twice counting
+// once, at its last line, so that an empty last line drops it.
+static Slice<Str> cfgcmdforms(Arena *a, IniFile *f, Str name)
+{
+    Slice<Str> keys  = {};
+    Slice<Str> forms = {};
+    for (iz i = 0; f && i < f->lines.len; i++) {
+        IniLine *l = &f->lines[i];
+        if (l->type!=INI_KEY || !l->section || l->section->kind!="command" ||
+                l->section->name!=name || !cfgusagekey(l->key) || l->key=="usage.") {
+            continue;
+        }
+        iz n = 0;
+        for (iz k = 0; k < keys.len; k++) {
+            if (keys[k] != l->key) {
+                keys[n]    = keys[k];
+                forms[n++] = forms[k];
+            }
+        }
+        keys.len = forms.len = n;
+        if (trim(l->value).len) {
+            keys  = push(a, keys, l->key);
+            forms = push(a, forms, l->value);
+        }
+    }
+    return forms;
+}
+
+// Whether a file's own lines give a [command] section a form, as the
+// engine finds them (cfgcmdforms).
+static b32 cfgcmdusage(Arena scratch, IniFile *f, IniSection *s)
+{
+    return cfgcmdforms(&scratch, f, s->name).len > 0;
+}
+
+// The names of the user's own [command] sections that may be tools,
+// each once, in file order.
+static Slice<Str> cfgcommands(Arena *a, IniFile *user)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; user && i < user->lines.len; i++) {
+        IniLine    *l = &user->lines[i];
+        IniSection *s = l->type==INI_SECTION ? l->section : 0;
+        if (!s || s->kind!="command" || !s->name.len || cmdnamebad(s->name).data) {
+            continue;
+        }
+        b32 seen = 0;
+        for (iz j = 0; j<r.len && !seen; j++) {
+            seen = r[j] == s->name;
+        }
+        if (!seen) {
+            r = push(a, r, s->name);
+        }
+    }
+    return r;
+}
+
+// The name a [command]'s usage lines may begin with besides its own:
+// its program's base name, the user's own program setting only, or
+// empty for none.
+static Str cfgcmdbase(IniFile *user, IniSection *s)
+{
+    IniEntry *e = s ? cfgheeded(user, s, "program") : 0;
+    Str       v = e ? trim(e->value) : Str{};
+    return v.len && cfgprogram(v) ? basename(v) : Str{};
+}
+
+// The byte offset in a key line's raw text of a 1-based column of its
+// decoded value: past the opening quote, and each \" or \\ before it
+// counting two bytes.
+static iz cfgrawcol(IniLine *l, i32 col)
+{
+    iz  i   = l->valbeg;
+    b32 quo = i<l->valend && l->raw[i]=='"';
+    i += quo;
+    for (i32 n = 1; n<col && i<l->valend; n++) {
+        b32 esc = quo && l->raw[i]=='\\' && i+1<l->valend &&
+                  (l->raw[i+1]=='"' || l->raw[i+1]=='\\');
+        i += 1 + esc;
+    }
+    return i;
+}
+
 static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                            IniLine *l)
 {
@@ -2212,7 +2766,7 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     b32      unnamed = k && k->named && !l->value.len;
     b32      named   = k && !k->named && l->value.len;
     b32      nourl   = k && l->key=="endpoint" && l->value.len &&
-                       !inientry(l->section, "url");
+                       !inientry(l->section, "url") && !cfgbuiltin(l->section);
     b32      mcpcmd  = k && l->key=="mcp" && cfgheeded(user, l->section, "command");
     b32      mcpurl  = k && l->key=="mcp" && cfgheeded(user, l->section, "url");
     // A section of neither only adjusts projects' servers of its name:
@@ -2220,13 +2774,35 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     b32      mcpadj  = k && l->key=="mcp" &&
                        (inientry(l->section, "tools") || inientry(l->section, "enabled") ||
                         inientry(l->section, "timeout") ||
-                        inientry(l->section, "startup_timeout"));
+                        inientry(l->section, "startup_timeout") ||
+                        inientry(l->section, "lazy") ||
+                        inientry(l->section, "description"));
     b32      mcpbad  = k && l->key=="mcp" && l->value.len && mcpcmd==mcpurl &&
                        (mcpcmd || !mcpadj);
     IniEntry *search = k && l->key=="web" ? inientry(l->section, "search") : 0;
     b32      webbad  = search && trim(search->value)=="searxng" &&
                        !inientry(l->section, "url");
-    if (k && !unnamed && !named && !nourl && !mcpbad && !webbad) {
+    b32      themebad = k && l->key=="theme" &&
+                        cfghasword("system dark light", trim(l->value));
+    // The user's own commands, as only theirs count: a name that cannot
+    // be a tool's, and one with no form to offer
+    b32      cmd     = k && l->key=="command" && f==user && l->value.len;
+    Str      cmdbad  = cmd ? cmdnamebad(l->value) : Str{};
+    b32      cmdnone = cmd && !cmdbad.data && !cfgcmdusage(*perm, f, l->section);
+    if (cmdbad.data) {
+        Str msg = {};
+        if (!cfgmuted(f)) {
+            msg = concat(perm, cmdbad, ", so the agent is not offered it");
+        }
+        cfgreport(ini, perm, f, l, INI_ERROR, l->valbeg, msg);
+        return;
+    } else if (cmdnone) {
+        cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg,
+                  cfgmuted(f) ? Str{} :
+                  Str("no usage, so the agent is not offered it"));
+        return;
+    }
+    if (k && !unnamed && !named && !nourl && !mcpbad && !webbad && !themebad) {
         return;
     } else if (cfgmuted(f)) {
         cfgreport(ini, perm, f, l, INI_WARNING, 0, {});
@@ -2256,10 +2832,15 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
         print(&b, mcpcmd ? Str(" has both a command and a url: set one of them")
                          : Str(" has neither a command nor a url, so it only "
                                "adjusts projects' servers of that name, with tools, "
-                               "enabled, timeout or startup_timeout"));
+                               "enabled, timeout, startup_timeout, lazy or "
+                               "description"));
     } else if (webbad) {
         print(&b, "[web] search is searxng but has no url: set it to the "
                   "instance's URL");
+    } else if (themebad) {
+        print(&b, "system, dark and light are the built-in themes, which [ui] "
+                  "theme picks first, so this theme is never used: name it "
+                  "otherwise");
     } else {
         print(&b, "endpoint ");
         print(&b, l->value);
@@ -2267,6 +2848,47 @@ static void cfgsectionline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
     }
     iz off = named ? l->valbeg : l->keybeg;
     cfgreport(ini, perm, f, l, INI_WARNING, off, finish(&b));
+}
+
+// A role's tools that the schema finds odd, judged again without the
+// words that name the user's own commands (-NAME too), so that only a
+// word naming nothing is reported, and then with those commands named
+// among what it may be.
+static void cfgrolecmds(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
+                        IniLine *l, CfgKey *key)
+{
+    Slice<Str> cmds = cfgcommands(perm, user);
+    Str        v    = l->value;
+    if (cmds.len) {
+        Buf b(perm, v.len);
+        for (Str rest = v; rest.len;) {
+            Str  w    = cfgnextword(&rest);
+            b32  mine = 0;
+            for (iz i = 0; w.len && i<cmds.len && !mine; i++) {
+                mine = cfglistword(w) == cmds[i];
+            }
+            if (w.len && !mine) {
+                print(&b, b.len ? Str(" ") : Str(""));
+                print(&b, w);
+            }
+        }
+        v = finish(&b);
+        if (cfgjudge(key, v, f!=user) == CFG_OK) {
+            return;
+        }
+    }
+    Str msg = {};
+    if (!cfgmuted(f)) {
+        Str problem = cfgproblem(perm, key, v, f!=user);
+        Buf b(perm, problem.len + 64);
+        print(&b, problem);
+        for (iz i = 0; i < cmds.len; i++) {
+            print(&b, i ? Str(", ") : Str(", or one of your commands: "));
+            print(&b, cmds[i]);
+        }
+        msg = finish(&b);
+    }
+    cfgreport(ini, perm, f, l, INI_WARNING, l->valbeg, msg);
 }
 
 static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
@@ -2326,6 +2948,10 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                   "expected template.NAME, NAME letters, digits and _ "
                   "but not a digit first, so this is ignored");
         return;
+    } else if (s->kind=="command" && l->key=="usage.") {
+        cfgreport(ini, perm, f, l, INI_ERROR, l->keybeg,
+                  "expected usage.NAME, so this is ignored");
+        return;
     }
 
     b32 shared = f != user;
@@ -2347,8 +2973,8 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
         cfgreport(ini, perm, f, l, INI_ERROR, l->keybeg, msg);
         return;
     }
-    if (s->kind=="role" && l->key=="prompt_file" && trim(l->value).len &&
-            cfgfromweb(f)) {
+    if ((s->kind=="role" || s->kind=="plan") && l->key=="prompt_file" &&
+            trim(l->value).len && cfgfromweb(f)) {
         cfgreport(ini, perm, f, l, INI_ERROR, l->valbeg,
                   cfgmuted(f) ? Str{} :
                   Str("a prompt file in an include by URL is ignored, since "
@@ -2356,14 +2982,40 @@ static void cfgkeyline(Ini *ini, Arena *perm, IniFile *f, IniFile *user,
                       "in your own file or a local include"));
         return;
     }
+    if (l->key=="url" && cfgbuiltin(s) && trim(l->value).len) {
+        cfgreport(ini, perm, f, l, INI_WARNING, l->keybeg,
+                  cfgmuted(f) ? Str{} :
+                  Str("unused: Prospero's window runs the built-in model, "
+                      "which has no url"));
+        return;
+    }
     i32 j = cfgjudge(key, l->value, shared);
-    if (j != CFG_OK) {
+    if (j==CFG_ODD && s->kind=="role" && l->key=="tools") {
+        cfgrolecmds(ini, perm, f, user, l, key);
+    } else if (j != CFG_OK) {
         Str msg = {};
         i32 sev = j==CFG_BAD ? INI_ERROR : INI_WARNING;
         if (!cfgmuted(f)) {
             msg = cfgproblem(perm, key, l->value, shared);
         }
         cfgreport(ini, perm, f, l, sev, l->valbeg, msg);
+    } else if (!shared && s->kind=="command" && cfgusagekey(l->key) &&
+               trim(l->value).len) {
+        // A form that does not parse is reported where it fails, a
+        // literal (inidiag keeps the pointer)
+        Str       base = cfgcmdbase(user, s);
+        i32       col  = 0;
+        b32       wr   = 0;
+        Str       why  = cmdlint(*perm, l->value, s->name, base.len ? base : s->name,
+                                 HOST_WINDOWS, &col, &wr);
+        IniEntry *ro   = cfgheeded(user, s, "readonly");
+        if (why.data) {
+            cfgreport(ini, perm, f, l, INI_ERROR, cfgrawcol(l, col), why);
+        } else if (wr && ro && cfgbool(trim(ro->value))==1) {
+            cfgreport(ini, perm, f, l, INI_ERROR, l->valbeg,
+                      Str("a write placeholder, but readonly = yes says the "
+                          "command changes nothing, so it is not offered"));
+        }
     }
 }
 
@@ -2418,6 +3070,21 @@ static b32 cfgnotoverlay(Str key)
            startswith(key, "env.");
 }
 
+// Whether a role by this name exists: a [role NAME] section, or one
+// of the engine's built-in roles (builtinroles).
+static b32 cfgisrole(Ini *ini, Str name)
+{
+    return name=="explore" || name=="general" || inisection(ini, "role", name);
+}
+
+// The default role for a new session you start, trimmed, else empty,
+// as when it names no role (cfgvalidate warns).
+static Str cfgdefaultrole(Config *c)
+{
+    Str r = trim(cfgget(c, "", "", "role", 0));
+    return r.len && cfgisrole(c->ini, r) ? r : Str{};
+}
+
 static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
 {
     for (IniFile *f = ini->files; f; f = f->next) {
@@ -2438,7 +3105,8 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
             CfgKey *k = cfgkey(s->kind, e->key);
             Str     v = trim(e->value);
             if (k && k->key=="endpoint" && v.len && !parseurl(v).ok &&
-                    !inientry(inisection(ini, "endpoint", v), "url")) {
+                    !inientry(inisection(ini, "endpoint", v), "url") &&
+                    !cfgbuiltin(inisection(ini, "endpoint", v))) {
                 Str msg = {};
                 if (!cfgmuted(e->file)) {
                     msg = concat(perm, "no [endpoint ", v);
@@ -2464,6 +3132,25 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
             if (s->kind=="model" && e->key=="like" && v.len) {
                 cfglikecheck(ini, perm, s->name, e);
             }
+            if (!s->kind.len && e->key=="role" && v.len && !cfgisrole(ini, v)) {
+                Str msg = {};
+                if (!cfgmuted(e->file)) {
+                    msg = concat(perm, "no [role ", v);
+                    msg = concat(perm, msg, "], so new sessions have none");
+                }
+                cfgreport(ini, perm, e->file, e->line, INI_WARNING,
+                          e->line->valbeg, msg);
+            }
+            if (s->kind=="ui" && e->key=="theme" && v.len && !cfghasword(k->choices, v) &&
+                    !inisection(ini, "theme", v)) {
+                Str msg = {};
+                if (!cfgmuted(e->file)) {
+                    msg = concat(perm, "no [theme ", v);
+                    msg = concat(perm, msg, "], so the system's theme is used");
+                }
+                cfgreport(ini, perm, e->file, e->line, INI_WARNING,
+                          e->line->valbeg, msg);
+            }
             if (k && k->type==CFG_SECRET && startswith(v, "file:") &&
                     cfgjudge(k, v, e->file!=user)==CFG_OK) {
                 Str   path = cfgsecretfile(c->os, perm, v);
@@ -2480,7 +3167,8 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
                 }
             }
             b32 adjusts = inientry(s, "tools") || inientry(s, "enabled") ||
-                          inientry(s, "timeout") || inientry(s, "startup_timeout");
+                          inientry(s, "timeout") || inientry(s, "startup_timeout") ||
+                          inientry(s, "lazy") || inientry(s, "description");
             if (s->kind=="mcp" && s->name.len && v.len && cfgnotoverlay(e->key) && adjusts &&
                     !(inientry(s, "command") && trim(inientry(s, "command")->value).len) &&
                     !(inientry(s, "url") && trim(inientry(s, "url")->value).len)) {
@@ -2497,8 +3185,8 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
                 }
                 cfgreport(ini, perm, e->file, e->line, INI_WARNING, e->line->keybeg, msg);
             }
-            if (s->kind=="role" && e->key=="prompt_file" && v.len &&
-                    !cfgfromweb(e->file)) {
+            if ((s->kind=="role" || s->kind=="plan") && e->key=="prompt_file" &&
+                    v.len && !cfgfromweb(e->file)) {
                 Str   path = cfgpromptpath(c, perm, e);
                 Arena tmp  = *perm;
                 Read  r    = {};
@@ -2536,7 +3224,8 @@ static void cfgvalidate(Config *c, Ini *ini, IniFile *user, Arena *perm)
                 IniEntry *me = inilookup(ini, "", "", "model");
                 Cut       m  = cut(me ? trim(me->value) : Str{}, '/');
                 if (m.ok && m.head.len && m.tail.len && m.head!=v &&
-                        inientry(inisection(ini, "endpoint", m.head), "url")) {
+                        (inientry(inisection(ini, "endpoint", m.head), "url") ||
+                         cfgbuiltin(inisection(ini, "endpoint", m.head)))) {
                     Str msg = {};
                     if (!cfgmuted(e->file)) {
                         msg = concat(perm, "model names endpoint ", m.head);
@@ -2627,37 +3316,77 @@ static void cfgshablock(u32 *h, u8 *p)
     }
 }
 
-// SHA-256 of s, as 64 lowercase hex digits.
-static Str cfgsha256(Arena *perm, Str s)
+// An incremental SHA-256: sha256put any number of times, then sha256hex.
+struct Sha256 {
+    u32 h[8];
+    u8  buf[64];
+    u64 len;  // bytes put
+};
+
+static Sha256 sha256init()
 {
-    u32 h[8] = {
+    Sha256 r = {};
+    u32 const iv[8] = {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     };
-    iz full = s.len - s.len%64;
-    for (iz i = 0; i < full; i += 64) {
-        cfgshablock(h, s.data+i);
+    for (i32 i = 0; i < 8; i++) {
+        r.h[i] = iv[i];
     }
-    u8 tail[128] = {};
-    iz rest = s.len - full;
-    iz n    = rest<56 ? 64 : 128;
-    copybytes(tail, s.data+full, rest);
-    tail[rest] = 0x80;
-    u64 bits = (u64)s.len * 8;
+    return r;
+}
+
+static void sha256put(Sha256 *c, Str s)
+{
+    iz used = (iz)(c->len % 64);
+    iz i    = 0;
+    c->len += (u64)s.len;
+    if (used) {
+        iz n = 64-used < s.len ? 64-used : s.len;
+        copybytes(c->buf+used, s.data, n);
+        i = n;
+        if (used+n < 64) {
+            return;
+        }
+        cfgshablock(c->h, c->buf);
+    }
+    for (; s.len-i >= 64; i += 64) {
+        cfgshablock(c->h, s.data+i);
+    }
+    if (i < s.len) {
+        copybytes(c->buf, s.data+i, s.len-i);
+    }
+}
+
+// The digest of everything put, as 64 lowercase hex digits.
+static Str sha256hex(Arena *perm, Sha256 c)
+{
+    u64 bits = c.len * 8;
+    iz  used = (iz)(c.len % 64);
+    u8  tail[128] = {};
+    iz  n    = used<56 ? 64 : 128;
+    copybytes(tail, c.buf, used);
+    tail[used] = 0x80;
     for (i32 i = 0; i < 8; i++) {
         tail[n-1-i] = (u8)(bits >> (8*i));
     }
     for (iz i = 0; i < n; i += 64) {
-        cfgshablock(h, tail+i);
+        cfgshablock(c.h, tail+i);
     }
-
     Buf b(perm, 64);
     for (i32 i = 0; i < 8; i++) {
-        printhex(&b, h[i], 8);
+        printhex(&b, c.h[i], 8);
     }
     return finish(&b);
 }
 
+// SHA-256 of s, as 64 lowercase hex digits.
+static Str cfgsha256(Arena *perm, Str s)
+{
+    Sha256 c = sha256init();
+    sha256put(&c, s);
+    return sha256hex(perm, c);
+}
 
 // URL includes
 //
@@ -3325,10 +4054,10 @@ static Str cfgdefault(Os *os, Arena *a)
                      "APPDATA", "prospero/prospero.ini", STAT_FILE);
 }
 
-// A hash over the type, size and mtime of each path, never 0.
-static u64 cfgfingerprint(Os *os, Slice<Str> paths, Arena scratch)
+// A hash over the type, size and mtime of each path, never 0, going on
+// from h, another's.
+static u64 cfgfingerprint(Os *os, Slice<Str> paths, Arena scratch, u64 h = 0x100)
 {
-    u64 h = 0x100;
     for (iz i = 0; i < paths.len; i++) {
         Stat s    = os_stat(os, scratch, paths[i]);
         u64  v[3] = {(u64)s.type, (u64)s.size, (u64)s.mtime};
@@ -3342,7 +4071,7 @@ static u64 cfgfingerprint(Os *os, Slice<Str> paths, Arena scratch)
 
 // Whether ini defines no endpoint of its own: no [endpoint] url, nor a
 // top-level endpoint, that is a real URL outside the relay layer, whose
-// files are the first nlayer.
+// files are the first nlayer, and no builtin endpoint there.
 static b32 cfgthin(Ini *ini, i32 nlayer)
 {
     IniFile *own = ini->files;
@@ -3350,17 +4079,21 @@ static b32 cfgthin(Ini *ini, i32 nlayer)
         own = own->next;
     }
     for (IniSection *s = ini->sections; s; s = s->next) {
-        if (!(s->kind=="endpoint") && !(s->kind=="" && s->name=="")) {
+        b32 ep = s->kind == "endpoint";
+        if (!ep && !(s->kind=="" && s->name=="")) {
             continue;
         }
-        Str key = s->kind=="endpoint" ? Str("url") : Str("endpoint");
-        for (IniEntry *e = inientry(s, key); e; e = e->older) {
-            b32 layer = 1;
-            for (IniFile *f = own; layer && f; f = f->next) {
-                layer = f != e->file;
-            }
-            if (!layer && parseurl(trim(e->value)).ok) {
-                return 0;
+        for (i32 k = 0; k < 2; k++) {
+            Str key = k ? Str("kind") : ep ? Str("url") : Str("endpoint");
+            for (IniEntry *e = k && !ep ? 0 : inientry(s, key); e; e = e->older) {
+                b32 layer = 1;
+                for (IniFile *f = own; layer && f; f = f->next) {
+                    layer = f != e->file;
+                }
+                Str v = trim(e->value);
+                if (!layer && (k ? v=="builtin" : parseurl(v).ok)) {
+                    return 0;
+                }
             }
         }
     }
@@ -3402,6 +4135,7 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
     Stat     pre  = {};
     ini->fetch    = cfgsource;
     ini->fetchctx = c;
+    ini->home     = userhome(c->os, a);
     c->loading    = c->rev + 1;
     if (c->path.len) {
         // The default file need not exist: none is empty, quietly
@@ -3428,8 +4162,36 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
             IniLine *l = &f->lines[i];
             if (l->type==INI_INCLUDE && !iniurl(l->value) &&
                     !inidevice(l->value)) {
-                Str p = inipath(a, inidir(f->path), l->value);
+                // As the reader resolves it (ini.cpp): ~/ from home
+                Str  name = l->value;
+                b32  home = name.len>=2 && name[0]=='~' && inisep(name[1]);
+                if (home && !ini->home.len) {
+                    continue;
+                }
+                Str p = home ? inipath(a, ini->home, cuthead(name, 2))
+                             : inipath(a, inidir(f->path), name);
                 watch = push(a, watch, p);
+            }
+        }
+    }
+
+    // The files the user's own file:PATH secrets name, which load nothing
+    // but are checked (cfgkeyline): one made, mended or emptied later is
+    // a change too, or its warning would outlive the problem (#84)
+    Slice<Str> keys = {};
+    for (IniSection *s = user ? ini->sections : 0; s; s = s->next) {
+        for (IniEntry *k = s->keys; k; k = k->next) {
+            CfgKey *key = cfgkey(s->kind, k->key);
+            for (IniEntry *e = k; key && key->type==CFG_SECRET && e; e = e->older) {
+                Str v    = trim(e->value);
+                Str path = {};
+                if (e->file==user && startswith(v, "file:") &&
+                        cfgjudge(key, v, 0)==CFG_OK) {
+                    path = cfgsecretfile(c->os, a, v);
+                }
+                if (path.len) {
+                    keys = push(a, keys, path);
+                }
             }
         }
     }
@@ -3438,9 +4200,10 @@ static b32 cfgloadini(Config *c, Arena scratch, Arena *a, Ini *ini, i32 nlayer)
     c->ini    = ini;
     c->user   = user;
     c->watch  = watch;
+    c->keys   = keys;
     c->rev++;
     c->polled = os_ticks(c->os);
-    c->stamp  = cfgfingerprint(c->os, watch, scratch);
+    c->stamp  = cfgfingerprint(c->os, keys, scratch, cfgfingerprint(c->os, watch, scratch));
     if (c->path.len) {
         // Changed while loading: load again at the next poll
         Stat post = os_stat(c->os, scratch, c->path);
@@ -3535,7 +4298,9 @@ static b32 cfgpoll(Config *c, Arena scratch, b32 force)
         return 0;
     }
     c->polled = now;
-    if (c->stamp && cfgfingerprint(c->os, c->watch, scratch)==c->stamp) {
+    u64 stamp = cfgfingerprint(c->os, c->keys, scratch,
+                               cfgfingerprint(c->os, c->watch, scratch));
+    if (c->stamp && stamp==c->stamp) {
         cfgrefresh(c, scratch, 0);
         return 0;
     }
@@ -3548,6 +4313,7 @@ static b32 cfgpoll(Config *c, Arena scratch, b32 force)
 
 struct CfgSet {
     Str err;
+    Str over;  // a removal written empty: the include's line it overrides
     iz  line;  // of the key in the user's file, 0 if removed
     b32 ok;
 };
@@ -3601,9 +4367,11 @@ static IniLine *cfgheader(Ini *ini, IniSection *s, IniFile *f, IniFile **in)
 // replace the file atomically and reload. Kind and name "" are the top
 // level. Unknown keys, values bad for their type, and plaintext secrets
 // are refused. A top-level key that an include after it overrides is
-// moved below the includes, so that it wins. It fails if the value in
-// effect afterward is not the edit: a removal that leaves a value from
-// an include, when the user's file did not set it. Results and
+// moved below the includes, so that it wins. A removal of a key only an
+// include sets writes it empty in the user's file instead, which means
+// the default and overrides the include's (#63): Settings edits only
+// the user's own file, and this is how it unsets another's. It fails if
+// the value in effect afterward is not the edit. Results and
 // temporaries go in perm.
 static CfgSet cfgset(Config *c, Arena *perm, Str kind, Str name, Str key,
                      Str value)
@@ -3625,10 +4393,32 @@ static CfgSet cfgset(Config *c, Arena *perm, Str kind, Str name, Str key,
         r.err = "expected template.NAME, NAME letters, digits and _ but not "
                 "a digit first";
         return r;
+    } else if (kind=="command" && cmdnamebad(name).data) {
+        r.err = cmdnamebad(name);
+        return r;
+    } else if (kind=="command" && key=="usage.") {
+        r.err = "expected usage.NAME";
+        return r;
     } else if (value.data && cfgjudge(s, value, 0)==CFG_BAD) {
         r.err = cfgproblem(perm, s, value, 0);
         return r;
-    } else if (value.data && s->type==CFG_SECRET && trim(value).len &&
+    } else if (value.data && kind=="command" && cfgusagekey(key) &&
+               trim(value).len) {
+        IniSection *sec  = c->user ? inisection(c->ini, "command", name) : 0;
+        Str         base = cfgcmdbase(c->user, sec);
+        i32         col  = 0;
+        Str         why  = cmdlint(*perm, value, name, base.len ? base : name,
+                                   HOST_WINDOWS, &col);
+        if (why.data) {
+            Buf b(perm, why.len + 32);
+            print(&b, why);
+            print(&b, ", at column ");
+            print(&b, (i64)col);
+            r.err = finish(&b);
+            return r;
+        }
+    }
+    if (value.data && s->type==CFG_SECRET && trim(value).len &&
                !startswith(trim(value), "env:") && !startswith(trim(value), "file:")) {
         r.err = "a secret must be a reference such as env:NAME or file:PATH";
         return r;
@@ -3652,6 +4442,21 @@ static CfgSet cfgset(Config *c, Arena *perm, Str kind, Str name, Str key,
     b32       move = 0;
     for (IniEntry *o = was ? was->older : 0; o && was->file!=f; o = o->older) {
         move |= o->file == f;
+    }
+    // Removing what only an include sets: written empty over it
+    if (!value.data && was) {
+        b32 own = 0;
+        for (IniEntry *o = was; o; o = o->older) {
+            own |= o->file == f;
+        }
+        if (!own && trim(was->value).len) {
+            Buf b(perm, was->file->path.len + 24);
+            print(&b, was->file->path);
+            putbyte(&b, ':');
+            print(&b, was->line->num);
+            r.over = finish(&b);
+            value  = Str("");
+        }
     }
     // A template argument is written as given: quoted, as "...", to be a
     // string whatever it says, else bare
@@ -3866,8 +4671,9 @@ static void putcfgrow(JsonOut *w, Config *c, CfgKey *k, Str kind, Str name,
     putend(w);
 }
 
-// Every schema key of one section, as in effect, and for a model each
-// template argument, its own and then those it inherits.
+// Every schema key of one section, as in effect, for a model each
+// template argument, its own and then those it inherits, and for a
+// command each of its usage.NAME forms.
 static void putcfgsection(JsonOut *w, Config *c, Str kind, Str name)
 {
     b32 local = 0;
@@ -3890,7 +4696,16 @@ static void putcfgsection(JsonOut *w, Config *c, Str kind, Str name)
         putcfgrow(w, c, k, kind, name, k->key, e, like, local);
     }
 
-    if (kind != "model") {
+    if (kind == "command") {
+        CfgKey     *k = cfgkey(kind, "usage.");
+        IniSection *s = inisection(c->ini, kind, name);
+        for (IniEntry *e = s ? s->keys : 0; e; e = e->next) {
+            if (k && startswith(e->key, "usage.") && e->key.len>6) {
+                putcfgrow(w, c, k, kind, name, e->key, e, {}, 0);
+            }
+        }
+        return;
+    } else if (kind != "model") {
         return;
     }
     Str chain[CFG_LIKEMAX];
@@ -4029,6 +4844,9 @@ static void putcfgset(JsonOut *w, Config *c, CfgSet *r)
 {
     putstrkey(w, "path", c->path.len ? c->path : Str(""));
     putintkey(w, "line", (i64)r->line);
+    if (r->over.len) {
+        putstrkey(w, "over", r->over);
+    }
     putintkey(w, "rev", c->rev);
     putcfgdiags(w, c);
 }

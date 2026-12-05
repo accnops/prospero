@@ -33,6 +33,17 @@ static f64 contrast(u32 a, u32 b)
     return x>y ? x/y : y/x;
 }
 
+#ifdef __clang__
+#  pragma clang diagnostic push
+#  pragma clang diagnostic ignored "-Wc23-extensions"
+#endif
+static u8 const gruvini[] = {
+    #embed "../../assets/themes/gruvbox.ini"
+};
+#ifdef __clang__
+#  pragma clang diagnostic pop
+#endif
+
 static void test_theme(Test *t)
 {
     Arena a = t->perm;
@@ -43,9 +54,6 @@ static void test_theme(Test *t)
     expect(t, "theme.system.dark", istr(&a, themepalette(THEME_SYSTEM, 1)->dark), "1");
     expect(t, "theme.system.light", istr(&a, themepalette(THEME_SYSTEM, 0)->dark), "0");
     expect(t, "theme.forced", istr(&a, themepalette(THEME_LIGHT, 1)->dark), "0");
-    expect(t, "theme.parse.gruvbox", istr(&a, themeparse("gruvbox")), istr(&a, THEME_GRUVBOX));
-    expect(t, "theme.gruvbox", istr(&a, themepalette(THEME_GRUVBOX, 0)==&themegruvbox), "1");
-    expect(t, "theme.gruvbox.dark", istr(&a, themepalette(THEME_GRUVBOX, 0)->dark), "1");
 
     // The ratio of a known pair: white on black is 21
     Buf k(&a, 16);
@@ -61,7 +69,7 @@ static void test_theme(Test *t)
         P(text, userbg), P(dim, userbg), P(link, userbg), P(code, userbg),
         P(codetext, codebg), P(text, headerbg), P(seltext, sel),
         P(text, toolbg), P(dim, toolbg), P(summary, toolbg),
-        P(code, toolbg), P(link, toolbg), P(summary, panel),
+        P(code, toolbg), P(tooltext, toolbg), P(link, toolbg), P(summary, panel),
         P(text, askbg), P(dim, askbg), P(summary, askbg),
         P(ok, panel), P(bad, panel), P(amber, panel), P(active, panel),
         P(ok, toolbg), P(bad, toolbg), P(amber, toolbg), P(active, toolbg),
@@ -76,22 +84,36 @@ static void test_theme(Test *t)
         P(bad, rowpress), P(amber, rowpress), P(active, rowpress),
         P(paneltext, rowhover), P(paneltext, btn), P(paneltext, btnhover),
         P(paneltext, btnpress), P(paneltext, btnon), P(paneltext, btnonhover),
-        P(paneldim, rowhover), P(termfg, termbg), P(paneltext, title),
+        P(paneldim, rowhover), P(termfg, termbg),
+        // Tabs, the bars behind them, the menu bar, and a field under the
+        // mouse or active, all under paneltext
+        P(paneltext, tab), P(paneltext, tabsel), P(paneltext, tabbar),
+        P(paneltext, tabbaron), P(paneltext, menubar),
+        P(paneltext, framehover), P(paneltext, frameactive),
         #undef P
     };
-    struct { Palette *pal; Str name; } pals[] = {
-        {&themedark, "theme.dark "}, {&themelight, "theme.light "},
-        {&themegruvbox, "theme.gruvbox "},
-    };
+    // The shipped Gruvbox, included as a user's configuration would, held
+    // to the built-in themes' contrast
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/c/themes/gruvbox.ini", Str{(u8 *)gruvini, countof(gruvini)});
+    os_write(v.os, a, "/c/prospero.ini",
+             "include = themes/gruvbox.ini\n[ui]\ntheme = gruvbox\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "theme.gruvbox.diags", inidiags(&a, c->ini), "");
+    Palette gruvbox = themebuild(cfgget(c, "theme", "gruvbox", "base", 0),
+                                 [&](Str key) { return cfgget(c, "theme", "gruvbox", key, 0); });
+    expect(t, "theme.gruvbox.panel", istr(&a, gruvbox.panel), istr(&a, rgb(29, 32, 33)));
+    expect(t, "theme.gruvbox.blue", istr(&a, gruvbox.ansi[4]), istr(&a, rgb(69, 133, 136)));
+    cfgfree(c);
+
+    Palette *pals[]  = {&themedark, &themelight, &gruvbox};
+    Str      names[] = {"theme.dark ", "theme.light ", "theme.gruvbox "};
     for (iz p = 0; p < countof(pals); p++) {
-        Palette *pal  = pals[p].pal;
-        Str      name = pals[p].name;
+        Palette *pal  = pals[p];
+        Str      name = names[p];
         for (iz i = 0; i < countof(pairs); i++) {
             u32 fg = *(u32 *)((byte *)pal + pairs[i].fg);
             u32 bg = *(u32 *)((byte *)pal + pairs[i].bg);
-            if (!bg) {
-                continue;  // ImGui's stock color, not the palette's
-            }
             f64 r  = contrast(fg, bg);
             Buf b(&a, 16);
             if (r < 4.5) {
@@ -145,5 +167,85 @@ static void test_theme(Test *t)
             print(&n, " on codebg");
             expect(t, finish(&n), finish(&b), "AA");
         }
+    }
+
+    // [theme NAME] keys: config.cpp's, in order, each a palette color of
+    // its own, all of them but the unused hl[HL_PLAIN] and dark
+    {
+        iz n = 0;
+        for (iz i = 0; i < countof(cfgschema); i++) {
+            CfgKey *k = &cfgschema[i];
+            if (k->kind=="theme" && k->key!="base") {
+                Str want = n<countof(themekeys) ? themekeys[n].key : Str("(none)");
+                expect(t, "theme.keys.order", k->key, want);
+                n++;
+            }
+        }
+        expect(t, "theme.keys.count", istr(&a, n), istr(&a, countof(themekeys)));
+        iz colors = (iz)(sizeof(Palette) - sizeof(b32))/(iz)sizeof(u32) - 1;
+        expect(t, "theme.keys.all", istr(&a, countof(themekeys)), istr(&a, colors));
+        for (iz i = 0; i < countof(themekeys); i++) {
+            for (iz k = 0; k < i; k++) {
+                if (themekeys[i].off == themekeys[k].off) {
+                    expect(t, "theme.keys.twice", themekeys[i].key, themekeys[k].key);
+                }
+            }
+            if (themekeys[i].off==__builtin_offsetof(Palette, hl) ||
+                    themekeys[i].off < (iz)sizeof(b32)) {
+                expect(t, "theme.keys.unused", themekeys[i].key, "");
+            }
+        }
+    }
+
+    // Building: the base whole, colors over it, shades that follow a
+    // button's color, and what is not a color left alone
+    {
+        auto none = [](Str) { return Str{}; };
+        Palette l = themebuild("light", none);
+        Palette d = themebuild("sepia", none);
+        expect(t, "theme.build.light", istr(&a, !__builtin_memcmp(&l, &themelight, sizeof(l))), "1");
+        expect(t, "theme.build.dark", istr(&a, !__builtin_memcmp(&d, &themedark, sizeof(d))), "1");
+
+        Palette p = themebuild("dark", [](Str key) {
+            return key=="link"      ? Str("#abc")    :
+                   key=="button"    ? Str("#405060") :
+                   key=="toggle_on" ? Str("#123456") :
+                   key=="toggle_on_hover" ? Str("#654321") :
+                   key=="text"      ? Str("blue")    : Str{};
+        });
+        expect(t, "theme.build.link", istr(&a, p.link), istr(&a, rgb(0xaa, 0xbb, 0xcc)));
+        expect(t, "theme.build.text", istr(&a, p.text), istr(&a, themedark.text));
+        expect(t, "theme.build.btn", istr(&a, p.btn), istr(&a, rgb(0x40, 0x50, 0x60)));
+        // dark's button is (36,69,110), its hover (46,88,140): +10,+19,+30
+        expect(t, "theme.build.btnhover", istr(&a, p.btnhover),
+               istr(&a, rgb(0x40+10, 0x50+19, 0x60+30)));
+        // and pressed (30,62,104): -6,-7,-6
+        expect(t, "theme.build.btnpress", istr(&a, p.btnpress),
+               istr(&a, rgb(0x40-6, 0x50-7, 0x60-6)));
+        expect(t, "theme.build.onhover", istr(&a, p.btnonhover), istr(&a, rgb(0x65, 0x43, 0x21)));
+        // A field and a scrollbar shade as a button does; unchanged, not
+        expect(t, "theme.build.framehover", istr(&a, p.framehover), istr(&a, themedark.framehover));
+        Palette f = themebuild("dark", [](Str key) {
+            return key=="field" ? Str("#203040") : key=="field_active" ? Str("#010203") : Str{};
+        });
+        // dark's field is (30,47,74), its hover (48,64,79): +18,+17,+5
+        expect(t, "theme.build.fieldhover", istr(&a, f.framehover),
+               istr(&a, rgb(0x20+18, 0x30+17, 0x40+5)));
+        expect(t, "theme.build.fieldactive", istr(&a, f.frameactive), istr(&a, rgb(1, 2, 3)));
+
+        // A tool's output follows code unless set itself
+        Palette c = themebuild("dark", [](Str key) {
+            return key=="code" ? Str("#102030") : Str{};
+        });
+        expect(t, "theme.build.tooltext.follows", istr(&a, c.tooltext), istr(&a, rgb(0x10, 0x20, 0x30)));
+        Palette o = themebuild("dark", [](Str key) {
+            return key=="code" ? Str("#102030") : key=="tool_output" ? Str("#405060") : Str{};
+        });
+        expect(t, "theme.build.tooltext.own", istr(&a, o.tooltext), istr(&a, rgb(0x40, 0x50, 0x60)));
+        expect(t, "theme.build.tooltext.code", istr(&a, o.code), istr(&a, rgb(0x10, 0x20, 0x30)));
+
+        expect(t, "theme.shift.clamp", istr(&a, themeshift(rgb(250, 5, 128), rgb(0, 10, 0), rgb(10, 0, 0))),
+               istr(&a, rgb(255, 0, 128)));
+        expect(t, "theme.put.unknown", istr(&a, themeput(&p, "nope", "#fff")), "0");
     }
 }

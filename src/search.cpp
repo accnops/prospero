@@ -713,10 +713,14 @@ static b32 rxmatch(RxRun *r, Str line)
 // Globs
 
 // Expand {a,b} alternatives, nested or not, into every combination, at
-// most 64 of them. A brace without a matching close stays literal.
-static Slice<Str> globexpand(Arena *a, Str pat)
+// most 64 of them. A brace without a matching close stays literal. Once
+// 64 are kept nothing more is expanded, so that N groups cost about 64
+// times N, not 2 to the N.
+static void globexpand(Arena *a, Str pat, Slice<Str> *r)
 {
-    Slice<Str> r = {};
+    if (r->len >= 64) {
+        return;
+    }
     iz open = -1, depth = 0, close = -1;
     for (iz i = 0; i < pat.len; i++) {
         if (pat[i] == '\\') {
@@ -731,13 +735,13 @@ static Slice<Str> globexpand(Arena *a, Str pat)
         }
     }
     if (close < 0) {
-        r = push(a, r, pat);
-        return r;
+        *r = push(a, *r, pat);
+        return;
     }
     Str head = takehead(pat, open);
     Str tail = cuthead(pat, close+1);
     Str body = span(pat.data+open+1, pat.data+close);
-    for (iz i = 0, start = 0, d = 0; i <= body.len; i++) {
+    for (iz i = 0, start = 0, d = 0; i<=body.len && r->len<64; i++) {
         if (i<body.len && body[i]=='\\') {
             i++;
             continue;
@@ -746,14 +750,16 @@ static Slice<Str> globexpand(Arena *a, Str pat)
         if (i<body.len && body[i]=='}') d--;
         if (i==body.len || (body[i]==',' && !d)) {
             Str alt = span(body.data+start, body.data+(i<body.len ? i : body.len));
-            Str one = concat(a, concat(a, head, alt), tail);
-            Slice<Str> more = globexpand(a, one);
-            for (iz k = 0; k<more.len && r.len<64; k++) {
-                r = push(a, r, more[k]);
-            }
+            globexpand(a, concat(a, concat(a, head, alt), tail), r);
             start = i + 1;
         }
     }
+}
+
+static Slice<Str> globexpand(Arena *a, Str pat)
+{
+    Slice<Str> r = {};
+    globexpand(a, pat, &r);
     return r;
 }
 
@@ -789,8 +795,14 @@ static i32 globclass(Str p, iz *pi, i32 c)
     return in != neg;
 }
 
-static b32 globat(Str p, iz pi, Str s, iz si, i32 *budget)
+// One level per star: depth bounds it on a worker's small stack, where a
+// pattern of thousands (an agent's, a cloned repo's .gitignore) would
+// overflow. Past it, no match.
+enum : i32 { GLOB_DEPTH = 256 };
+
+static b32 globat(Str p, iz pi, Str s, iz si, i32 *budget, i32 depth = 0)
 {
+    if (depth > GLOB_DEPTH) return 0;
     while (pi < p.len) {
         if (--*budget < 0) return 0;
         u8 c = p[pi];
@@ -803,7 +815,7 @@ static b32 globat(Str p, iz pi, Str s, iz si, i32 *budget)
                 } else if (p[q] == '/') {
                     // "**/": any number of whole directories
                     for (iz k = si; k <= s.len; k++) {
-                        if ((k==si || s[k-1]=='/') && globat(p, q+1, s, k, budget)) {
+                        if ((k==si || s[k-1]=='/') && globat(p, q+1, s, k, budget, depth+1)) {
                             return 1;
                         }
                     }
@@ -812,7 +824,7 @@ static b32 globat(Str p, iz pi, Str s, iz si, i32 *budget)
                 pi++;  // any other "**" is a "*"
             }
             for (iz k = si;; k++) {
-                if (globat(p, pi+1, s, k, budget)) return 1;
+                if (globat(p, pi+1, s, k, budget, depth+1)) return 1;
                 if (k>=s.len || s[k]=='/') return 0;
             }
         }
@@ -887,7 +899,7 @@ static b32 globmatch(Slice<Str> globs, Str path)
 // .gitignore
 
 struct GitIgnoreRule {
-    Slice<Str> globs;   // expanded alternatives
+    Slice<Str> globs;   // one: braces are literal in .gitignore
     b32        neg;     // !pattern: include again
     b32        dironly; // pattern/: directories only
 };
@@ -899,7 +911,8 @@ struct GitIgnore {
 };
 
 // A .gitignore's rules. Patterns with a slash anywhere but at the end
-// are anchored to the file's directory, as globone takes them.
+// are anchored to the file's directory, as globone takes them. Braces
+// are not alternatives, as git has them.
 static Slice<GitIgnoreRule> ignoreparse(Arena *a, Str text)
 {
     Slice<GitIgnoreRule> r = {};
@@ -930,7 +943,9 @@ static Slice<GitIgnoreRule> ignoreparse(Arena *a, Str text)
         if (slash && l[0]!='/') {
             l = concat(a, "/", l);  // anchored, as globone wants it
         }
-        rule.globs = globexpand(a, clone(a, l));
+        // As one glob: git takes braces literally here, unlike in a
+        // glob given to search
+        rule.globs = push(a, rule.globs, clone(a, l));
         r = push(a, r, rule);
     }
     return r;
@@ -954,10 +969,46 @@ static b32 ignored(GitIgnore *chain, Str path, b32 isdir)
     return 0;
 }
 
-// Load a directory's .gitignore onto the chain, if it has one.
-static GitIgnore *ignoreload(Os *os, Arena *a, GitIgnore *chain, Str dir)
+// Load a directory's .gitignore onto the chain, if it has one. With
+// full, only when the file and its rules surely fit in a, else nothing
+// is kept and *full is set. A rule costs at most IGNORE_RULE bytes and
+// twice its line (the rules' slice as it grows and is copied, a slice
+// for its glob, the pattern cloned and anchored).
+enum : i32 { IGNORE_RULE = 320 };
+
+static GitIgnore *ignoreload(Os *os, Arena *a, GitIgnore *chain, Str dir, b32 *full = 0)
 {
-    Read rd = os_read(os, a, join(a, dir, ".gitignore"), 1<<20);
+    Arena save = *a;
+    Str   path = join(a, dir, ".gitignore");
+    if (full) {
+        byte *limit = a->region ? a->region->base+a->region->cap : a->end;
+        iz    left  = limit - a->beg;
+        iz    max   = left/3<(1<<20) ? left/3 : (iz)(1<<20);
+        Read  rd    = os_read(os, a, path, max);
+        if (rd.err && rd.size>max && max<(1<<20)) {
+            *a    = save;
+            *full = 1;
+            return chain;
+        } else if (rd.err || !rd.data.len) {
+            *a = save;
+            return chain;
+        }
+        iz lines = 1;
+        for (iz i = 0; i < rd.data.len; i++) {
+            lines += rd.data[i] == '\n';
+        }
+        if (!fits(a, 64 + lines*IGNORE_RULE + 2*rd.data.len)) {
+            *a    = save;
+            *full = 1;
+            return chain;
+        }
+        GitIgnore *f = alloc<GitIgnore>(a);
+        f->next  = chain;
+        f->dir   = dir;
+        f->rules = ignoreparse(a, rd.data);
+        return f->rules.len ? f : chain;
+    }
+    Read rd = os_read(os, a, path, 1<<20);
     if (rd.err || !rd.data.len) {
         return chain;
     }
@@ -1109,8 +1160,9 @@ static void walkdir(SearchWalk *w, Arena scratch, GitIgnore *chain, Str dir,
 }
 
 // The .gitignore files above the search directory, out to the root of
-// the repository holding it, if any: as ripgrep reads them.
-static GitIgnore *ignoreparents(Os *os, Arena *a, Str root, b32 win)
+// the repository holding it, if any: as ripgrep reads them. With full,
+// as ignoreload's: set, and the chain so far, if one would not fit.
+static GitIgnore *ignoreparents(Os *os, Arena *a, Str root, b32 win, b32 *full = 0)
 {
     Slice<Str> dirs = {};
     Str        top  = {};
@@ -1131,7 +1183,10 @@ static GitIgnore *ignoreparents(Os *os, Arena *a, Str root, b32 win)
     }
     for (iz i = dirs.len-1; i >= 0; i--) {
         if (dirs[i].len >= top.len) {  // at or below the repository root
-            chain = ignoreload(os, a, chain, dirs[i]);
+            chain = ignoreload(os, a, chain, dirs[i], full);
+        }
+        if (full && *full) {
+            break;
         }
     }
     return chain;
@@ -1345,7 +1400,19 @@ struct SearchEnd {
     b32 ignorecase;
     b32 windows;
     b32 tagged;     // grep lists the tags of its files (hashline edits)
+    Guard *guard;   // if any: results under the user's denies left out
 };
+
+// Whether a search leaves out a result, a path relative to its root:
+// one under a path the user denied (guarddenylex).
+static b32 searchdenied(Arena scratch, SearchEnd *e, Str rel)
+{
+    if (!e->guard) {
+        return 0;
+    }
+    Str abs = normpath(&scratch, e->root, rel, e->windows);
+    return guarddenylex(e->guard, abs).data != 0;
+}
 
 // A result path as the agent sees it: relative to the working directory
 // when inside it.
@@ -1377,8 +1444,12 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
     Buf        diag(a, 256);
     iz         shown = 0;
     iz         total = 0;
+    iz         left  = 0;  // results under the user's denies, left out
     Slice<Str> globs = e->tool==TOOL_GLOB ? globexpand(a, e->glob) : Slice<Str>{};
     Slice<Str> files = {};  // grep's, shown, for their tags
+    if (e->guard && !guardhasdeny(e->guard)) {
+        e->guard = 0;  // nothing to leave out
+    }
     if (e->tool == TOOL_GREP) {
         for (Str rest = data; rest.len;) {
             Cut c = cut(rest, '\n');
@@ -1393,6 +1464,10 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
             }
             if (!c.ok && e->limited) {
                 break;  // the last line was cut off
+            }
+            if (searchdenied(*a, e, p.head)) {
+                left++;
+                continue;
             }
             total++;
             if (shown == SEARCH_RESULTS) {
@@ -1439,6 +1514,9 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
                 }
             }
             if (!globmatch(globs, slashed)) {
+                continue;
+            } else if (searchdenied(*a, e, rel)) {
+                left++;
                 continue;
             }
             total++;
@@ -1547,6 +1625,11 @@ static ToolOut searchresult(Os *os, Arena *a, Str spill, SearchEnd *e)
         if (b.len && b.data[b.len-1]!='\n') putbyte(&b, '\n');
         print(&b, "[the search was stopped after 30 seconds, so results may "
                   "be missing: search a smaller directory]");
+    }
+    if (left && !e->cancelled) {
+        if (b.len && b.data[b.len-1]!='\n') putbyte(&b, '\n');
+        print(&b, "[results under paths the user denied in the Permissions "
+                  "pane were left out]");
     }
     r.text = finish(&b);
     return r;

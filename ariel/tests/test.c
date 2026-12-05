@@ -159,7 +159,7 @@ static void logevent(Tester *s, ariel_Event *e)
     case ARIEL_EV_CLIPGET:  snprintf(b, 256, "clipget %d", e->arg); break;
     case ARIEL_EV_NOTIFY:   snprintf(b, 256, "notify %.*s|%.*s", n, d, m, o); break;
     case ARIEL_EV_PROGRESS: snprintf(b, 256, "progress %d %d", e->arg, e->value); break;
-    case ARIEL_EV_MARK:     snprintf(b, 256, "mark %c %d", e->arg, e->value); break;
+    case ARIEL_EV_MARK:     snprintf(b, 256, "mark %c %d %.*s", e->arg, e->value, n, d); break;
     case ARIEL_EV_SYNC:     snprintf(b, 256, "sync %d", e->arg); break;
     default:                snprintf(b, 256, "kind %d", e->kind); break;
     }
@@ -1598,9 +1598,172 @@ static void hfilltest(void)
     alignedfree(mem2);
 }
 
+// A row's text by line number, blanks trimmed
+static int linetext(ariel_Term *t, int64_t line, char *buf, int cap)
+{
+    ariel_Cell cells[64];
+    int n = ariel_line(t, line, cells, countof(cells));
+    int len = 0;
+    for (int x = 0; x<n && len<cap-1; x++) {
+        if (cells[x].width) buf[len++] = cells[x].cp ? (char)cells[x].cp : ' ';
+    }
+    for (; len>0 && buf[len-1]==' '; len--) {}
+    buf[len] = 0;
+    return n;
+}
+
+// ariel_lines and ariel_line: the main screen and its history by line,
+// whatever the viewport, and on the alternate screen
+static b32 linkis(ariel_Term *t, uint32_t h, char *uri)
+{
+    ariel_Str u = ariel_link(t, h);
+    return u.len==(iz)strlen(uri) && !memcmp(u.data, uri, (size_t)u.len);
+}
+
+// OSC 8: cells link to a URI until a link with none; an equal URI
+// shares a handle; history keeps it; an export's replay links the same
+// URIs; a slot taken again forgets the old URI; RIS forgets them all
+static void linktest(void)
+{
+    checks++;
+    ariel_Config cfg = {0};
+    cfg.cols      = 20;
+    cfg.rows      = 3;
+    cfg.histlines = 16;
+    iz    size = ariel_size(&cfg);
+    void *mem  = alignedalloc((size_t)size);
+    ariel_Term *t = ariel_init(mem, size, &cfg);
+    ariel_Cell  c[20];
+    int bad = 0;
+
+    feedstr(t, "a\x1b]8;id=x;file:///tmp/f.txt\x1b\\link\x1b]8;;\x1b\\b");
+    ariel_row(t, 0, c, 20);
+    uint32_t h = c[1].link;
+    bad |= c[0].link!=0 || !h || c[4].link!=h || c[5].link!=0;
+    bad |= !linkis(t, h, "file:///tmp/f.txt");
+    feedstr(t, "\r\n\x1b]8;;file:///tmp/f.txt\x07x\x1b]8;;\x07\x1b]8;;http://e/\x07y");
+    ariel_row(t, 1, c, 20);
+    bad |= c[0].link!=h || !c[1].link || c[1].link==h || !linkis(t, c[1].link, "http://e/");
+    feedstr(t, "\x1b]8;;\x07\r\n1\r\n2\r\n3\r\n4");  // into history
+    ariel_Lines ls = ariel_lines(t);
+    ariel_line(t, ls.first, c, 20);
+    bad |= ls.end-ls.first!=6 || c[1].link!=h || c[0].link!=0 || c[5].link!=0;
+    ariel_line(t, ls.first+1, c, 20);
+    bad |= c[0].link!=h || !linkis(t, c[1].link, "http://e/");
+    if (bad) {
+        failures++;
+        fprintf(stderr, "linktest: links read wrong\n");
+        bad = 0;
+    }
+
+    // The export's replay
+    ariel_Config nc = cfg;
+    nc.capcols = t->capcols;
+    nc.caprows = t->caprows;
+    iz    nsize = ariel_size(&nc);
+    void *nmem  = alignedalloc((size_t)nsize);
+    ariel_Term *n = ariel_init(nmem, nsize, &nc);
+    iz  len = ariel_export(t, t->hcount, 0, 0);
+    u8 *e   = malloc((size_t)len + 1);
+    ariel_export(t, t->hcount, e, len);
+    for (ariel_Str in = {e, len}; in.len;) {
+        in = ariel_feed(n, in).rest;
+    }
+    free(e);
+    ariel_Lines nl = ariel_lines(n);
+    ariel_line(n, nl.first, c, 20);
+    bad |= nl.end-nl.first!=6 || c[0].link || !linkis(n, c[1].link, "file:///tmp/f.txt") ||
+           c[5].link;
+    ariel_line(n, nl.first+1, c, 20);
+    bad |= !linkis(n, c[0].link, "file:///tmp/f.txt") || !linkis(n, c[1].link, "http://e/");
+    alignedfree(nmem);
+    if (bad) {
+        failures++;
+        fprintf(stderr, "linktest: the export's replay links differ\n");
+        bad = 0;
+    }
+
+    // Slots taken again, then RIS
+    char buf[64];
+    for (int i = 0; i < 300; i++) {
+        snprintf(buf, sizeof(buf), "\x1b]8;;u%d\x07z\x1b]8;;\x07", i);
+        feedstr(t, buf);
+    }
+    bad |= ariel_link(t, h).len != 0;
+    uint32_t last = 0;
+    for (int y = 0; y < 3; y++) {
+        ariel_row(t, y, c, 20);
+        for (int x = 0; x < 20; x++) {
+            last = c[x].link ? c[x].link : last;
+        }
+    }
+    bad |= !linkis(t, last, "u299");
+    feedstr(t, "\x1b" "c");
+    bad |= ariel_link(t, last).len != 0;
+    if (bad) {
+        failures++;
+        fprintf(stderr, "linktest: an old link outlived its slot\n");
+    }
+    alignedfree(mem);
+}
+
+static void linestest(void)
+{
+    checks++;
+    ariel_Config cfg = {0};
+    cfg.cols      = 10;
+    cfg.rows      = 3;
+    cfg.histlines = 4;
+    iz    size = ariel_size(&cfg);
+    void *mem  = alignedalloc((size_t)size);
+    ariel_Term *t = ariel_init(mem, size, &cfg);
+    char buf[64];
+    int  bad = 0;
+
+    feedstr(t, "l0\r\nl1\r\n\x1b]133;A\x07$ l2\r\nl3\r\nl4");
+    ariel_Lines ls = ariel_lines(t);
+    bad |= ls.first!=0 || ls.end!=5 || ls.cursor!=4;
+    linetext(t, 0, buf, sizeof(buf));
+    bad |= strcmp(buf, "l0") != 0;
+    linetext(t, 2, buf, sizeof(buf));
+    bad |= strcmp(buf, "$ l2") != 0;
+    bad |= !(ariel_lineinfo(t, 2).flags & ARIEL_R_PROMPT);
+    bad |= !!(ariel_lineinfo(t, 3).flags & ARIEL_R_PROMPT);
+    bad |= ariel_line(t, 5, 0, 0)!=0 || ariel_line(t, -1, 0, 0)!=0;
+
+    // Scrolled back: the same
+    ariel_scroll(t, -2);
+    linetext(t, 4, buf, sizeof(buf));
+    bad |= strcmp(buf, "l4") != 0;
+    ariel_scrollto(t, ARIEL_TO_BOTTOM);
+
+    // The oldest dropped: numbers stay with their rows
+    feedstr(t, "\r\nl5\r\nl6\r\nl7");
+    ls = ariel_lines(t);
+    bad |= ls.first!=1 || ls.end!=8 || ls.cursor!=7;
+    linetext(t, 2, buf, sizeof(buf));
+    bad |= strcmp(buf, "$ l2") != 0 || !(ariel_lineinfo(t, 2).flags & ARIEL_R_PROMPT);
+
+    // The alternate screen: the main one's rows still, no cursor
+    feedstr(t, "\x1b[?1049hALT");
+    ls = ariel_lines(t);
+    bad |= ls.cursor != -1;
+    linetext(t, 7, buf, sizeof(buf));
+    bad |= strcmp(buf, "l7") != 0;
+    feedstr(t, "\x1b[?1049l");
+
+    if (bad) {
+        failures++;
+        fprintf(stderr, "linestest: lines read wrong\n");
+    }
+    alignedfree(mem);
+}
+
 int main(int argc, char **argv)
 {
     movetest();
+    linestest();
+    linktest();
     hfilltest();
     for (int i = 1; i < argc; i++) {
         char *name = argv[i];

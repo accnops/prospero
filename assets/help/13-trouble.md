@@ -5,12 +5,18 @@
 - **The menu bar** shows the latest error at its right end, in red
   when the engine itself has a problem.
 - **The Log pane** (View → Log) shows the window's recent messages.
+  Select text there to copy it, or Copy all for all of them.
 - **`gui.log`** in the state directory (`~/.local/state/prospero`, see
   [Configuration](help:config)) keeps the same messages across runs.
   A window launched from a terminal, which goes on detached, writes its
   errors there too; `prospero -f` keeps it in the terminal instead.
+  A crash leaves a line there, "prospero: crashed with" what it was
+  (SIGSEGV, an access violation) and where. A window that crashes
+  before it opens prints that line in the terminal it was launched
+  from. On macOS the system keeps a fuller report in
+  `~/Library/Logs/DiagnosticReports`.
 - **Settings → Diagnostics** lists each problem in the configuration
-  files, with where it is.
+  files, with where it is, and copies them with Copy all.
 - **The transcript** notes each retry of a failed request, and the
   error a turn ended with.
 - **Session → Open session records** opens a session's folder in the
@@ -61,6 +67,20 @@ shell for its environment, so check that your profile sets PATH, runs
 without a terminal, and takes under five seconds. Add directories with
 `[tools] path_prepend` or `path_append`, and set `[ui] editor`, with a
 full path if need be. See [Configuration](help:config).
+
+**"The file system is not responding" or "The file system is busy:
+try again".** A file, folder or completion on a share or mount took
+over ten seconds without an answer, so Prospero gave up on it: on
+another host its engine, and for a file on this computer shown in
+Files, or checked by Open file, the window's own file readers, which
+keep the window drawing meanwhile. Paths under it are refused at once
+until it answers again. When it is on a network share or mount, the
+whole share is refused that way, so other files there fail at once
+instead of each waiting. Busy means the file readers were all
+occupied, usually waiting on such a path, so the request was not
+started in time. Check the share or network drive, then try again
+(Retry, in Files). A reader stuck that way can also make that engine
+slow to exit.
 
 **An ask was denied before you answered.** Asks are denied when their
 time runs out (`[guard] ask_timeout`, 60 s; 0 for no limit), and at

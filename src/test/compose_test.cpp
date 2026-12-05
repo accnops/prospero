@@ -102,6 +102,9 @@ static void test_compose(Test *t)
     expect(t, "slash.export", slashstr(&a, "/export\n"), "/export|");
     expect(t, "slash.background", slashstr(&a, "/background"), "/background|");
     expect(t, "slash.bgargs", slashstr(&a, "/background now"), "/background|now|err");
+    expect(t, "slash.pause", slashstr(&a, "/pause"), "/pause|");
+    expect(t, "slash.continue", slashstr(&a, " /continue "), "/continue|");
+    expect(t, "slash.contargs", slashstr(&a, "/continue please"), "/continue|please|err");
     expect(t, "slash.forkturn", slashstr(&a, "/fork 3"), "/fork|3");
     expect(t, "slash.forkn", istr(&a, parseslash("/fork 3").turn), "3");
     expect(t, "slash.forkall", istr(&a, parseslash("/fork").turn), "-1");
@@ -129,7 +132,7 @@ static void test_compose(Test *t)
     u32 all = slashmatches("/");
     expect(t, "slash.all", istr(&a, slashcount(all)), istr(&a, SLASH_COUNT-1));
     expect(t, "slash.first", slashinfo[slashnth(all, 0)].name, "/compact");
-    expect(t, "slash.last", slashinfo[slashnth(all, SLASH_COUNT-2)].name, "/shell");
+    expect(t, "slash.last", slashinfo[slashnth(all, SLASH_COUNT-2)].name, "/continue");
     expect(t, "slash.past", istr(&a, slashnth(all, SLASH_COUNT-1)), "0");
     u32 r = slashmatches("/r");
     expect(t, "slash.r", istr(&a, slashcount(r)), "1");
@@ -272,9 +275,9 @@ static void test_compose(Test *t)
     }
     // Skills: /name exactly, after the commands, which keep their names
     {
-        SkillItem items[] = {{"pdf", "Read PDFs", "/s/pdf/SKILL.md", 0, 0},
-                             {"compact", "", "/s/compact/SKILL.md", 0, 0},
-                             {"review", "", "/s/review/SKILL.md", 1, 0}};
+        SkillItem items[] = {{"pdf", "Read PDFs", "/s/pdf/SKILL.md", 0, 0, {}},
+                             {"compact", "", "/s/compact/SKILL.md", 0, 0, {}},
+                             {"review", "", "/s/review/SKILL.md", 1, 0, {}}};
         Slice<SkillItem> sk = {items, countof(items)};
         Slash k = parseskill("  /pdf  file.pdf ", sk);
         expect(t, "skill.parse", concat(&a, concat(&a, k.skill, "|"), k.arg), "pdf|file.pdf");
@@ -289,11 +292,34 @@ static void test_compose(Test *t)
             putbyte(&b, ' ');
         }
         expect(t, "skill.picks", finish(&b),
-               "/compact /model /rename /fork /export /plan /side /worktree /background /shell /pdf /review ");
+               "/compact /model /rename /fork /export /plan /side /worktree /background /shell "
+               "/effort /pause /continue /pdf /review ");
         p = slashpicks(&a, "/pd", sk);  // not /plan
         expect(t, "skill.pick", istr(&a, p.len), "1");
         expect(t, "skill.pickdesc", slashpickinfo(&a, p[0], sk).desc, "Read PDFs");
         expect(t, "skill.pickspace", istr(&a, slashpicks(&a, "/pdf x", sk).len), "0");
+    }
+    // Tab: as far as the picks agree, with no space; then the pick (#95)
+    {
+        SkillItem items[] = {{"skill-lite", "", "", 0, 0, {}},
+                             {"skill", "", "", 0, 0, {}},
+                             {"sidecar", "", "", 0, 0, {}}};
+        Slice<SkillItem> sk = {items, countof(items)};
+        Slice<i32>       p  = slashpicks(&a, "/sk", sk);
+        expect(t, "tab.common", slashtab(&a, "/sk", p, 0, sk), "/skill");
+        p = slashpicks(&a, "/skill", sk);
+        expect(t, "tab.exactfirst", slashpickinfo(&a, p[0], sk).name, "/skill");
+        expect(t, "tab.exact", slashtab(&a, "/skill", p, 0, sk), "/skill ");
+        expect(t, "tab.moved", slashtab(&a, "/skill", p, 1, sk), "/skill-lite ");
+        p = slashpicks(&a, "/sk", sk);
+        expect(t, "tab.movedpart", slashtab(&a, "/sk", p, 1, sk), "/skill ");
+        // /side, /shell and /sidecar agree on no more than typed
+        p = slashpicks(&a, "/s", sk);
+        expect(t, "tab.nofurther", slashtab(&a, "/s", p, 0, sk), "/side");
+        p = slashpicks(&a, "/sid", sk);
+        expect(t, "tab.cmd", slashtab(&a, "/sid", p, 0, sk), "/side");
+        expect(t, "tab.one", slashtab(&a, "/skill-", slashpicks(&a, "/skill-", sk), 0, sk),
+               "/skill-lite ");
     }
 
     // History: empty box, Up begins at the newest
@@ -349,6 +375,9 @@ static void test_compose(Test *t)
            "ssh|-t|--|me@box|cd '/home/me/it'\\''s' && exec \"$SHELL\" -l");
     expect(t, "term.sshwin", argstr(&a, termssh(&a, "ssh", "box", "C:\\w", 1)),
            "ssh|-t|--|box|cmd /k cd /d \"C:\\w\"");
+    expect(t, "term.sshwinpct", istr(&a, termssh(&a, "ssh", "box", "C:\\%OS%", 1).len), "0");
+    expect(t, "term.sshport", argstr(&a, termssh(&a, "ssh", "me@[::1]:2222", "/w", 0)),
+           "ssh|-t|-p|2222|--|me@::1|cd '/w' && exec \"$SHELL\" -l");
     Slice<Str> wsl = termwsl(&a, "wsl.exe", "Debian", "/mnt/c/w");
     expect(t, "term.wsl", argstr(&a, wsl), "wsl.exe|-d|Debian|--cd|/mnt/c/w");
     TermRun tr = termargv(&a, TERM_MAC, {}, "/p", none);
@@ -364,6 +393,8 @@ static void test_compose(Test *t)
     semi = push(&a, semi, Str("a;b"));
     tr = termargv(&a, TERM_WIN, "wt.exe", "C:\\p", semi);
     expect(t, "term.wtsemi", argstr(&a, tr.argv), "wt.exe|-d|C:\\p|a\\;b");
+    tr = termargv(&a, TERM_WIN, "wt.exe", "C:\\src\\x;calc", none);
+    expect(t, "term.wtdirsemi", argstr(&a, tr.argv), "wt.exe|-d|C:\\src\\x\\;calc");
     tr = termargv(&a, TERM_WIN, {}, "C:\\p", none);
     expect(t, "term.console", argstr(&a, tr.argv), "cmd.exe");
     tr = termargv(&a, TERM_WIN, {}, "C:\\p", wsl);

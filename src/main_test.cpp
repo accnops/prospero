@@ -52,10 +52,19 @@ struct Os {
     u64        rng;
     i32        syncs;     // os_logsync calls
     i32        realpaths; // os_realpath calls
+    Slice<Str> farmounts; // os_farmount's mounts, the longest holding a path
     i32        writes;    // os_logwrite calls left while failwrites is set
     b32        failwrites;
     b32        failtrunc;
     b32        failsync;
+    Str        growpath;  // os_readat of it appends growby after every
+    Str        growby;    //   growevery-th read, growtimes times
+    i32        growevery;
+    i32        growtimes;
+    i32        growreads;
+    BashExe    bash;      // os_bash's answer: none unless a test sets it
+    Slice<Str> noenter;   // directories os_canenter refuses, VFiles having
+                          //   no mode bits
 };
 
 static VFile *vfind(Os *os, Str path, b32 create)
@@ -83,9 +92,72 @@ static void os_arenafault(Str msg)
 }
 
 // Reservations come from the C heap, with commits only bookkeeping.
+// On Windows, whose heap commits all it gives, they are reserved and
+// committed as os_commit asks instead, as the platform layer does: the
+// suite's reservations, many never released, would otherwise add up
+// past the commit limit.
 static i64 g_reserves;  // os_reserve calls, for tests that count them
 
-static Region *os_reserve(Os *, iz cap)
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void *__stdcall
+    VirtualAlloc(void *, size_t, unsigned long, unsigned long) noexcept;
+extern "C" __declspec(dllimport) int __stdcall
+    VirtualFree(void *, size_t, unsigned long) noexcept;
+
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
+{
+    g_reserves++;
+    byte *p = (byte *)VirtualAlloc(0, (uz)cap, 0x2000, 1);  // MEM_RESERVE
+    if (!p || !VirtualAlloc(p, 64, 0x1000, 4)) {            // MEM_COMMIT
+        if (p) VirtualFree(p, 0, 0x8000);
+        return 0;
+    }
+    Region *r = (Region *)p;
+    *r = {};
+    r->base      = p + 64;
+    r->cap       = cap - 64;
+    r->committed = 0;
+    regionlink(r, file, line);
+    return r;
+}
+
+static b32 os_commit(Region *r, iz upto)
+{
+    if (upto > r->committed) {
+        if (!VirtualAlloc(r->base, (uz)upto, 0x1000, 4)) {
+            return 0;
+        }
+        regioncommitted(r, upto);
+    }
+    return 1;
+}
+
+static i64 g_decommits;  // os_decommit calls that gave pages back
+
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = 1<<12;
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = r->base + r->committed;
+    if (lo < hi) {
+        arenaforget(lo, hi);
+        VirtualFree(lo, (uz)(hi - lo), 0x4000);  // MEM_DECOMMIT
+    }
+    g_decommits++;
+    regioncommitted(r, keep);
+}
+
+static void os_release(Os *, Region *r)
+{
+    regionunlink(r);
+    arenaforget(r, r->base+r->cap);
+    VirtualFree(r, 0, 0x8000);  // MEM_RELEASE
+}
+#else
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     g_reserves++;
     byte *p = (byte *)malloc((uz)cap);
@@ -93,23 +165,49 @@ static Region *os_reserve(Os *, iz cap)
         return 0;
     }
     Region *r = (Region *)p;
+    *r = {};
     r->base      = p + 64;
     r->cap       = cap - 64;
     r->committed = 0;
+    regionlink(r, file, line);
     return r;
 }
 
 static b32 os_commit(Region *r, iz upto)
 {
-    r->committed = upto>r->committed ? upto : r->committed;
+    regioncommitted(r, upto>r->committed ? upto : r->committed);
     return 1;
+}
+
+static i64 g_decommits;  // os_decommit calls that gave pages back
+
+// Whole pages given back are spoiled, as a stale use would find them;
+// the page with the cut stays, as on the platforms.
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = 1<<12;
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = r->base + r->committed;
+    if (lo < hi) {
+        arenaforget(lo, hi);
+        __builtin_memset(lo, 0xa5, (uz)(hi - lo));
+    }
+    g_decommits++;
+    regioncommitted(r, keep);
 }
 
 static void os_release(Os *, Region *r)
 {
+    regionunlink(r);
     arenaforget(r, r->base+r->cap);
     free(r);
 }
+#endif
+
+static MemStat os_memstat(Os *, Arena) { return {-1, -1}; }
 
 static i64 os_ticks(Os *os) { return os->now; }
 static i64 os_time(Os *os) { return os->now / 1000; }
@@ -192,12 +290,16 @@ static Dirent *os_list(Os *os, Arena *a, Str path)
 }
 
 // Links listed as what they name, through os_realpath.
-static Listing os_listall(Os *os, Arena *a, Str path, b32 dirs, iz max)
+static Listing os_listall(Os *os, Arena *a, Str path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
 {
     Listing r = {};
     VFile  *d = vfind(os, path, 0);
     r.ok = d && d->exists && d->isdir;
     for (Dirent *e = r.ok ? os_list(os, a, path) : 0; e; e = e->next) {
+        if (beat) {
+            beat(ctx);
+        }
         if (dirs && !e->isdir) {
             continue;
         } else if (r.len == max) {
@@ -308,12 +410,21 @@ static Str os_getenv(Os *os, Arena *a, Str name)
     return {};
 }
 static Str os_exepath(Os *, Arena *) { return "prospero"; }
+static BashExe os_bash(Os *os, Arena *) { return os->bash; }
+static b32 os_canenter(Os *os, Arena scratch, Str dir)
+{
+    for (iz i = 0; i < os->noenter.len; i++) {
+        if (os->noenter[i] == dir) return 0;
+    }
+    return os_stat(os, scratch, dir).type == STAT_DIR;
+}
 
 static b32  os_thread(Os *, void (*)(void *), void *) { return 0; }
 static void os_lockinit(Lock *) {}
 static void os_lock(Lock *) {}
 static void os_unlock(Lock *) {}
-static b32  os_eventinit(Event *e) { e->h[0] = 0; return 1; }
+static b32  testnoevent;  // tests: os_eventinit fails
+static b32  os_eventinit(Event *e) { e->h[0] = 0; return !testnoevent; }
 static void os_signal(Event *e) { e->h[0] = 1; }
 
 static b32 os_wait(Event *e, i32)
@@ -379,6 +490,12 @@ static Read os_readat(Os *os, Arena *a, Str path, i64 off, iz max)
         d = off<d.len ? cuthead(d, (iz)off) : cuthead(d, d.len);
         r.data = d.len>max ? takehead(d, max) : d;
     }
+    // A file growing as it is read: after this read, for the next
+    if (os->growtimes>0 && path==os->growpath && ++os->growreads%os->growevery==0) {
+        VFile *f = vfind(os, path, 0);
+        f->data = concat(&os->mem, f->data, os->growby);
+        os->growtimes--;
+    }
     return r;
 }
 
@@ -395,6 +512,19 @@ static void vlink(Os *os, Str from, Str to)
 // Paths are taken as given, except that links are followed wherever one
 // covers a leading part of the path. Windows paths in tests use '/'.
 static Str os_hostids(Os *, Arena *a) { return clone(a, Str("1000:1000")); }
+
+static b32 os_linkfar(Os *, Arena, Str) { return 0; }
+static b32 os_haslink(Os *, Arena, Str, iz) { return 0; }
+
+static Str os_farmount(Os *os, Arena *, Str path)
+{
+    Str r = {};
+    for (iz i = 0; i < os->farmounts.len; i++) {
+        Str m = os->farmounts[i];
+        r = m.len>r.len && fsunder(m, 0, path, 0) ? m : r;
+    }
+    return r;
+}
 
 static Str os_realpath(Os *os, Arena *a, Str path)
 {
@@ -493,7 +623,7 @@ static Slice<Str> os_launchenv(Os *, Arena *) { return {}; }
 static iz    os_stdin(Os *, u8 *, iz) { return 0; }
 static Proc *os_spawn(Os *, Spawn *, Arena) { return 0; }
 static Proc *os_spawnio(Os *, Spawn *, Arena) { return 0; }
-static b32 os_launch(Os *, Arena, Slice<Str>, Str, Slice<Str>) { return 0; }
+static b32 os_launch(Os *, Arena, Slice<Str>, Str, Slice<Str>, Str, b32) { return 0; }
 static b32   os_procwrite(Os *, Proc *, Str) { return 0; }
 static void  os_kill(Os *, Proc *, b32) {}
 static void  os_letgo(Os *, Proc *) {}
@@ -504,6 +634,7 @@ static void  os_ptytake(Os *, Proc *, iz) {}
 static b32   os_ptyresize(Os *, Proc *, PtySize) { return 0; }
 static b32   os_ptybusy(Os *, Proc *) { return 0; }
 static b32   os_ptyable(Os *) { return 0; }
+static i32   os_ptymode(Os *, Proc *) { return PTY_UNKNOWN; }
 static void  os_httpcancel(Os *, Http *) {}
 static void  os_httpfree(Os *, Http *) {}
 static Str   os_lasterr(Os *, Arena *) { return "not supported in tests"; }
@@ -623,6 +754,7 @@ static Str istr(Arena *a, i64 v)
 
 #include "test/base_test.cpp"
 #include "test/arenacheck_test.cpp"
+#include "test/memreport_test.cpp"
 #include "test/wide_test.cpp"
 #include "test/reap_test.cpp"
 #include "test/json_test.cpp"
@@ -635,15 +767,22 @@ static Str istr(Arena *a, i64 v)
 #include "test/provider_test.cpp"
 #include "test/anthropic_test.cpp"
 #include "test/responses_test.cpp"  // after anthropic_test.cpp: anblocks
+#include "test/price_test.cpp"
 #include "test/edit_test.cpp"
 #include "test/tools_test.cpp"
+#include "test/bashstate_test.cpp"
 #include "test/guard_test.cpp"
+#include "test/bashguard_test.cpp"  // after guard_test.cpp
+#include "test/fswork_test.cpp"
+#include "test/editjump_test.cpp"
+#include "test/fileref_test.cpp"
 #include "test/admit_test.cpp"
 #include "test/compact_test.cpp"
 #include "test/search_test.cpp"
 #include "test/instructions_test.cpp"
 #include "test/memory_test.cpp"
 #include "test/skills_test.cpp"
+#include "test/command_test.cpp"
 #include "test/config_test.cpp"
 #include "test/mcp_test.cpp"
 #include "test/engine_test.cpp"  // after config's test platform
@@ -664,6 +803,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/delta_test.cpp"
 #include "test/relay_test.cpp"  // after config's test platform
 #include "test/term_test.cpp"
+#include "test/termset_test.cpp"
 #include "dbus.cpp"
 #include "test/dbus_test.cpp"
 #include "test/door_test.cpp"
@@ -681,8 +821,12 @@ static Str istr(Arena *a, i64 v)
 #  include "pathpick.cpp"
 #  include "sidebar.cpp"
 #  include "dock.cpp"
-#  include "termset.cpp"
+#  include "fileset.cpp"
 #  include "palette.cpp"
+#  include "modelpick.cpp"
+#  include "nav.cpp"
+#  include "dropto.cpp"
+#  include "a11y.cpp"
 #  include "test/sched_test.cpp"
 #  include "test/highlight_test.cpp"
 #  include "test/doc_test.cpp"
@@ -698,8 +842,16 @@ static Str istr(Arena *a, i64 v)
 #  include "test/pathpick_test.cpp"
 #  include "test/sidebar_test.cpp"
 #  include "test/dock_test.cpp"
-#  include "test/termset_test.cpp"
+#  include "test/fileset_test.cpp"
 #  include "test/palette_test.cpp"
+#  include "test/modelpick_test.cpp"
+#  include "test/nav_test.cpp"
+#  include "test/dropto_test.cpp"
+#  include "test/a11y_test.cpp"
+#  include "gemma.cpp"
+#  include "gemmachat.cpp"
+#  include "test/gemma_test.cpp"
+#  include "test/gemmachat_test.cpp"
 #endif
 
 int main()
@@ -712,6 +864,7 @@ int main()
 
     test_base(&t);
     test_arenacheck(&t);
+    test_memreport(&t);
     test_wide(&t);
     test_reap(&t);
     test_json(&t);
@@ -719,16 +872,23 @@ int main()
     test_ini(&t);
     test_web(&t);
     test_mailbox(&t);
+    test_fswork(&t);
     test_events(&t);
     test_frame(&t);
     test_remoteask(&t);
     test_remotehello(&t);
     test_provider(&t);
     test_anthropic(&t);
+    test_aninline(&t);
     test_responses(&t);
+    test_price(&t);
     test_edit(&t);
     test_tools(&t);
+    test_bashstate(&t);
     test_guard(&t);
+    test_bashguard(&t);
+    test_editjump(&t);
+    test_fileref(&t);
     test_admit(&t);
     test_compact(&t);
     test_search(&t);
@@ -736,9 +896,11 @@ int main()
     test_memory(&t);
     test_skills(&t);
     test_helpskill(&t);
+    test_skillpack(&t);
     test_engine(&t);
     test_git(&t);
     test_worktree(&t);
+    test_command(&t);
     test_config(&t);
     test_mcp(&t);
     test_deploy(&t);
@@ -765,20 +927,31 @@ int main()
     test_delta(&t);
     test_relay(&t);
     test_term(&t);
+    test_termsecret(&t);
+    test_termrun(&t);
+    test_termmarks(&t);
+    test_termrunstep(&t);
+    test_termcmds(&t);
+    test_termset(&t);
+    test_termrunto(&t);
     test_dbus(&t);
     test_door(&t);
     #if PROSPERO_GUI
     test_sched(&t);
     test_highlight(&t);
     test_doc(&t);
+    test_docfront(&t);
     test_layout(&t);
     test_view(&t);
     test_viewpanels(&t);
     test_viewcuts(&t);
     test_viewwork(&t);
+    test_viewcost(&t);
     test_viewthinking(&t);
+    test_viewmsgtime(&t);
     test_viewwords(&t);
     test_viewtranscript(&t);
+    test_viewlines(&t);
     test_theme(&t);
     test_thumb(&t);
     test_fonts(&t);
@@ -790,8 +963,34 @@ int main()
     test_pathpick(&t);
     test_sidebar(&t);
     test_dock(&t);
-    test_termset(&t);
+    test_fileset(&t);
+    test_filekeep(&t);
+    test_filereadall(&t);
+    test_filefind(&t);
     test_palette(&t);
+    test_modelpick(&t);
+    test_nav(&t);
+    test_dropto(&t);
+    test_dropload(&t);
+    test_a11y(&t);
+    test_a11yname(&t);
+    test_a11ytext(&t);
+    test_a11ydoc(&t);
+    test_gemmanumbers(&t);
+    test_gemmakernels(&t);
+    test_gemmaattend(&t);
+    test_gemmatokens(&t);
+    test_gemmagguf(&t);
+    test_gemmapack(&t);
+    test_gemmarender(&t);
+    test_gemmacalls(&t);
+    test_gemmacallprefix(&t);
+    test_gemmastream(&t);
+    test_gemmaargs(&t);
+    test_gemmasample(&t);
+    test_gemmawarm(&t);
+    test_gemmacache(&t);
+    test_a11ylog(&t);
     test_viewexport(&t);
     #endif
 

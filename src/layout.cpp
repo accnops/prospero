@@ -14,7 +14,9 @@
 //
 // Wrapping is greedy at spaces, breaking within a word only when the
 // word alone overflows a line. Code wraps at any character. Tabs in
-// code advance to the next multiple of four spaces.
+// code advance to the next multiple of four spaces. A key cap (a <kbd>
+// span) is not broken at its spaces, and has room at each end, empty
+// runs the renderer draws its cap around.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -31,7 +33,14 @@ struct Measure {
 
 enum : u32 {
     RUN_NODRAW = 1u<<0,  // a tab or break: occupies space, draws nothing
+    RUN_KBD0   = 1u<<1,  // the room before a key cap (also RUN_NODRAW)
+    RUN_KBD1   = 1u<<2,  // and after it
 };
+
+// A key cap's room at each end, in ems of the base font: its margin
+// outside the cap, then its padding inside
+static f32 const KBD_MARGIN = 0.15f;
+static f32 const KBD_PAD    = 0.3f;
 
 struct Run {
     f32 x, w;
@@ -159,6 +168,7 @@ struct Wrap {
     f32          ascent;
     i32          run0;    // first run of the current line
     b32          code;    // wrap anywhere, tabs to stops
+    i32          basestyle;  // the font a line starts in: prose, or a file's code
     i32          prev;    // the code point before, for cjkbreak
     // Last break opportunity on this line: just after a space, or
     // between CJK characters
@@ -189,7 +199,7 @@ static void endline(Wrap *w)
     w->x        = w->x0;
     w->run0     = (i32)bl->runs.len;
     w->canbreak = 0;
-    FontMetrics f = w->m->font(w->m->ctx, 0);
+    FontMetrics f = w->m->font(w->m->ctx, w->basestyle);
     w->lineh  = f.lineh;
     w->ascent = f.ascent;
 }
@@ -222,8 +232,7 @@ static void addrun(Wrap *w, i32 piece, iz b0, iz b1, f32 adv, u32 flags)
 // Lay out pieces [p0, p1) of the layout's pieces from the current pen.
 static void wrappieces(Wrap *w, i32 p0, i32 p1)
 {
-    Measure *m      = w->m;
-    f32      spacew = m->advance(m->ctx, 0, ' ');
+    Measure *m = w->m;
     for (i32 p = p0; p < p1; p++) {
         Piece *pc = &w->pieces[p];
         wrapfont(w, pc->style);
@@ -232,6 +241,11 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
             addrun(w, p, 0, pc->text.len, 0, RUN_NODRAW);
             endline(w);
             continue;
+        }
+        f32 kbdroom = (KBD_MARGIN + KBD_PAD) * m->font(m->ctx, 0).lineh;
+        b32 kbd     = pc->style & STYLE_KBD;
+        if (pc->flags & PIECE_KBD0) {
+            addrun(w, p, 0, 0, kbdroom, RUN_NODRAW|RUN_KBD0);
         }
         if (pc->flags & PIECE_SOFT) {
             f32 adv = m->advance(m->ctx, pc->style, ' ');
@@ -257,7 +271,10 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
             f32 adv   = 0;
             u32 flags = 0;
             if (cp=='\t' && w->code) {
-                f32 tab = 4*spacew;
+                // Stops every 4 of its own font's spaces: code's, not
+                // the prose font's
+                f32 tab = 4*m->advance(m->ctx, pc->style, ' ');
+                tab = tab>=1 ? tab : 1;  // a face with no space's width
                 f32 col = w->x - w->x0;
                 adv   = tab*(f32)((i32)(col/tab) + 1) - col;
                 flags = RUN_NODRAW;
@@ -266,7 +283,7 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
             }
 
             b32 empty = (i32)w->bl->runs.len == w->run0;
-            if (!empty && !w->code && cjkbreak(w->prev, cp)) {
+            if (!empty && !w->code && !kbd && cjkbreak(w->prev, cp)) {
                 w->canbreak = 1;  // before this one
                 w->bpiece   = p;
                 w->bbyte    = start;
@@ -298,17 +315,31 @@ static void wrappieces(Wrap *w, i32 p0, i32 p1)
                     wrapfont(w, pc->style);
                     continue;
                 }
+                // No break on the line: the cap's room before it goes
+                // with it to the next
+                Run pad = w->bl->runs[w->bl->runs.len-1];
+                b32 kbd0 = pad.flags & RUN_KBD0;
+                if (kbd0) {
+                    w->bl->runs.len--;
+                    w->x -= pad.w;
+                }
                 endline(w);
+                if (kbd0) {
+                    addrun(w, pad.piece, pad.b0, pad.b1, pad.w, pad.flags);
+                }
             }
 
             addrun(w, p, start, i, adv, flags);
             w->prev = cp;
-            if (piecespace(cp) && !w->code) {
+            if (piecespace(cp) && !w->code && !kbd) {
                 w->canbreak = 1;
                 w->bpiece   = p;
                 w->bbyte    = i;
                 w->bruns    = (i32)w->bl->runs.len;
             }
+        }
+        if (pc->flags & PIECE_KBD1) {
+            addrun(w, p, pc->text.len, pc->text.len, kbdroom, RUN_NODRAW|RUN_KBD1);
         }
         nextpiece:;
     }
@@ -391,6 +422,15 @@ static BlockLayout *layoutblock(Arena *perm, Measure *m, Doc *d, i32 bi,
         w.lineh  = f.lineh;
         w.ascent = f.ascent;
     }
+    if (b->type == DOC_LINE) {
+        // A file's line: code, but with no box around it, every row
+        // in the code font's height
+        w.code      = 1;
+        w.basestyle = STYLE_CODE;
+        FontMetrics f = m->font(m->ctx, STYLE_CODE);
+        w.lineh  = f.lineh;
+        w.ascent = f.ascent;
+    }
 
     if (b->type == DOC_HR) {
         f32 h = sp.em;
@@ -447,6 +487,84 @@ static TableShape tableshape(Doc *d, i32 bi)
     return r;
 }
 
+// The widest word of a cell's pieces, as wrappieces breaks them: at
+// spaces and line breaks, and between CJK characters.
+static f32 cellword(Measure *m, Piece *pieces, i32 npiece)
+{
+    f32 best = 0;
+    f32 word = 0;
+    i32 prev = ' ';
+    for (i32 k = 0; k < npiece; k++) {
+        Piece *pc = &pieces[k];
+        if (pc->flags & (PIECE_HARD|PIECE_SOFT)) {
+            word = 0;
+            prev = ' ';
+            continue;
+        }
+        for (iz i = 0; i < pc->text.len;) {
+            i32 cp = utf8decode(pc->text, &i);
+            if (cp=='\n' || piecespace(cp)) {
+                word = 0;
+            } else {
+                word = cjkbreak(prev, cp) ? 0 : word;
+                word += m->advance(m->ctx, pc->style, cp);
+                best = word>best ? word : best;
+            }
+            prev = cp;
+        }
+    }
+    return best;
+}
+
+// Column widths in avail, from each column's natural and least widths,
+// much as a browser sizes a table: natural widths if they fit; else
+// each column its least, and the room left shared by how much more each
+// would take, so a column of short words is never wrapped to make room
+// for a column of prose. Least widths that don't fit go to the narrow
+// columns whole, the rest sharing what is left evenly.
+static f32 *columnwidths(Arena *perm, f32 *natural, f32 *least, i32 ncols, f32 avail)
+{
+    f32 *w     = alloc<f32>(perm, ncols);
+    f32  total = 0;
+    f32  lsum  = 0;
+    for (i32 c = 0; c < ncols; c++) {
+        total += natural[c];
+        lsum  += least[c];
+    }
+    if (total <= avail) {
+        for (i32 c = 0; c < ncols; c++) {
+            w[c] = natural[c];
+        }
+    } else if (lsum <= avail) {
+        f32 room = avail - lsum;
+        f32 more = total - lsum;
+        for (i32 c = 0; c < ncols; c++) {
+            w[c] = least[c] + (more>0 ? room*(natural[c]-least[c])/more : 0);
+        }
+    } else {
+        b32 *fixed = alloc<b32>(perm, ncols);
+        f32  left  = avail;
+        i32  open  = ncols;
+        for (b32 again = 1; again && open;) {
+            again = 0;
+            f32 share = left / (f32)open;
+            for (i32 c = 0; c < ncols; c++) {
+                if (!fixed[c] && least[c]<=share) {
+                    fixed[c] = 1;
+                    w[c]     = least[c];
+                    left    -= least[c];
+                    open--;
+                    again    = 1;
+                }
+            }
+        }
+        for (i32 c = 0; c < ncols; c++) {
+            w[c] = fixed[c] ? w[c] : left/(f32)open;
+        }
+    }
+    return w;
+}
+
 // Lay out the table whose first cell is block bi.
 static BlockLayout *layouttable(Arena *perm, Measure *m, Doc *d, i32 bi,
                                 f32 width, f32 scale)
@@ -469,8 +587,10 @@ static BlockLayout *layouttable(Arena *perm, Measure *m, Doc *d, i32 bi,
     f32     avail = width - x0;
     Piece  *base  = d->pieces.data + first->piece0;
 
-    // Natural column widths: each cell on one line.
+    // Natural column widths, each cell on one line, and least widths,
+    // each cell's widest word on a line of its own
     f32 *natural = alloc<f32>(perm, ncols);
+    f32 *least   = alloc<f32>(perm, ncols);
     for (i32 i = 0; i < n; i++) {
         DocBlock *c  = &d->blocks[bi+i];
         f32    cw = 2*sp.pad;
@@ -481,17 +601,18 @@ static BlockLayout *layouttable(Arena *perm, Measure *m, Doc *d, i32 bi,
                 : measure(m, pc->style, pc->text);
         }
         natural[c->col] = cw>natural[c->col] ? cw : natural[c->col];
+        f32 lw = 2*sp.pad + cellword(m, d->pieces.data+c->piece0, c->npiece);
+        least[c->col] = lw>least[c->col] ? lw : least[c->col];
     }
-    f32 total = 0;
     for (i32 c = 0; c < ncols; c++) {
         natural[c] = natural[c]<3*sp.em ? 3*sp.em : natural[c];
-        total += natural[c];
+        least[c]   = least[c]>natural[c] ? natural[c] : least[c];
     }
-    f32 shrink = total>avail && total>0 ? avail/total : 1;
-    f32 *colx  = alloc<f32>(perm, ncols+1);
+    f32 *colw = columnwidths(perm, natural, least, ncols, avail);
+    f32 *colx = alloc<f32>(perm, ncols+1);
     colx[0] = x0;
     for (i32 c = 0; c < ncols; c++) {
-        colx[c+1] = colx[c] + natural[c]*shrink;
+        colx[c+1] = colx[c] + colw[c];
     }
 
     // Rows: lay out each cell in its column, then size the row.
@@ -527,7 +648,9 @@ static BlockLayout *layouttable(Arena *perm, Measure *m, Doc *d, i32 bi,
             f32 ch = w.y + sp.pad - y;
             rowh = ch>rowh ? ch : rowh;
         }
-        if (r == 0) {
+        if (first->keyed) {
+            adddeco(&w, DECO_HEADERBG, x0, y, colx[1]-x0, rowh, "");  // its keys
+        } else if (r == 0) {
             adddeco(&w, DECO_HEADERBG, x0, y, colx[ncols]-x0, rowh, "");
         }
         adddeco(&w, DECO_GRID, x0, y, colx[ncols]-x0, 1, "");
@@ -559,6 +682,26 @@ static u64 layoutkey(u64 hash, f32 width, f32 scale)
     return hashfinal(&h);
 }
 
+// Whether a cached layout's runs all fall within the document's pieces
+// from block bi's first. The key is a hash and nothing else, so a
+// collision (a made one: the hash is not cryptographic) could hand over
+// another block's layout. With this, it shows the wrong text at worst,
+// and never reads past a piece.
+static b32 layoutfits(BlockLayout *bl, Doc *d, i32 bi)
+{
+    iz     piece0 = d->blocks[bi].piece0;
+    iz     npiece = d->pieces.len - piece0;
+    Piece *pieces = d->pieces.data + piece0;
+    for (iz i = 0; i < bl->runs.len; i++) {
+        Run *r = &bl->runs[i];
+        if (r->piece<0 || r->piece>=npiece || r->b0<0 || r->b0>r->b1 ||
+            r->b1>pieces[r->piece].text.len) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // The layout of block bi, from the cache or made and cached. Tables come
 // whole from their first cell.
 static BlockLayout *getlayout(LayoutCache **cache, Arena *perm, Measure *m,
@@ -570,16 +713,21 @@ static BlockLayout *getlayout(LayoutCache **cache, Arena *perm, Measure *m,
     LayoutCache **slot = cache;
     for (u64 h = key; *slot; h <<= 2) {
         if ((*slot)->key == key) {
-            return (*slot)->bl;
+            if (layoutfits((*slot)->bl, d, bi)) {
+                return (*slot)->bl;
+            }
+            break;  // a collision: laid out afresh, and that one kept
         }
         slot = &(*slot)->child[h>>62];
     }
     BlockLayout *bl = b->type==DOC_CELL
         ? layouttable(perm, m, d, bi, width, scale)
         : layoutblock(perm, m, d, bi, width, scale);
-    *slot = alloc<LayoutCache>(perm);
-    (*slot)->key = key;
-    (*slot)->bl  = bl;
+    if (!*slot) {
+        *slot = alloc<LayoutCache>(perm);
+        (*slot)->key = key;
+    }
+    (*slot)->bl = bl;
     return bl;
 }
 
@@ -602,6 +750,8 @@ static f32 blockgap(Spacing *sp, DocBlock *prev, DocBlock *b)
 {
     if (prev->type==DOC_PLAIN && b->type==DOC_PLAIN) {
         return 0;
+    } else if (prev->type==DOC_LINE && b->type==DOC_LINE) {
+        return 0;  // so that a chunk's line k is its Placed k
     } else if (b->type==DOC_ITEM && (prev->type==DOC_ITEM || prev->depth<b->depth)) {
         return sp->tight;
     } else if (b->type == DOC_HEADING) {
@@ -772,30 +922,92 @@ static i32 blockhit(Measure *m, Doc *d, Placed *p, f32 x, f32 y)
     return runend(pieces, last);
 }
 
+// A row of a message laid out by layoutmsg: its top, relative to the
+// message's top, its height, and an x on it.
+struct MsgRow {
+    f32 y;
+    f32 h;
+    f32 x;
+};
+
+// The row holding a source offset in a message laid out by layoutmsg:
+// the first of the rows that begin last at or before it, an empty line
+// of a file at its own offset, else all zero. With m, x is the offset's
+// place on the row, in the last of its runs that begins at or before
+// it, or 0 on an empty row.
+static MsgRow msgrowat(Measure *m, Doc *d, MsgLayout *ml, i32 off)
+{
+    MsgRow  r      = {};
+    i32     best   = -1;
+    Line   *row    = 0;
+    Placed *rowp   = 0;
+    Piece  *rowpcs = 0;
+    for (iz k = 0; k < ml->blocks.len; k++) {
+        Placed      *p      = &ml->blocks[k];
+        BlockLayout *bl     = p->bl;
+        DocBlock    *blk    = &d->blocks[p->block];
+        Piece       *pieces = d->pieces.data + blk->piece0;
+        for (iz i = 0; i < bl->lines.len; i++) {
+            Line *l = &bl->lines[i];
+            i32   b = 0;
+            if (l->nrun) {
+                b = runbeg(pieces, &bl->runs[l->run0]);
+            } else if (blk->type == DOC_LINE) {
+                b = blk->off0;  // an empty line of a file, at its own offset
+            } else {
+                continue;
+            }
+            if (b<=off && b>best) {
+                best   = b;
+                row    = l;
+                rowp   = p;
+                rowpcs = pieces;
+            }
+        }
+    }
+    if (!row) {
+        return r;
+    }
+    r.y = rowp->y + row->y;
+    r.h = row->h;
+    if (m && row->nrun) {
+        Run *runs = rowp->bl->runs.data + row->run0;
+        i32  k    = 0;
+        for (i32 j = 1; j < row->nrun; j++) {
+            k = runbeg(rowpcs, &runs[j])<=off ? j : k;
+        }
+        r.x = runx(m, rowpcs, &runs[k], off);
+    }
+    return r;
+}
+
 // The top of the line holding a source offset in a message laid out by
 // layoutmsg, relative to the message's top: the first of the lines that
 // begin last at or before it, or 0 if none does.
 static f32 msgy(Doc *d, MsgLayout *ml, i32 off)
 {
-    f32 y    = 0;
-    i32 best = -1;
+    return msgrowat(0, d, ml, off).y;
+}
+
+// The first offset in [off, end) that a row of a message laid out by
+// layoutmsg begins at, else off: a source line's first character shown,
+// past markup that is not (a heading's "## "), which msgrowat would put
+// on the row before.
+static i32 msgrowfrom(Doc *d, MsgLayout *ml, i32 off, i32 end)
+{
+    i32 best = end;
     for (iz k = 0; k < ml->blocks.len; k++) {
         Placed      *p      = &ml->blocks[k];
         BlockLayout *bl     = p->bl;
-        Piece       *pieces = d->pieces.data + d->blocks[p->block].piece0;
+        DocBlock    *blk    = &d->blocks[p->block];
+        Piece       *pieces = d->pieces.data + blk->piece0;
         for (iz i = 0; i < bl->lines.len; i++) {
             Line *l = &bl->lines[i];
-            if (!l->nrun) {
-                continue;
-            }
-            i32 b = runbeg(pieces, &bl->runs[l->run0]);
-            if (b<=off && b>best) {
-                best = b;
-                y    = p->y + l->y;
-            }
+            i32   b = l->nrun ? runbeg(pieces, &bl->runs[l->run0]) : -1;
+            best = b>=off && b<best ? b : best;
         }
     }
-    return y;
+    return best<end ? best : off;
 }
 
 // The source offset nearest to (x, y) in a message laid out by

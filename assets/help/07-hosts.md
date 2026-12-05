@@ -27,7 +27,10 @@ again looks for new ones.
 A remote host is a machine reached over ssh. Add one with Add
 remote... under Remotes in Settings, or in the Hosts pane: a name, an
 ssh destination (`user@host`, or a Host from `~/.ssh/config`), and
-optionally where `prospero` is there. It writes a `[remote NAME]`
+optionally where `prospero` is there. A port other than 22 goes after
+the host, `user@host:2222` (an IPv6 address in brackets,
+`[::1]:2222`), and Prospero passes it to ssh and scp as their own
+option; or set `Port` in `~/.ssh/config`. It writes a `[remote NAME]`
 section to your configuration, whose page in Settings shows how the
 host is, with Connect and Deploy engine, as the Hosts pane does.
 
@@ -161,6 +164,81 @@ host whose engine is older than this window says so: deploy an engine
 (below) to have terminal tabs there. Closing the window to run in the
 background hangs up this window's terminal tabs.
 
+The Files pane shows a file on another host, a remote, a container or
+a WSL distro, as that host's engine reads it there, a part at a time:
+Open file... (<kbd>Ctrl+O</kbd>) with such a session shown asks for a path there,
+completed and checked there, and a link to a file in such a session's
+transcript, or the path in its read, edit or write row, opens the file
+there, its tooltip saying on which host. While the connection is
+broken, a file not yet read there says its host is not connected, and
+is read once it is back. One shown is checked there, and read again
+when it changes, as a file on this computer is ([Files](help:sessions#files)).
+An engine older than this window says it is
+too old to show its files: update it (below). A file on a share or
+mount there that stops answering does not stop the rest: after ten
+to twenty seconds Open file says "The file system is not responding", other
+files there still open, and that file, or anything under it, is
+refused at once until the share answers again; then open it again.
+When it is on a network share or mount (NFS, SMB, sshfs, a mapped
+drive), the rest of that share is refused at once too, with the same
+words, until the stuck read comes back; a folder on that host's own
+disks is never refused whole.
+
+Such a session's Files tabs last across a restart, as on this
+computer, those on its host and those here: they come back once its
+host is connected and lists the session. Until then they wait in the
+window's layout, and they are dropped if the host no longer has the
+session. A container's come back at once, saying its host is not
+connected until it is started. A subagent's container keeps none, as
+it is removed when the subagent ends.
+
+Open in editor on such a file opens a Terminal tab of its session
+there, where that host's engine runs the editor on it, at the line in
+view, as on this computer ([Files](help:sessions#files)): the tab
+closes when the editor exits with 0, and Files reads the file again
+there. The editor is `[ui] editor` when it runs in a terminal (`vim`,
+`nvim`, `nano`, `hx`, `emacs -nw`): as written on a host of the same
+kind as this computer (Windows, or not), and on the other kind by its
+name alone, as `nvim` for `C:\Tools\nvim.exe`; `[ui] editor_line`
+goes only to a host of the same kind. Otherwise, and never from this
+computer's own `$VISUAL` or `$EDITOR`, the host's own editor runs: on
+Linux and macOS the one its login shell's `$VISUAL` or `$EDITOR`
+names, else `vi` (busybox's `vi`, as in Alpine, at the top, without
+the line); on Windows `%VISUAL%` or `%EDITOR%`, else `vi`, found on its
+PATH. An image with no editor at all ends the tab with code 127, saying
+so. A file in a container's folder mounted here, or on Windows in a WSL
+distro, still opens here when the editor has a window of its own (VS
+Code, Notepad++), through this computer's path to it. A Windows host
+refuses a path holding `%`, `"` or a control character, as on Windows
+here. An engine older than this window says to update it (below), and
+a Windows host before Windows 10 version 1809 has no terminals.
+Closing the window, or running it in the background, hangs the editor
+up and loses its unsaved edits; a broken connection only shows
+Reconnecting, the editor running on.
+
+An ssh remote's file opens here instead when your editor, with a
+window of its own, reaches it over ssh itself: `gvim`, `mvim`, and
+`vim` or `nvim` in a terminal window of their own (`alacritty -e nvim`)
+get its `scp://host//path` address, and `emacs` and `emacsclient` its
+`/ssh:host:/path` one (not for a Windows host), built from the remote's
+`ssh` setting, its user and port included. For `[ui] editor = gvim -f`,
+Open in editor runs `gvim -f +12 'scp://pi.local//home/me/x.c'`.
+[`[ui] editor_remote`](settings:ui#editor_remote) gives the command for
+any other editor, in `[ui] editor_line`'s form with `{host}` the
+remote's `ssh` destination as written, as in `fresh ssh://{host}{file}`
+or `gvim --remote-silent +{line} scp://{host}/{file}`; when it is set
+it is used for every ssh remote, Windows hosts too. A destination with
+a port reaches `{host}` as written, so name such a host in
+`~/.ssh/config`. The editor's own ssh has no terminal to ask in, so it
+needs a key or an agent, as Prospero's connection does. A path holding
+anything but letters, digits, blanks, `/ . _ - + , = @ ~` and
+non-ASCII text, which the editor's own `scp` or `ssh` would hand to a
+shell, opens in the Terminal tab instead (with `[ui] editor_remote`
+set, Open in editor says why). WSL distros, containers and remotes by
+a command keep the Terminal tab. A session's plan there opens the same
+way from Edit plan, with an editor that waits, and is read again there
+once it closes ([Plan mode](help:plan)).
+
 ## A remote with no models of its own
 
 A remote needs no configuration. One whose configuration has no
@@ -183,11 +261,26 @@ dropped connection to an endpoint.
 Web search on such a remote runs on the computer relaying it, with
 that computer's `[web]` settings, unless the remote's own
 configuration sets `[web] search`; `none` there turns it off. Reading
-web pages follows the remote's own `[web]`, so it is off until set
-there. A subagent that an agent here starts on the remote runs on its
+web pages goes through the relaying computer too, where its `[web]`
+reads them (`fetch`), unless the remote has a `[web]` of its own, which
+then decides; each read still asks on the remote, unless its own
+`[web] ask` is off. A subagent that an agent here starts on the remote runs on its
 parent's models the same way, with no window needed. Guard, tools and
 shell settings are the remote's own, its built-in defaults if it has
 no file.
+
+Such a remote also has your own skills here ([Skills](help:instructions#skills)):
+those of `[skills] paths` in your own file, `--skillsdir`, `skills`
+next to your configuration and the four folders under `~`, but never a
+project's, nor the built-in `prospero`, which the remote has of its
+own. Its sessions list them below its own skills, and the Info list
+says "from" this computer. Each use copies the skill's whole folder
+into the session's folder there, where its scripts run (past 2 MB,
+`SKILL.md` alone). A skill for you alone (`disable-model-invocation`,
+`[skills] hidden`) goes there only for your own /NAME, which fetches
+its copy first, and never to an agent's subagent. `[skills] share =
+no` in your own file shares none, and names share only those. A
+subagent's container with no network gets none.
 
 An `[endpoint]` in the remote's own configuration makes it independent:
 its sessions then use only its own models.
@@ -209,7 +302,11 @@ when the first has none for the platform, or are the executable itself
 when it is built for that platform. The Community Edition carries no
 others: the engines zip that `tools/engines.py --zip` builds unpacks
 into either place. The Professional Edition, from itch.io, has every
-engine built in, so it needs neither. Connecting deploys one by itself
+engine built in, so it needs neither. A 32-bit Arm Linux machine, such as a
+Raspberry Pi 1 or Zero, or a later Pi on a 32-bit system, gets an ARMv6
+engine, with no desktop helper. FreeBSD gets Linux's engine, which
+it runs with its Linux binary compatibility on (`sysrc linux_enable=YES`
+and `service linux start`, as root). Connecting deploys one by itself
 when the machine has none, or one of another protocol (`deploy = auto`,
 the default), as for a WSL distro the first time. A deploy that fails
 says why in a toast, at the foot of the Sessions or Hosts pane, where it

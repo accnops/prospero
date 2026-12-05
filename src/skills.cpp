@@ -22,7 +22,9 @@
 // body's first paragraph, and disable-model-invocation: true keeps the
 // skill out of the agent's list and its tool, for the user alone. Other
 // keys are ignored. A SKILL.md with malformed frontmatter is skipped,
-// as is one too large, and the skills past SKILL_MAX.
+// as is one too large, and the skills past SKILL_MAX. A description is
+// cut to SKILL_DESC, and the system prompt's list of skills cuts them
+// further, evenly, when together they pass SKILL_LISTDESC (skilldesccap).
 //
 // One skill is built in, Prospero's own (help.cpp), listed after those
 // found unless one of the user's own has its name. A project's may not:
@@ -32,21 +34,31 @@
 
 enum : i64 {
     SKILL_MAX   = 200,        // skills at most
-    SKILL_DESC  = 300,        // bytes of a description
+    SKILL_DESC  = 1024,       // bytes of a description, as the spec allows
+    SKILL_DESCMIN  = 300,     // the least the prompt's list cuts one to
+    SKILL_LISTDESC = 16 << 10,  // bytes of descriptions in that list, all told
     SKILL_BYTES = 256 << 10,  // largest SKILL.md
     SKILL_HEAD  = 16 << 10,   // its frontmatter ends within this
     SKILL_NAME  = 64,         // bytes of a name
     SKILL_DEPTH = 4,          // levels a skill may sit below its skills directory
     SKILL_DIRS  = 1000,       // directories listed in one skills directory
+    SKILL_LISTMAX = 256 << 20,  // bytes of one folder's listing (skilllist)
+    SKILL_PACK  = 2 << 20,    // a package's JSON (skillpack), at most
+    SKILL_FILES = 500,        // files in a package
+    SKILL_LISTED = 2000,      // entries a package's folders hold, all told
+    SKILL_PACKDEPTH = 8,      // levels of a path in a package
+    SKILL_PATHLEN   = 200,    // bytes of a path in a package
 };
 
 struct Skill {
     Str name;
     Str desc;     // one line, at most SKILL_DESC bytes
-    Str dir;      // its directory, normalized; null if built in
-    Str path;     // its SKILL.md; null if built in
+    Str dir;      // its directory, normalized; null if built in or relayed
+    Str path;     // its SKILL.md; null if built in or relayed
     b32 hidden;   // disable-model-invocation: the user's alone
     b32 builtin;  // Prospero's own (help.cpp), with no files
+    i64 peer;     // relayed: the computer that offers it (relay.cpp), else 0
+    Str from;     // and that computer's name
 };
 
 // The built-in skill's name, which only the user's own skills may take.
@@ -99,6 +111,47 @@ static Str skilloneline(Arena *a, Str s)
         }
     }
     return trimright(finish(&b));
+}
+
+// At most max bytes of a description, an ellipsis marking a cut.
+static Str skillcut(Arena *a, Str s, iz max)
+{
+    if (s.len <= max) {
+        return s;
+    }
+    return concat(a, trimright(utf8head(s, max-3)), "\xe2\x80\xa6");
+}
+
+// The bytes of a list's descriptions, each cut to at most cap.
+static iz skilldesctotal(Slice<Skill> list, iz cap)
+{
+    iz n = 0;
+    for (iz i = 0; i < list.len; i++) {
+        n += list[i].desc.len<cap ? list[i].desc.len : cap;
+    }
+    return n;
+}
+
+// The bytes each description may take in the system prompt's list of
+// skills (skillcut), so that together they take at most SKILL_LISTDESC:
+// the most that fits, cutting only the longest, but never less than
+// SKILL_DESCMIN, as many skills may pass the budget.
+static iz skilldesccap(Slice<Skill> list)
+{
+    iz lo = SKILL_DESCMIN;
+    iz hi = SKILL_DESC;
+    if (skilldesctotal(list, hi) <= SKILL_LISTDESC) {
+        return hi;
+    }
+    while (lo < hi) {
+        iz mid = lo + (hi - lo + 1)/2;
+        if (skilldesctotal(list, mid) <= SKILL_LISTDESC) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return lo;
 }
 
 // A scalar's value: quoted ("..." with backslash escapes, '...' with ''
@@ -297,6 +350,26 @@ static b32 skillless(Skill *a, Skill *b)
     return compare(a->name, b->name) < 0;
 }
 
+// A folder's entries as os_list has them, links left out, in a
+// reservation of their own rather than the caller's arena, which may be
+// a carve: a folder of any size is listed, then given back whole once
+// what is kept is copied out (os_release).
+struct SkillList {
+    Region *r;
+    Dirent *head;
+};
+
+static SkillList skilllist(Os *os, Str dir)
+{
+    SkillList l = {};
+    l.r = os_reserve(os, SKILL_LISTMAX);
+    if (l.r) {
+        Arena t = newarena(l.r);
+        l.head = os_list(os, &t, dir);
+    }
+    return l;
+}
+
 // The directories under a skills directory that hold a SKILL.md, in a
 // fixed order. A skill may sit below folders that group skills, as
 // Cursor allows, down to SKILL_DEPTH levels, though a skill's own
@@ -315,7 +388,8 @@ static Slice<Str> skillwalk(Os *os, Arena *a, Str root, b32 win)
         stack.len--;
         depth.len--;
         Slice<Dirent *> ents = {};
-        for (Dirent *e = os_list(os, a, dir); e; e = e->next) {
+        SkillList       l    = skilllist(os, dir);
+        for (Dirent *e = l.head; e; e = e->next) {
             if (e->isdir && e->name.len && e->name[0]!='.') {
                 ents = push(a, ents, e);
             }
@@ -334,6 +408,9 @@ static Slice<Str> skillwalk(Os *os, Arena *a, Str root, b32 win)
         for (iz k = sub.len-1; k >= 0; k--) {  // first listed first
             stack = push(a, stack, sub[k]);
             depth = push(a, depth, dep+1);
+        }
+        if (l.r) {
+            os_release(os, l.r);  // the names kept were copied by normpath
         }
     }
     return r;
@@ -394,7 +471,7 @@ static Skills skillfind(Os *os, Arena *a, Slice<SkillDir> dirs, b32 win)
             Skill s = {};
             s.name   = name;
             s.desc   = skilloneline(a, m.desc.data ? m.desc : skillpara(a, m.body));
-            s.desc   = utf8head(s.desc, SKILL_DESC);
+            s.desc   = skillcut(a, s.desc, SKILL_DESC);
             s.dir    = dir;
             s.path   = path;
             s.hidden = m.hidden;
@@ -493,4 +570,251 @@ static SkillCall skillcalled(Str text)
     r.args = trim(rest);
     r.ok   = 1;
     return r;
+}
+
+
+// Packages: a skill as a computer sends it to a thin engine, which
+// relays its calls there, to copy for a session (relay.cpp, engine.cpp)
+//
+// JSON {"name", "files":[{"path", "text"|"data"}], "cut"?}: the files
+// under the skill's directory, but not symlinks nor special files
+// (os_list), nor dot-names, nor paths a copy may not have; sorted, with
+// SKILL.md first; each as text if it is valid UTF-8 with no NUL, else
+// as base64 data. Past its size, as encoded, SKILL.md alone, with cut.
+
+static Str cfgsha256(Arena *, Str);
+
+struct SkillFile {
+    Str path;  // relative, '/'-separated
+    Str data;
+};
+
+struct SkillPack {
+    Slice<SkillFile> files;
+    b32              cut;  // SKILL.md alone, the rest too large
+    Str              err;  // why it is unsound, else null
+};
+
+// Whether a package's path is one a copy may have: relative, '/'-
+// separated, at most SKILL_PACKDEPTH parts and SKILL_PATHLEN bytes, of
+// valid UTF-8, no part empty or beginning with '.' (".", ".." and dot
+// files), no '\\', ':' or control character; on Windows (win), no
+// device's name in it, and no part ending in a dot or space, which
+// Windows would drop.
+static b32 skillpackpath(Str p, b32 win)
+{
+    if (!p.len || p.len>SKILL_PATHLEN) {
+        return 0;
+    }
+    i32 parts = 0;
+    for (Str rest = p;;) {
+        Cut c    = cut(rest, '/');
+        Str part = c.head;
+        if (!part.len || part[0]=='.' || ++parts>SKILL_PACKDEPTH) {
+            return 0;
+        } else if (win && (part[part.len-1]=='.' || part[part.len-1]==' ')) {
+            return 0;
+        }
+        for (iz i = 0; i < part.len;) {
+            i32 ch = utf8strict(part, &i);
+            if (ch<0x20 || ch==0x7f || ch=='\\' || ch==':' || (ch>=0xd800 && ch<=0xdfff)) {
+                return 0;  // -1 too, invalid UTF-8
+            }
+        }
+        if (!c.ok) {
+            break;
+        }
+        rest = c.tail;
+    }
+    return !win || !devicepath(p, 1);
+}
+
+// Whether a file goes as text: valid UTF-8, with no NUL.
+static b32 skilltextual(Str s)
+{
+    for (iz i = 0; i < s.len;) {
+        i32 c = utf8strict(s, &i);
+        if (c<=0 || (c>=0xd800 && c<=0xdfff)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static b32 skillfileless(SkillFile *a, SkillFile *b)
+{
+    b32 am = a->path=="SKILL.md";
+    b32 bm = b->path=="SKILL.md";
+    return am!=bm ? am : compare(a->path, b->path)<0;
+}
+
+// The paths of the files under a skill's directory that a package may
+// have, with their sizes in data.len (no data), up to SKILL_FILES+1, or
+// none if its folders hold more than SKILL_LISTED entries in all, files,
+// folders and names skipped: too many to pack, and to look through in a.
+static Slice<SkillFile> skillpackfiles(Os *os, Arena *a, Str dir)
+{
+    Slice<SkillFile> r     = {};
+    Slice<Str>       stack = {};  // relative folders to list
+    iz               seen  = 0;
+    stack = push(a, stack, Str{});
+    while (stack.len && r.len<=SKILL_FILES) {
+        Str rel = stack[stack.len-1];
+        stack.len--;
+        Str       abs = rel.len ? concat(a, concat(a, dir, "/"), rel) : dir;
+        SkillList l   = skilllist(os, abs);
+        if (!l.r) {
+            return {};  // unlisted: too little memory to pack it whole
+        }
+        for (Dirent *d = l.head; d && r.len<=SKILL_FILES; d = d->next) {
+            if (++seen > SKILL_LISTED) {
+                os_release(os, l.r);
+                return {};
+            }
+            Str p = rel.len ? concat(a, concat(a, rel, "/"), d->name) : clone(a, d->name);
+            if (!skillpackpath(p, 0)) {
+                continue;  // dot-names too
+            } else if (d->isdir) {
+                stack = push(a, stack, p);
+            } else {
+                SkillFile f = {};
+                f.path      = p;
+                f.data.len  = (iz)d->size;
+                r = push(a, r, f);
+            }
+        }
+        os_release(os, l.r);  // p is a copy of each name kept
+    }
+    sort(r.data, r.len, skillfileless, *a);
+    return r;
+}
+
+static void skillpackfile(JsonOut *w, Arena scratch, SkillFile *f)
+{
+    putobject(w);
+    putstrkey(w, "path", f->path);
+    if (skilltextual(f->data)) {
+        putstrkey(w, "text", f->data);
+    } else {
+        putstrkey(w, "data", base64(&scratch, f->data));
+    }
+    putend(w);
+}
+
+// A skill's package, at most max bytes but for SKILL.md alone (cut).
+// A file read whole, up to max, then its base64, a third larger again.
+static Str skillpack(Os *os, Arena *a, Skill *k, iz max)
+{
+    // Past the files read, the listing's paths and stack, under 1 KiB an
+    // entry (skillpackfiles)
+    Arena            rd    = carve(a, 3*max + (iz)SKILL_BYTES + (1<<16) +
+                                      ((iz)SKILL_LISTED<<10));
+    Slice<SkillFile> files = skillpackfiles(os, &rd, k->dir);
+    Buf              b(a, 1<<12);
+    JsonOut          w = {&b};
+    putobject(&w);
+    putstrkey(&w, "name", k->name);
+    putkey(&w, "files");
+    putarray(&w);
+    b32 cut = files.len>SKILL_FILES || !files.len || !(files[0].path=="SKILL.md");
+    for (iz i = 0; !cut && i < files.len; i++) {
+        Arena t  = rd;
+        iz    sz = files[i].data.len;
+        Read  r  = sz<=max ? os_read(os, &t, concat(&t, concat(&t, k->dir, "/"), files[i].path),
+                                     max) : Read{};
+        if (sz>max || r.err) {
+            cut = sz > max;
+            continue;  // too large, or gone or unreadable since listed
+        }
+        SkillFile f = {files[i].path, r.data};
+        skillpackfile(&w, t, &f);
+        cut = b.len > max;
+    }
+    if (cut) {
+        Arena t = rd;
+        Read  r = os_read(os, &t, k->path, SKILL_BYTES);
+        b.len = 0;
+        w     = {&b};
+        putobject(&w);
+        putstrkey(&w, "name", k->name);
+        putkey(&w, "files");
+        putarray(&w);
+        SkillFile f = {"SKILL.md", r.err ? Str{} : r.data};
+        skillpackfile(&w, t, &f);
+        putend(&w);
+        putintkey(&w, "cut", 1);
+        putend(&w);
+        return finish(&b);
+    }
+    putend(&w);
+    putend(&w);
+    return finish(&b);
+}
+
+// A package as a thin engine takes it, to copy (win, its own platform):
+// every path one a copy may have (skillpackpath), none twice, even
+// ignoring case, nor a file's also a folder's, at most SKILL_FILES, with
+// SKILL.md among them; data as base64. Else why not, in err.
+static SkillPack skillunpack(Arena *a, Json *pkg, b32 win)
+{
+    SkillPack r = {};
+    r.cut = jsonint(jsonget(pkg, "cut"), 0) != 0;
+    b32 md = 0;
+    for (Json *x = jsonget(pkg, "files")->child; x; x = x->next) {
+        SkillFile f    = {};
+        Json     *text = jsonget(x, "text");
+        f.path = jsonstr(jsonget(x, "path"));
+        if (r.files.len == SKILL_FILES) {
+            r.err = "it has too many files";
+            return r;
+        } else if (!skillpackpath(f.path, win)) {
+            r.err = "it names a file that a copy may not have";
+            return r;
+        } else if (text->type == JSON_STRING) {
+            f.data = jsonstr(text);
+        } else {
+            Unbase64 d = unbase64(a, jsonstr(jsonget(x, "data")));
+            if (!d.ok) {
+                r.err = "a file's data is not base64";
+                return r;
+            }
+            f.data = d.data;
+        }
+        for (iz i = 0; i < r.files.len; i++) {
+            Str  p = r.files[i].path;
+            Str  q = f.path;
+            iz   n = p.len<q.len ? p.len : q.len;
+            b32  folder = equalfold(takehead(p, n), takehead(q, n)) &&
+                          ((p.len>n && p[n]=='/') || (q.len>n && q[n]=='/'));
+            if (equalfold(p, q) || folder) {
+                r.err = "it names a file twice, or a file as a folder";
+                return r;
+            }
+        }
+        md |= f.path == "SKILL.md";
+        r.files = push(a, r.files, f);
+    }
+    if (!md) {
+        r.err = "it has no SKILL.md";
+    }
+    return r;
+}
+
+// A copy's name for a package's files, in order: the first 16 hex
+// digits of the SHA-256 of each one's path, NUL, length, NUL, data.
+static Str skillhash(Arena *a, Slice<SkillFile> files)
+{
+    iz n = 0;
+    for (iz i = 0; i < files.len; i++) {
+        n += files[i].path.len + files[i].data.len + 24;
+    }
+    Buf b(a, n);
+    for (iz i = 0; i < files.len; i++) {
+        print(&b, files[i].path);
+        putbyte(&b, 0);
+        print(&b, (i64)files[i].data.len);
+        putbyte(&b, 0);
+        print(&b, files[i].data);
+    }
+    return takehead(cfgsha256(a, finish(&b)), 16);
 }

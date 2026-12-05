@@ -22,6 +22,10 @@
 //   settings:diagnostics         the problems found in the files
 //   view:PANE                    a pane (viewnames)
 //   http://... and https://...   the browser
+//   a file's path, or file:///...  the Files pane (fileref), at a line
+//                                as path:N, path:A-B or path#L10, at a
+//                                heading as path#section; "#section"
+//                                alone a heading of the document it is in
 //
 // The built-in skill, assets/skills/prospero/SKILL.md, is offered as if
 // it were the user's own (engine.cpp, sessskills), and its {{...}} are
@@ -294,6 +298,27 @@ static Str helpsnippet(Str body, Str query)
     return best;
 }
 
+// A snippet without its <kbd> tags, which the pages put around keys
+// (doc.cpp), as the snippet is shown as text
+static Str dropkbd(Arena *a, Str s)
+{
+    if (findfold(s, "kbd>") < 0) {
+        return s;
+    }
+    Buf b(a, s.len);
+    for (iz i = 0; i < s.len;) {
+        Str rest = cuthead(s, i);
+        iz  n    = rest.len>=5 && equalfold(takehead(rest, 5), "<kbd>")  ? 5 :
+                   rest.len>=6 && equalfold(takehead(rest, 6), "</kbd>") ? 6 : 0;
+        if (n) {
+            i += n;
+        } else {
+            putbyte(&b, s[i++]);
+        }
+    }
+    return finish(&b);
+}
+
 static b32 hitbefore(HelpHit *a, HelpHit *b)
 {
     return a->rank < b->rank;
@@ -328,7 +353,7 @@ static Slice<HelpHit> helpsearch(Arena *a, Str query, iz max)
                 HelpHit h = {};
                 h.page    = p;
                 h.head    = head;
-                h.snippet = helpsnippet(body, query);
+                h.snippet = dropkbd(a, helpsnippet(body, query));
                 h.rank    = rank;
                 r = push(a, r, h);
             }
@@ -346,7 +371,7 @@ static Slice<HelpHit> helpsearch(Arena *a, Str query, iz max)
 // The panes a view: link shows, in the order of app.cpp's PANE_*.
 static Str viewnames[] = {
     "sessions", "transcript", "prompt", "todo", "plan", "changes", "jobs", "log",
-    "terminal", "hosts", "settings", "help", "metrics",
+    "terminal", "files", "hosts", "permissions", "settings", "help", "metrics",
 };
 
 // %XX as the byte it stands for, the rest as it is.
@@ -388,13 +413,15 @@ enum : i32 {
     DEST_SETTINGS,
     DEST_VIEW,
     DEST_WEB,
+    DEST_FILE,
 };
 
 // Where a link goes in the window (helpdest).
 struct Dest {
     i32 kind;
     i32 page;     // DEST_HELP: -1 if no page has the name
-    Str section;  // DEST_HELP: the heading named after #, null for none
+    Str section;  // DEST_HELP, and DEST_FILE here: the heading named after
+                  // #, null for none
     Str cfgkind;  // DEST_SETTINGS: the section's kind, "" the top level
     Str cfgname;  // its name, null for none
     Str cfgkey;   // the setting, null for the page alone
@@ -404,6 +431,9 @@ struct Dest {
     b32 diag;     // the Diagnostics page
     b32 whole;    // the pane as it is, for "settings:" alone
     i32 pane;     // DEST_VIEW: in viewnames, -1 if none
+    FileRef file; // DEST_FILE: the reference, maybe not a usable one
+    b32 here;     // DEST_FILE: "#section", a heading of the document
+                  // the link is in, named by section
 };
 
 static Dest helpdest(Arena *a, Str link)
@@ -450,6 +480,18 @@ static Dest helpdest(Arena *a, Str link)
 
     } else if (helpstarts(link, "http://") || helpstarts(link, "https://")) {
         r.kind = DEST_WEB;
+
+    } else if (link.len && link[0]=='#') {
+        // A heading of the document the link is in; "#" alone, none
+        r.kind    = link.len>1 ? (i32)DEST_FILE : (i32)DEST_NONE;
+        r.here    = link.len > 1;
+        r.section = link.len>1 ? helpunescape(a, cuthead(link, 1)) : Str{};
+
+    } else if (link.len) {
+        // A file, unless another scheme (mailto:, javascript:) or none
+        FileRef f = fileref(a, link);
+        r.kind = f.kind==FREF_SCHEME ? (i32)DEST_NONE : (i32)DEST_FILE;
+        r.file = f;
     }
     return r;
 }
@@ -468,7 +510,7 @@ static Skill helpskill(Arena *a)
     SkillMeta m = skillparse(a, helpskillmd());
     Skill     k = {};
     k.name    = m.name;
-    k.desc    = utf8head(skilloneline(a, m.desc), SKILL_DESC);
+    k.desc    = skillcut(a, skilloneline(a, m.desc), SKILL_DESC);
     k.builtin = 1;
     return k;
 }
@@ -547,14 +589,14 @@ static Str helptype(Arena *a, CfgKey *k)
     case CFG_STRING:   return "text";
     case CFG_INT:      return "a whole number";
     case CFG_NUMBER:   return "a number";
-    case CFG_SECONDS:  return "seconds";
+    case CFG_SECONDS:  return "seconds, or a time such as 15m or 1h30m";
     case CFG_BOOL:     return "true or false";
     case CFG_ENUM:     return concat(a, "one of: ", k->choices);
     case CFG_URL:      return "an http:// or https:// URL";
     case CFG_SECRET:   return "env:NAME or file:PATH";
     case CFG_LIST:     return concat(a, "any of: ", k->choices);
     case CFG_PATHS:    return "paths separated by ;";
-    case CFG_TIMES:    return "seconds separated by blanks";
+    case CFG_TIMES:    return "seconds or times such as 5m, separated by blanks";
     case CFG_TEMPLATE: return "a chat template's argument";
     }
     return "text";

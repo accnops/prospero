@@ -36,7 +36,13 @@ text, at most four cache breakpoints and none on reasoning, and reasoning
 returned verbatim with the signature this server gave it, to the model
 that gave it, still bound to the conversation before it (the system
 prompt, the tools and the messages before it, unchanged), which
-compaction and a model switch must respect. A request that fails
+compaction and a model switch must respect. Tools that join
+mid-conversation may come in system messages of tool_addition blocks
+(the inline-tools beta), checked as the API does: the anthropic-beta
+header, a system message only after a user or system message and only
+before an assistant message or last, each block a tool_definition whose
+name no other tool has; a model named an_noinline* refuses them, as
+older models do, with the API's words. A request that fails
 is answered 400 invalid_request_error, as the API does. Its usage counts
 cache reads and writes from the breakpoints of the requests seen so far.
 
@@ -47,7 +53,9 @@ Other endpoints:
   POST /v1/chat/completions/control reasoning_end for a stream that asks
                                     for it (wants_end), else no success
   GET  /fake/requests?model=M       requests received for M, with times
-  GET  /fake/bytes?n=N              N bytes of zeros
+  GET  /fake/bytes?n=N[&rate=R]     N bytes of zeros, at R bytes a second
+                                    if given; a Range of bytes=K- is 206
+  GET  /fake/moved?to=PATH          302 to PATH, on this server
   GET|POST /fake/stall              read the request, then never answer
   GET|POST /fake/stallbody          answer 200, send 16 bytes, then stall
 
@@ -308,6 +316,43 @@ def is_compaction(req):
         str(msgs[0].get("content", "")).startswith(COMPACT_MARK)
 
 
+TITLE_SYSTEM = "You name coding sessions"
+TITLE_ASK = "Name this session for the user's list of sessions"
+
+
+def is_title(req):
+    """A request for the session's title: the titler's (its system prompt)
+    or the session's own model's, its last message the engine's ask."""
+    msgs = req.get("messages", [])
+    system = req.get("system")
+    if isinstance(system, list):  # Anthropic
+        if system and str(system[0].get("text", "")).startswith(TITLE_SYSTEM):
+            return True
+    elif msgs and msgs[0].get("role") == "system" and \
+            str(msgs[0].get("content", "")).startswith(TITLE_SYSTEM):
+        return True
+    if not msgs or msgs[-1].get("role") != "user":
+        return False
+    content = msgs[-1].get("content", "")
+    if isinstance(content, list):  # parts
+        content = "".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
+    return str(content).startswith(TITLE_ASK)
+
+
+def title_default(model, n, req):
+    """No title, unless a scenario has its own (NAME_title): the engine
+    keeps the prompt's, and scenarios that don't test titles see them
+    unchanged."""
+    yield S.head()
+    yield from finish(model)
+
+
+def an_title_default(model, n, req):
+    yield S.head()
+    yield an_start(model, req)
+    yield from an_end()
+
+
 def compact_default(model, n, req):
     yield S.head()
     yield from text(model, f"## Goal\nRead the files.\n\n## Progress\n### Done\n"
@@ -444,6 +489,95 @@ def sc_shell_list(model, n, req):
         yield from tool(model, n, "shell", calls[n])
     else:
         yield from answer(model, "Ran them.")
+
+
+def sc_builtin_carry(model, n, req):
+    calls = [
+        'echo "V=${BASH_VERSION}"; mkdir -p sub; cd sub; export X=1 Y=2; Z=3; '
+        'f() { :; }; g() { echo gee; }; export -f g',
+        'echo "PWD=$PWD"; echo "X=${X-unset} Y=${Y-unset} Z=${Z-unset} '
+        'F=$(type -t f || echo none) G=$(g)"',
+        'unset Y; cd /',
+        'echo "PWD=$PWD"; echo "X=${X-unset} Y=${Y-unset}"',
+        'export W=1; cd sub; kill -TERM $$',
+        'echo "PWD=$PWD"; echo "W=${W-unset}"; exit 3',
+    ]
+    if n < len(calls):
+        yield from tool(model, n, "shell", {"command": calls[n]})
+    else:
+        yield from answer(model, "Carried.")
+
+
+def sc_builtin_login(model, n, req):
+    show = ('echo "N=$(echo "$PATH" | tr : "\\n" | grep -c /loginbin) '
+            'L=$LOGINS A=${A-unset}"')
+    calls = [show + "; export A=1", show, show]
+    if n < len(calls):
+        yield from tool(model, n, "shell", {"command": calls[n]})
+    else:
+        yield from answer(model, "Logged in.")
+
+
+def sc_builtin_basic(model, n, req):
+    # bash 5.3 and its exit code; a program killed by TERM; a cd, then a
+    # background job, which starts where it left off
+    calls = [
+        {"command": 'echo "V=${BASH_VERSION}"; exit 3'},
+        {"command": "sh -c 'kill -TERM $$'"},
+        {"command": "mkdir -p sub; cd sub"},
+        {"command": 'echo "PWD=$PWD" > job.txt', "background": True},
+    ]
+    if n < len(calls):
+        yield from tool(model, n, "shell", calls[n])
+    else:
+        yield from answer(model, "Ran them.")
+
+
+def shprompt(req):
+    """The command a prompt of "sh: CMD" asks for since the agent last
+    answered (notices may follow the prompt), CMD being the shell tool's
+    arguments if it is JSON; and whether its call has run since."""
+    ran = False
+    for m in reversed(req.get("messages", [])):
+        role = m.get("role")
+        if role == "assistant" and not m.get("tool_calls"):
+            break
+        ran |= role == "tool"
+        c = m.get("content")
+        if role == "user" and isinstance(c, str) and c.startswith("sh: "):
+            cmd = c[4:]
+            return (json.loads(cmd) if cmd.startswith("{") else {"command": cmd}), ran
+    return None, ran
+
+
+def sc_builtin_say(model, n, req):
+    # One shell call per prompt "sh: CMD", then an answer
+    args, ran = shprompt(req)
+    if args is None or ran:
+        yield from answer(model, "Done.")
+    else:
+        yield from tool(model, n, "shell", args)
+
+
+sc_builtin_nocarry = sc_builtin_say
+sc_builtin_carry_reset = sc_builtin_say
+sc_builtin_rewind = sc_builtin_say
+sc_builtin_switch = sc_builtin_say
+sc_builtin_fork = sc_builtin_say
+sc_builtin_stop = sc_builtin_say
+sc_builtin_guard = sc_builtin_say
+
+
+def sc_builtin_compact(model, n, req):
+    # "read them" reads eight big files, as compact_manual's; the rest,
+    # one shell call per prompt
+    if last_user_text(req) == "read them":
+        yield from sc_compact_manual(model, n, req)
+    else:
+        yield from sc_builtin_say(model, n, req)
+
+
+sc_builtin_compact_park = sc_builtin_compact
 
 
 def sc_bytewise(model, n, req):
@@ -704,7 +838,8 @@ def sc_job_notice(model, n, req):
     # A background job, then the end of the turn; its end starts the next
     if n == 0:
         cmd = "sleep 1; echo done-$((40+2))"
-        yield from tool(model, n, "shell", {"command": cmd, "background": True})
+        yield from tool(model, n, "shell", {"command": cmd, "background": True,
+                                            "description": "Wait,\n then print"})
     elif n == 1:
         yield from answer(model, "Waiting for the job.")
     else:
@@ -855,6 +990,34 @@ def sc_todo_ops(model, n, req):
         yield from answer(model, "Both written.")
 
 
+def sc_todo_rename(model, n, req):
+    # An item reworded in place by rename, then the whole list sent again
+    # to reword one, which earns the rename hint
+    item = lambda c, st="pending": {"content": c, "status": st}
+    if n == 0:
+        yield from calls(model, n, [
+            ("todo_write", {"todos": [item("write a"), item("write b"), item("check")]}),
+            ("write", {"path": "a.txt", "content": "a\n"})])
+    elif n == 1:
+        yield from calls(model, n, [
+            ("todo_write", {"rename": [{"from": "write b", "to": "write b twice"}],
+                            "done": ["write a"]}),
+            ("write", {"path": "b.txt", "content": "b\nb\n"})])
+    elif n == 2:
+        yield from calls(model, n, [
+            ("todo_write", {"todos": [item("write a", "done"), item("write b twice", "done"),
+                                      item("check both")]}),
+            ("read", {"path": "a.txt"})])
+    elif n == 3:
+        yield from tool(model, n, "todo_write", {"done": "check both"})
+    else:
+        yield from answer(model, "Done.")
+
+
+def sc_resume_qualified(model, n, req):
+    yield from answer(model, "Turn %d." % (n + 1))
+
+
 def sc_todo_job(model, n, req):
     # Waiting for a job with items left: no nudge, since the job's end
     # brings the agent back
@@ -946,6 +1109,9 @@ def sc_resume_cap(model, n, req):
         yield from finish(model, "tool_calls")
     else:
         yield from answer(model, "Saw: " + last_user(req)[:60])
+
+
+sc_resume_unlimited = sc_resume_cap
 
 
 def sc_instructions_changed(model, n, req):
@@ -1040,6 +1206,18 @@ def sc_memory_scope_b(model, n, req):
     yield from answer(model, "Report: nothing to see.")
 
 
+def sc_file_links(model, n, req):
+    if last_user(req) == "delegate" and step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Look", "prompt": "Look around.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
+def sc_file_links_b(model, n, req):
+    yield from answer(model, "Report: nothing to see.")
+
+
 def sc_memory_plan(model, n, req):
     if step(req) == 0:
         yield from tool(model, n, *memsave("plan-note", "Saved while planning"))
@@ -1110,6 +1288,10 @@ def sc_instructions(model, n, req):
         yield from tool(model, n, "read", {"path": "pkg/x.txt"})
     elif n == 1:
         yield from tool(model, n, "read", {"path": "pkg/x.txt", "offset": 1})
+    elif n == 2:
+        yield from tool(model, n, "read", {"path": "lib/AGENTS.md"})
+    elif n == 3:
+        yield from tool(model, n, "read", {"path": "part/AGENTS.md", "limit": 1})
     else:
         yield from answer(model, "Read.")
 
@@ -1179,6 +1361,42 @@ def sc_config_write(model, n, req):
         yield from answer(model, "Done.")
 
 
+sc_perms_pane = sc_config_write
+sc_perms_deny = sc_config_write
+sc_perms_config = sc_config_write
+
+
+def sc_perms_heard(model, n, req):
+    # "read them": the eight big files, then an answer; any other prompt
+    # is answered at once (notices are user messages too)
+    msgs = req.get("messages", [])
+    at = max((i for i, m in enumerate(msgs) if m.get("role") == "user" and
+              m.get("content") in ("read them", "after")), default=-1)
+    k = sum(m.get("role") == "tool" for m in msgs[at+1:])
+    if at < 0 or msgs[at]["content"] != "read them" or k >= 8:
+        yield from real_answer(model, req, "Done.")
+    else:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k}.txt"})
+
+
+def sc_perms_tree(model, n, req):
+    # A parent that starts a subagent (the _b model), which writes where
+    # the pane granted
+    if "# Subagent" in system_of(req):
+        if step(req) == 0:
+            yield from tool(model, n, "write", {"path": "../pext/child.txt", "content": "c\n"})
+        else:
+            yield from answer(model, "Child done.")
+    elif step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Child", "prompt": "Write.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Parent done.")
+
+
+sc_perms_tree_b = sc_perms_tree
+
+
 def sc_skill_task(model, n, req):
     if step(req) == 0:
         yield from tool(model, n, "task", {"description": "Use a skill",
@@ -1233,6 +1451,79 @@ def sc_cancel_tool(model, n, req):
         yield from tool(model, n, "shell", {"command": "echo $$ > cancelpid; sleep 30"})
     else:
         yield from answer(model, "Should not be reached.")
+
+
+def sc_pause(model, n, req):
+    # A slow stream that ends in a call, to pause: the stream and the
+    # call finish first; then the answer, with what was steered
+    if n == 0:
+        yield S.head()
+        for i in range(30):
+            yield from text(model, f"word{i} ")
+            yield S.sleep(0.1)
+        yield from call(model, 0, "call_0", "shell", {"command": "echo ran"})
+        yield from finish(model, "tool_calls")
+    else:
+        yield from answer(model, "Resumed.")
+
+
+def sc_pause_cut(model, n, req):
+    # A slow stream, cut by a quit or Stop while a pause waits for it to
+    # end, then the answer it goes on with
+    if n == 0:
+        yield S.head()
+        for i in range(100):
+            yield from text(model, f"word{i} ")
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from answer(model, "Resumed.")
+
+
+sc_pause_restart = sc_pause_cut
+sc_continue_stop = sc_pause_cut
+
+
+def sc_pause_end(model, n, req):
+    # A todo item left open, then a slow final answer paused as it
+    # streams: no reminder follows. The next prompt's turn finishes it.
+    if n == 0:
+        yield from tool(model, n, "todo_write",
+                        {"todos": [{"content": "later", "status": "pending"}]})
+    elif n == 1:
+        yield S.head()
+        for i in range(20):
+            yield from text(model, f"final{i} ")
+            yield S.sleep(0.1)
+        yield from finish(model)
+    elif n == 2:
+        yield from tool(model, n, "todo_write", {"done": ["later"]})
+    else:
+        yield from answer(model, "Next answer.")
+
+
+sc_pause_queue = sc_pause_end
+
+
+def sc_pause_retry(model, n, req):
+    # Paused as it reasons, the request fails with nothing shown: its
+    # retry waits for continue
+    if n == 0:
+        yield S.head()
+        yield from think(model, "Working on it.")
+        yield S.sleep(1.0)
+        yield S.data({"error": {"code": 500, "type": "server_error",
+                                "message": "a passing hiccup"}})
+        yield S.sleep(0.2)
+    else:
+        yield from answer(model, "Retried after the pause.")
+
+
+def sc_pause_tool(model, n, req):
+    if n == 0:
+        yield from tool(model, n, "shell", {"command": "sleep 1; echo slept"})
+    else:
+        yield from answer(model, "Done after the pause.")
 
 
 def sc_ask(model, n, req):
@@ -1381,6 +1672,32 @@ def sc_compaction(model, n, req):
         yield from real_answer(model, req, "All files read.")
 
 
+# sc_compaction's run, summarized by the second model or the first
+sc_compactor_general = sc_compactor_endpoint = sc_compactor_own = sc_compaction
+sc_compactor_general_b = sc_compactor_endpoint_b = sc_compactor_own_b = sc_plain
+
+
+def sc_mcp_compact_threshold(model, n, req):
+    # sc_compaction's reads, then, compacted by then, an MCP call
+    if n < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{n}.txt"})
+    elif n == 8:
+        yield from real_tool(model, req, n, "mcp__fake__echo", {"text": "after"})
+    else:
+        yield from real_answer(model, req, "Echoed.")
+
+
+def sc_compact_reasoning(model, n, req):
+    # sc_compaction's reads, each step reasoning but never replying
+    if n < 8:
+        yield S.head()
+        yield from think(model, f"Clue {n}: the bug is near line {n}.")
+        yield from call(model, 0, f"call_{n}", "read", {"path": f"f{n}.txt"}, 2)
+        yield from real_finish(model, req, "tool_calls")
+    else:
+        yield from real_answer(model, req, "All files read.")
+
+
 def sc_compact_heed_now(model, n, req):
     # Two turns of sc_compaction's reads, each compacting
     if n % 9 < 8:
@@ -1478,6 +1795,16 @@ def sc_overflow_compact(model, n, req):
         yield from real_answer(model, req, "Fits now.")
 
 
+def sc_overflow_learned(model, n, req):
+    # As overflow_compact, then (resumed) four more reads and an answer
+    if n < 6:
+        yield from sc_overflow_compact(model, n, req)
+    elif n < 10:
+        yield from real_tool(model, req, n, "read", {"path": f"f{n-2}.txt"})
+    else:
+        yield from real_answer(model, req, "Read four more.")
+
+
 def sc_queue(model, n, req):
     # Two seconds of streaming, while another model waits its turn
     yield S.head()
@@ -1493,6 +1820,33 @@ def sc_unqueue(model, n, req):
     if n == 0:
         yield S.head()
         for i in range(30):
+            yield from text(model, f"slow{i} ")
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
+def sc_compact_steer(model, n, req):
+    # sc_compaction's reads, then an answer naming the steers it was given
+    if n < 8:
+        yield from real_tool(model, req, n, "read", {"path": f"f{n}.txt"})
+    else:
+        yield from real_answer(model, req, "All files read.")
+
+
+def sc_compact_steer_compact(model, n, req):
+    # A slow summary, for steers to arrive while it is made (#76)
+    yield S.sleep(1.5)
+    yield from compact_default(model, n, req)
+
+
+def sc_stop_queue(model, n, req):
+    # A slow stream to Stop, while messages queue up behind it, then
+    # each turn after it answered at once (#76)
+    if n == 0:
+        yield S.head()
+        for i in range(100):
             yield from text(model, f"slow{i} ")
             yield S.sleep(0.1)
         yield from finish(model)
@@ -1723,6 +2077,194 @@ def second(model):
     return ":".join(parts)
 
 
+def said_last(req):
+    """What the user said last, as a scenario's command: the first line of
+    the messages since the model's last response that is one (go, nest,
+    hi, or run, task, write or read with an argument), apart from any
+    notices, else the last message's text."""
+    lines = []
+    for m in reversed(req.get("messages", [])):
+        if m.get("role") != "user":
+            break
+        c = m.get("content")
+        if isinstance(c, list):
+            c = "".join(b.get("text", "") for b in c if b.get("type") == "text")
+        lines = str(c or "").splitlines() + lines
+    for line in lines:
+        if re.fullmatch(r"(go|nest|hi|(run|task|write|read) .+)", line.strip()):
+            return line.strip()
+    return last_user_text(req)
+
+
+def wt_parent(model, n, req, tasks):
+    """A parent of subagents in worktrees: "go" starts tasks [(description,
+    prompt)] in worktrees, "run CMD" runs CMD, and else it says what it
+    heard."""
+    said = said_last(req)
+    if req["messages"][-1].get("role") == "user" and said == "go":
+        b = second(model)
+        yield from calls(model, n, [("task", {"description": d, "prompt": p, "model": b,
+                                              "worktree": True}) for d, p in tasks])
+    elif req["messages"][-1].get("role") == "user" and said and said.startswith("run "):
+        yield from tool(model, n, "shell", {"command": said[4:]})
+    else:
+        yield from answer(model, "Parent heard: " + " / ".join(tool_results(req)))
+
+
+def wt_child(model, n, req):
+    """A subagent in a worktree: a task's prompt "run CMD" runs CMD, then
+    it reports; any other message gets a plain answer."""
+    said = said_last(req) or ""
+    if req["messages"][-1].get("role") == "tool":
+        out = tool_results(req)[-1].strip().splitlines()
+        yield from answer(model, "Report: " + (out[0] if out else ""))
+    elif said.startswith("run "):
+        yield from tool(model, n, "shell", {"command": said[4:]})
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
+def sc_task_worktree(model, n, req):
+    yield from wt_parent(model, n, req, [
+        ("Fix the parser", "run echo 'int x;' >> main.c && git commit -qam change && "
+                           "git rev-parse --abbrev-ref HEAD")])
+
+
+def sc_task_worktree_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_run(model, n, req):
+    # One turn: a subagent in a worktree commits, and its branch is merged
+    name = last_call(req)[0]
+    if req["messages"][-1].get("role") == "tool" and name == "task":
+        yield from tool(model, n, "shell", {
+            "command": "git merge -q --ff-only prospero/merge-it && echo merged"})
+    elif req["messages"][-1].get("role") == "tool":
+        yield from answer(model, "Parent heard: " + " / ".join(tool_results(req)))
+    else:
+        yield from wt_parent(model, n, req, [
+            ("Merge it", "run echo 'int y;' >> src/main.c && git commit -qam y && "
+                         "git rev-parse --abbrev-ref HEAD")])
+
+
+def sc_task_worktree_run_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+EDIT = "run echo {} > ../README && git commit -qam {} && git rev-parse --abbrev-ref HEAD"
+
+
+def sc_task_worktree_two(model, n, req):
+    yield from wt_parent(model, n, req, [("Edit the file", EDIT.format("A", "a")),
+                                         ("Edit the file", EDIT.format("B", "b"))])
+
+
+def sc_task_worktree_two_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_empty(model, n, req):
+    yield from wt_parent(model, n, req, [("Do nothing", "run true"),
+                                         ("Leave a file", "run echo x > new.txt")])
+
+
+def sc_task_worktree_empty_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_refused(model, n, req):
+    yield from wt_parent(model, n, req, [("Try it", "run true")])
+
+
+def sc_task_worktree_cwd(model, n, req):
+    # A task with a cwd here, as at a worktree made by hand: refused
+    said = said_last(req)
+    if req["messages"][-1].get("role") == "user" and said == "go":
+        yield from tool(model, n, "task", {"description": "Try it", "prompt": "run true",
+                                           "cwd": "/somewhere/.worktrees/a"})
+    elif req["messages"][-1].get("role") == "user" and said == "nest":
+        # Its own folder as cwd, beside worktree: forgiven
+        yield from tool(model, n, "task", {"description": "Here", "worktree": True,
+                                           "model": second(model),
+                                           "prompt": "run git rev-parse --abbrev-ref HEAD",
+                                           "cwd": "./"})
+    else:
+        yield from answer(model, "Parent heard: " + " / ".join(tool_results(req)))
+
+
+def sc_task_worktree_cwd_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_new(model, n, req):
+    yield from wt_parent(model, n, req, [("Start it", "run git rev-parse --abbrev-ref HEAD")])
+
+
+def sc_task_worktree_new_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_nested(model, n, req):
+    yield from wt_parent(model, n, req, [("Outer work", "nest")])
+
+
+def sc_task_worktree_nested_b(model, n, req):
+    # Starts one of its own in a worktree, merges its branch, and reports;
+    # the one it starts runs this script too
+    said = said_last(req)
+    if said == "nest" and not last_call(req)[0]:
+        yield from calls(model, n, [("task", {
+            "description": "Inner work", "model": model, "worktree": True,
+            "prompt": "run echo y >> src/main.c && git commit -qam inner && "
+                      "git rev-parse --abbrev-ref HEAD"})])
+    elif last_call(req)[0] == "task":
+        yield from tool(model, n, "shell", {"command": "git merge -q --ff-only "
+                                            "prospero/inner-work && echo merged"})
+    elif last_call(req)[0] == "shell" and said == "nest":
+        yield from answer(model, "Report: " + tool_results(req)[-1].strip().split("\n")[0])
+    else:
+        yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_nested_b_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_cancel(model, n, req):
+    yield from wt_parent(model, n, req, [("Hold on", "run echo z >> src/main.c && "
+                                          "git commit -qam z && git rev-parse "
+                                          "--abbrev-ref HEAD")])
+
+
+def sc_task_worktree_cancel_b(model, n, req):
+    yield from wt_child(model, n, req)
+
+
+def sc_task_worktree_grants(model, n, req):
+    # "task PROMPT" starts one with that prompt
+    said = said_last(req)
+    if req["messages"][-1].get("role") == "user" and said and said.startswith("task "):
+        yield from calls(model, n, [("task", {"description": "Use grants", "prompt": said[5:],
+                                              "model": second(model), "worktree": True})])
+    else:
+        yield from answer(model, "Parent heard: " + " / ".join(tool_results(req)))
+
+
+def sc_task_worktree_grants_b(model, n, req):
+    # Its task's prompt: "write PATH" or "read PATH", or else a plain answer
+    said = said_last(req) or ""
+    m = re.match(r"(write|read) (\S+)$", said)
+    if req["messages"][-1].get("role") == "user" and m:
+        args = {"path": m.group(2)}
+        args.update({"content": "x\n"} if m.group(1) == "write" else {})
+        yield from tool(model, n, m.group(1), args)
+    elif req["messages"][-1].get("role") == "tool":
+        yield from answer(model, "Report: " + tool_results(req)[-1].strip().split("\n")[0])
+    else:
+        yield from answer(model, f"Answer number {n}.")
+
+
 def sc_task_parallel(model, n, req):
     if step(req) == 0:
         b = second(model)
@@ -1745,6 +2287,26 @@ def sc_task_parallel_b(model, n, req):
     else:
         lines = len(tool_results(req)[0].strip().splitlines())
         yield from answer(model, f"Report: {which} has {lines} lines.")
+
+
+def sc_pause_task(model, n, req):
+    if step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Slow",
+                                           "prompt": "Talk slowly.",
+                                           "model": second(model)})
+    else:
+        yield from answer(model, "Parent heard: " + tool_results(req)[0])
+
+
+def sc_pause_task_b(model, n, req):
+    if step(req) == 0:
+        yield S.head()
+        for i in range(30):
+            yield from text(model, f"kid{i} ")
+            yield S.sleep(0.1)
+        yield from finish(model)
+    else:
+        yield from answer(model, "Child resumed.")
 
 
 def sc_task_depth(model, n, req):
@@ -1846,6 +2408,23 @@ def sc_role_prompt_file(model, n, req):
     elif step(req) == 0:
         yield from tool(model, n, "task", {"description": "File", "prompt": "Go.",
                                            "role": "onlyfile"})
+    else:
+        yield from answer(model, "Done.")
+
+
+def sc_load_skills(model, n, req):
+    sysp = system_of(req)
+    if "# Your role: reviewer" not in sysp:
+        yield from answer(model, "Loaded what was asked.")
+        return
+    k = step(req)
+    if k == 0:
+        i = sysp.index('<skill name="review" dir="') + len('<skill name="review" dir="')
+        base = sysp[i:sysp.index('"', i)].replace("&quot;", '"')
+        yield from tool(model, n, "read", {"path": base + "/ref.txt"})
+    elif k == 1:
+        yield from tool(model, n, "task", {"description": "Notes", "prompt": "Go.",
+                                           "role": "lone"})
     else:
         yield from answer(model, "Done.")
 
@@ -1984,7 +2563,9 @@ def sc_edit_hashline(model, n, req):
 # plan again with the user's note. It decides from the last message, and
 # the call before it, so that one script serves every turn.
 
-PLAN_FILE = re.compile(r"(?:plan file, |plan to |stays in )(\S+?plan\.md)")
+# An absolute path, which may have spaces (XP's "Documents and Settings")
+PLAN_FILE = re.compile(r"(?:plan file, |plan to |stays in )"
+                       r"((?:[A-Za-z]:)?[/\\][^\n]*?plan\.md)")
 
 
 def plan_path(req):
@@ -2011,6 +2592,12 @@ def sc_plan(model, n, req):
     msgs = req.get("messages", [])
     last = str(msgs[-1].get("content", "")) if msgs else ""
     name, args = last_call(req)
+    prev = str(msgs[-2].get("content", "")) if len(msgs) > 1 else ""
+    # A message read after keeping planning, as the GUI's Prompt sends
+    # it, is the note; plan_mode's "Stop." still stops
+    kept = last.strip() if msgs and msgs[-1].get("role") == "user" and \
+        msgs[-2].get("role") == "tool" and "did not approve the plan yet" in prev and \
+        last != "Stop." else ""
     if msgs[-1].get("role") == "tool" and name == "write" and last.startswith(("Created", "Replaced")):
         if str(args.get("path", "")).endswith("plan.md"):
             yield from tool(model, n, "exit_plan_mode", {})
@@ -2018,11 +2605,13 @@ def sc_plan(model, n, req):
             yield from answer(model, "Done.")
     elif "approved your plan" in last:
         yield from tool(model, n, "write", {"path": "inside.txt", "content": "done"})
-    elif "did not approve the plan yet" in last:
-        note = last.split("The user's note: ", 1)[-1].split("\n", 1)[0]
+    elif "did not approve the plan yet" in last or kept:
+        # The note in the answer, or the message the Prompt sent with it,
+        # read after it (the GUI's Keep planning)
+        note = kept or last.split("The user's note: ", 1)[-1].split("\n", 1)[0]
         yield from tool(model, n, "write", {"path": plan_path(req),
                                             "content": f"# Plan v2\n\n- {note}\n"})
-    elif "There is no plan to approve yet" in last:
+    elif "There is no plan to approve yet" in last or "too long to put to the user" in last:
         yield from tool(model, n, "write", {"path": plan_path(req),
                                             "content": "# Plan\n\n- Write **inside.txt**.\n"})
     elif "Not done: plan mode is on" in last:
@@ -2044,6 +2633,30 @@ def sc_plan(model, n, req):
 sc_plan_new = sc_plan_keep = sc_plan_reopen = sc_plan_mode = sc_plan_enter = sc_plan
 
 
+def sc_plan_note(model, n, req):
+    # The GUI's Approve with message (#46): a message "With: ..." read
+    # after the approval, or after a cleared context's checkpoint, is
+    # what to write; otherwise as sc_plan
+    msgs = req.get("messages", [])
+    tail = []
+    for m in reversed(msgs):
+        if m.get("role") != "user":
+            break
+        tail.append(str(m.get("content", "")))
+    said = [c for c in tail if c.startswith("With: ")]
+    name, args = last_call(req)
+    last = str(msgs[-1].get("content", "")) if msgs else ""
+    wrote = str(args.get("content", "")) if name == "write" else ""
+    if said:
+        yield from tool(model, n, "write", {"path": "inside.txt", "content": said[0]})
+    elif msgs and msgs[-1].get("role") == "tool" and wrote.startswith("With: ") and \
+            last.startswith(("Created", "Replaced")):
+        # Done, saying what it read, for the GUI's checklist to see
+        yield from answer(model, f"Done. {wrote}")
+    else:
+        yield from sc_plan(model, n, req)
+
+
 def sc_plan_midturn(model, n, req):
     # Streams slowly, for the mode to change meanwhile, then writes: the
     # write goes as the mode is by then
@@ -2062,7 +2675,10 @@ def sc_plan_midturn(model, n, req):
         yield from answer(model, "Planning.")
     else:
         yield from answer(model, "Done.")
-sc_plan_model = sc_plan_model_b = sc_plan_gui = sc_plan_gui_b = sc_plan_revised = sc_plan
+sc_plan_model = sc_plan_model_b = sc_plan_revised = sc_plan
+# The plan GUI checklist approves with a message (Approve with message)
+sc_plan_gui = sc_plan_gui_b = sc_plan_note
+sc_plan_long = sc_plan_clear = sc_plan
 
 
 def sc_plan_patch(model, n, req):
@@ -2091,6 +2707,48 @@ def sc_plan_task_b(model, n, req):
         yield from tool(model, n, "write", {"path": "child.txt", "content": "child"})
     else:
         yield from answer(model, "Child: " + tool_results(req)[0])
+
+
+# plan_prompt: as plan_task, its subagent planning too
+sc_plan_prompt, sc_plan_prompt_b = sc_plan_task, sc_plan_task_b
+
+
+# plan_read: "Read: P1|P2|..." has the parent pass that prompt to a
+# subagent, once per such prompt, which reads each path in turn
+
+def read_prompt(req):
+    """The index and text of the last "Read: " prompt."""
+    msgs = req.get("messages", [])
+    for i in range(len(msgs) - 1, -1, -1):
+        c = msgs[i].get("content")
+        if isinstance(c, list):
+            c = "".join(b.get("text", "") for b in c if b.get("type") == "text")
+        if msgs[i].get("role") == "user" and str(c or "").startswith("Read: "):
+            return i, str(c)
+    return -1, ""
+
+
+def sc_plan_read(model, n, req):
+    at, prompt = read_prompt(req)
+    msgs = req.get("messages", [])
+    if at >= 0 and not any(m.get("role") == "assistant" for m in msgs[at+1:]):
+        yield from tool(model, n, "task", {"description": "Read the plan",
+                                           "prompt": prompt, "model": second(model)})
+    else:
+        yield from answer(model, "Parent heard: " + tool_results(req)[0])
+
+
+def sc_plan_read_b(model, n, req):
+    _, prompt = read_prompt(req)
+    paths = prompt[len("Read: "):].split("|")
+    k = step(req)
+    if k < len(paths):
+        yield from tool(model, n, "read", {"path": paths[k]})
+    else:
+        yield from answer(model, "Child read.")
+
+# role_default: a plain answer, in whatever role the session has
+sc_role_default = sc_plain
 
 
 # Bypass mode: the scenario's prompt, a task's or a message, says what
@@ -2179,7 +2837,7 @@ def sc_question(model, n, req):
 
 sc_question_answer = sc_question_default = sc_question_skip = sc_question
 sc_question_invalid = sc_question_args = sc_question_steer = sc_question
-sc_question_steer_first = sc_question
+sc_question_steer_first = sc_question_steer_skip = sc_question
 sc_question_cancel = sc_question_close = sc_question_bypass = sc_question
 sc_question_switch = sc_question_switch_b = sc_question_offered = sc_question
 sc_question_reopen = sc_question_fork = sc_question_gui = sc_question
@@ -2553,6 +3211,28 @@ def sc_read_image(model, n, req):
         yield from answer(model, "Looked.")
 
 
+def sc_read_image_refused(model, n, req):
+    # Its moderation takes one image and refuses a request with two (#93)
+    if len(desk_images(req)) >= 2:
+        yield S.error(400, {"error": {
+            "code": "data_inspection_failed", "param": None,
+            "message": "Input image data may contain inappropriate content.",
+            "type": "data_inspection_failed"}})
+        return
+    files = ["red.png", "four.gif"]
+    k = step(req)
+    if k < len(files):
+        yield from tool(model, n, "read", {"path": files[k]})
+    else:
+        yield from answer(model, "Went on without it.")
+
+
+def sc_image_refused_none(model, n, req):
+    # Refused as about images, with none in the request
+    yield S.error(400, {"error": {"message": "image input is not supported",
+                                  "type": "invalid_request_error"}})
+
+
 def sc_read_image_blind(model, n, req):
     if step(req) == 0:
         yield from tool(model, n, "read", {"path": "red.png"})
@@ -2763,6 +3443,125 @@ sc_mcp_off = sc_mcp_policy
 sc_mcp_plan = sc_mcp_flow
 
 
+
+sc_mcp_home = sc_mcp_policy
+
+
+# Commands ([command NAME]): programs that print their words, one to a
+# line in brackets, then where they ran (tests/scenarios.py, argvprog).
+
+def usage_head(req, name, default):
+    """The first word of a tool's last usage line, in its description."""
+    for x in req.get("tools", []):
+        f = x.get("function", x)
+        if f.get("name") == name and f.get("description", "").strip():
+            return f["description"].strip().splitlines()[-1].split()[0]
+    return default
+
+
+def sc_command_run(model, n, req):
+    # The program's name as the usage gives it: printargs, or on Windows
+    # busybox (tests/scenarios.py)
+    head = usage_head(req, "lister", "printargs")
+    yield from mcp_steps(model, n, req, [
+        ("lister", {"args": ["-in", "foo"]}),
+        ("lister", {"args": f"{head} -m 007 foo src"}),
+        ("lister", {"args": [head, "-n", "foo"]}),
+        ("counter", {"args": ["counter", "5"]}),
+        ("lister", {"args": ["-x", "foo"]}),
+        ("lister", {"args": "foo | head"}),
+        ("lister", {"args": ["foo", "@x", "--", "-y"]}),
+        ("lister", {"args": ["foo", "/"]}),
+        "Done with commands."])
+
+
+def sc_command_roles(model, n, req):
+    # Each subagent calls lister, offered or not, and says which it was;
+    # "nested" asks one of its own in the role plus, and passes on what
+    # it said
+    k = step(req)
+    if "# Subagent" in system_of(req) and "nested" in last_user_text(req):
+        if k == 0:
+            yield from tool(model, n, "task",
+                            {"description": "Deep", "prompt": "deep", "role": "plus"})
+        else:
+            yield from answer(model, "deep " + tool_results(req)[0][:600])
+        return
+    if "# Subagent" in system_of(req):
+        if k == 0:
+            yield from tool(model, n, "lister", {"args": ["hi"]})
+        else:
+            have = "yes" if "lister" in tool_names(req) else "no"
+            yield from answer(model, have + ": " + tool_results(req)[0][:600])
+        return
+    if k == 0:
+        yield from calls(model, n, [
+            ("task", {"description": "Named", "prompt": "named", "role": "named"}),
+            ("task", {"description": "No list", "prompt": "nolist", "role": "nolist"}),
+            ("task", {"description": "Not it", "prompt": "notit", "role": "notit"}),
+            ("task", {"description": "Explore", "prompt": "explore", "role": "explore"}),
+            ("task", {"description": "Plus", "prompt": "plus", "role": "plus"}),
+            ("task", {"description": "Nested", "prompt": "nested", "role": "named2"})])
+    else:
+        yield from answer(model, "Heard them.")
+
+
+def sc_command_resolve(model, n, req):
+    # Three runs of one session, by their prompts: calls in the first two,
+    # then reads until it compacts, each file read once (the summary
+    # names those read before it)
+    said = last_user_text(req)
+    k = since_user(req)
+    first = [("onpath", {"args": ["x"]}), ("moved", {"args": ["x"]})]
+    again = [("gone", {"args": ["x"]}), ("edited", {"args": ["x"]}),
+             ("moved", {"args": ["x"]}), ("onpath", {"args": ["y"]})]
+    if said == "go" and k < len(first):
+        yield from real_tool(model, req, n, *first[k])
+    elif said == "again" and k < len(again):
+        yield from real_tool(model, req, n, *again[k])
+    elif said == "read them":
+        seen = json.dumps(req)
+        left = [i for i in range(8) if f"f{i}.txt" not in seen]
+        if left:
+            yield from real_tool(model, req, n, "read", {"path": f"f{left[0]}.txt"})
+        else:
+            yield from real_answer(model, req, "All files read.")
+    else:
+        yield from real_answer(model, req, "Done: " + " | ".join(tool_results(req)))
+
+
+def sc_command_calls(model, n, req):
+    # The calls the latest prompt gives as JSON, one after another (a
+    # notice may follow the prompt or a call); a user message after an
+    # answer (a job's end) is answered
+    msgs = req.get("messages", [])
+    at = max((i for i, m in enumerate(msgs) if m.get("role") == "user" and
+              isinstance(m.get("content"), str) and m["content"].startswith("[[")),
+             default=-1)
+    calls = json.loads(msgs[at]["content"]) if at >= 0 else []
+    k = sum(m.get("role") == "tool" for m in msgs[at+1:])
+    said = [i for i in range(at+1, len(msgs)) if msgs[i].get("role") == "assistant"]
+    fresh = at >= 0 and (not said or any(m.get("role") == "tool"
+                                         for m in msgs[said[-1]+1:]))
+    if fresh and k < len(calls):
+        yield from tool(model, n, *calls[k])
+    else:
+        yield from answer(model, "Done.")
+
+
+sc_command_guard = sc_command_calls
+sc_command_plan = sc_command_calls
+sc_command_job = sc_command_calls
+
+
+def sc_command_reopen(model, n, req):
+    said = last_user_text(req)
+    if since_user(req) == 0:
+        yield from tool(model, n, "lister", {"args": [said]})
+    else:
+        yield from answer(model, "Ran it.")
+
+
 def sc_mcp_ask(model, n, req):
     # Two turns, the second in a later process
     yield from mcp_steps(model, n, req, [
@@ -2781,6 +3580,17 @@ def sc_mcp_timeout(model, n, req):
 
 
 sc_mcp_cancel = sc_mcp_timeout
+
+
+def sc_mcp_restart_queued(model, n, req):
+    # Two calls to the server at once: the second waits on the first
+    if step(req) == 0:
+        yield S.head()
+        yield from call(model, 0, f"call_{n}a", "mcp__fake__slow", {"seconds": 30}, 2)
+        yield from call(model, 1, f"call_{n}b", "mcp__fake__echo", {"text": "after"}, 2)
+        yield from finish(model, "tool_calls")
+    else:
+        yield from answer(model, "Done.")
 
 
 def sc_mcp_crash(model, n, req):
@@ -2842,6 +3652,45 @@ def sc_mcp_untick(model, n, req):
     yield from mcp_steps(model, n, req, [
         ("mcp__fake__echo", {"text": "a"}), "One.",
         ("mcp__fake__echo", {"text": "b"}), "Two."])
+
+
+def sc_mcp_late(model, n, req):
+    # Nothing to call at first; echo once it joins; a turn after a reopen
+    yield from mcp_steps(model, n, req, [
+        "One.", ("mcp__fake__echo", {"text": "late"}), "Two.", "Three."])
+
+
+sc_mcp_late_rewind = sc_mcp_late
+
+
+def sc_mcp_lazy_slow(model, n, req):
+    yield from mcp_steps(model, n, req, [
+        ("open_mcp_server", {"server": "fake"}), ("mcp__fake__echo", {"text": "x"}),
+        "Done."])
+
+
+def sc_mcp_lazy_plan(model, n, req):
+    yield from mcp_steps(model, n, req, [("open_mcp_server", {"server": "fake"}), "Done."])
+
+
+def sc_mcp_lazy_role(model, n, req):
+    yield from mcp_steps(model, n, req, ["Done."])
+
+
+def sc_mcp_lazy_subagent(model, n, req):
+    # The parent opens the server, then a subagent says which MCP tools
+    # it has and whether it was given servers to open
+    k = step(req)
+    if "# Subagent" in system_of(req):
+        mine = [x for x in tool_names(req) if x.startswith("mcp__")]
+        listed = "# MCP servers to open" in system_of(req)
+        yield from answer(model, ",".join(mine) + ("|listed" if listed else ""))
+    elif k == 0:
+        yield from tool(model, n, "open_mcp_server", {"server": "fake"})
+    elif k == 1:
+        yield from tool(model, n, "task", {"description": "check", "prompt": "Say."})
+    else:
+        yield from answer(model, "Done.")
 
 
 def sc_mcp_http_two(model, n, req):
@@ -2912,16 +3761,34 @@ GUI_PROMPTS = ("Stream slowly", "Run the tools", "be allowed", "wait for nobody"
                "Write outside as a subagent", "Make undoable changes",
                "Read the big files", "Fail over", "Stream in the background",
                "Stream for the link", "Look at the desktop", "Think slowly",
+               "Count to thirty",
                "Think briefly", "Answer at length", "Write outside for good",
+               "Write where the pane granted",
                "Start a desktop subagent", "Type on the desktop as a subagent",
                "Start a subagent that messages", "Message the parent as a subagent",
                "Describe the images", "Ask on the side", "Run a long command",
-               "Stream, then pause", "Call the MCP server", "Remember the hosts",
+               "Stream, then pause", "Stream into a command", "Call the MCP server", "Remember the hosts",
                "Answer with links", "Ask me questions", "Describe the files",
+               "Cite the files", "Read the cited lines", "Link the far file",
+               "Edit the lines", "Edit the far file", "Plan the far change",
+               "Remove the lines",
+               "Restore the lines",
                "Run a command to stop", "Read a long prompt",
+               "Run a long command tool", "Run a command tool to stop",
+               "Ask to read with a command",
+               "Give me commands to run", "Tell me how it ran",
                "Start a subagent in a container", "Sleep in a container as a subagent")
 
 GUI_TODO = ["Read the greeting", "Change it", "Check the result"]
+
+# The files "Cite the files" writes and links: 300 numbered lines of C,
+# and Markdown linking one of them (from its own folder) and a heading
+# of its own far below
+GUI_CITE_C = "".join(f"int line{i}(void) {{ return {i}; }}\n" for i in range(1, 301))
+GUI_CITE_MD = ("# Notes\n\nSee [hello](hello.c:7), and [Install](#install).\n\n" +
+               "".join(f"Paragraph {i}.\n\n" for i in range(1, 81)) +
+               "## Install\n\nRun make.\n\n" +
+               "".join(f"Afterword {i}.\n\n" for i in range(1, 81)))
 
 # The image of the container subagent, as tests/gui.py --mode containers
 # sets it
@@ -3015,6 +3882,27 @@ def sc_gui(model, n, req):
     elif "Describe the files" in prompt:
         # Attached as text: its numbered lines, as read shows them
         yield from sc_attach_text(model, n, req)
+    elif "Give me commands to run" in prompt:
+        # A block the Run button types at a shell's prompt, counting its
+        # runs in a file, running a while, its status 3 without exiting
+        # the user's shell; and a transcript, which has none
+        if "Platform: Windows" in system_of(req):
+            block = ("```powershell\necho run-start\n"
+                     "$n = [int](Get-Content runs -EA 0) + 1; Set-Content runs $n; "
+                     "\"run-$n\"; Start-Sleep 4; \"run-end-$n\"; cmd /c exit 3\n```")
+        else:
+            block = ("```sh\necho run-start\n"
+                     "n=$(cat runs 2>/dev/null || echo 0); n=$((n+1)); echo $n >runs; "
+                     "echo run-$n; sleep 4; echo run-end-$n; (exit 3)\n```")
+        yield from answer(model, "Run this:\n\n" + block +
+                          "\n\nIt prints:\n\n```console\n$ ls\nruns\n```\n")
+    elif "Tell me how it ran" in prompt:
+        # Whether the notice told its exit, first, for W_SAID's prefix
+        said = user_text_all(req)
+        at   = said.rfind("The user ran")
+        note = said[at:at+600] if at >= 0 else ""
+        head = "exited with code 3" if "exited with code 3" in note else "no exit code"
+        yield from answer(model, "Heard: " + head + "\n\n" + (note or "nothing"))
     elif "Answer with links" in prompt:
         # Each kind of link the window follows, one a line, at its start
         yield from answer(model, "Links:\n\n"
@@ -3024,6 +3912,83 @@ def sc_gui(model, n, req):
                           "- [effort](settings:model/nope#effort)\n"
                           "- [a web page](https://example.com/)\n"
                           "- [another to drag from](https://example.org/drag)\n")
+    elif "Cite the files" in prompt:
+        # Two files written, then links to them as models write them: a
+        # line, a range, a #L range, a Markdown file, an absolute file:
+        # URL, past the end, a file not there, and mailto:; then inline
+        # code naming a file there, and one not there, which links only
+        # once found
+        steps = [("write", {"path": "cite/hello.c", "content": GUI_CITE_C}),
+                 ("write", {"path": "cite/notes.md", "content": GUI_CITE_MD})]
+        if step < len(steps):
+            yield from tool(model, n, *steps[step])
+        else:
+            m = re.search(r"Working directory: ([^\n]+?)(?: \(|\n|$)", system_of(req))
+            cwd = (m.group(1) if m else "").replace("\\", "/")
+            url = "file://" + ("/" if re.match(r"[A-Za-z]:", cwd) else "") + cwd
+            yield from answer(model, "Cited:\n\n"
+                              "- [hello.c:12](cite/hello.c:12), and [:40](cite/hello.c:40-45)\n"
+                              "- [lines 20 to 22](cite/hello.c#L20-L22)\n"
+                              "- [the notes](cite/notes.md)\n"
+                              f"- [hello.c, absolutely](<{url}/cite/hello.c>)\n"
+                              "- [past the end](cite/hello.c:500)\n"
+                              "- [not there](cite/nothere.c:3)\n"
+                              "- [mail](mailto:someone@example.com)\n"
+                              "- in code, `cite/hello.c:7` and `cite/nothere.c:2`\n"
+                              "- in code with a list, `cite/hello.c:3,30-32`\n"
+                              "- through links: `files/out/null`, `files/pipe` "
+                              "and `files/in.c`\n")
+    elif "Link the far file" in prompt:
+        # Links to a file in the session's folder on its host, which only
+        # its engine there reads, and to one not there; and the file in
+        # inline code, a link once fs.stat there finds it
+        yield from answer(model, "Linked: [hello.txt:1](hello.txt:1), "
+                          "and [not there](nope.txt). It is `hello.txt`.\n")
+    elif "Edit the lines" in prompt or "Edit the far file" in prompt:
+        # A file shown in the Files pane changed by a tool, which the pane
+        # reads again: files/lines.txt's first line here, or the far
+        # session's hello.txt there
+        far = "Edit the far file" in prompt
+        args = ({"path": "hello.txt", "old_string": "hello", "new_string": "hullo"} if far else
+                {"path": "files/lines.txt", "old_string": "line 1\n",
+                 "new_string": "edited 1\n"})
+        if step == 0:
+            yield from tool(model, n, "edit", args)
+        else:
+            yield from answer(model, "Edited.")
+    elif "Plan the far change" in prompt:
+        # Plan mode there, asked for, then a plan written there and put
+        # to the user, which Edit plan revises in an editor here
+        name, _ = last_call(req)
+        if step == 0:
+            yield from tool(model, n, "enter_plan_mode", {})
+        elif name == "enter_plan_mode" and plan_path(req):
+            yield from tool(model, n, "write", {"path": plan_path(req),
+                                                "content": "# Plan\n\n- Change the far file.\n"})
+        elif name == "write":
+            yield from tool(model, n, "exit_plan_mode", {})
+        else:
+            yield from answer(model, "Done.")
+    elif "Remove the lines" in prompt or "Restore the lines" in prompt:
+        # The file shown (after "Edit the lines") deleted, then written
+        # again: the pane says it's gone, then shows it again
+        args = ({"command": "rm files/lines.txt"} if "Remove" in prompt else
+                {"path": "files/lines.txt", "content": "restored 1\nline 2\n"})
+        if step == 0:
+            yield from tool(model, n, "shell" if "Remove" in prompt else "write", args)
+        else:
+            yield from answer(model, "Done.")
+    elif "Read the cited lines" in prompt:
+        # Tool rows whose paths open their files (after "Cite the
+        # files"): an edit, at the line its result names, then a read of
+        # lines 20 to 24
+        steps = [("edit", {"path": "cite/hello.c", "old_string": "return 100;",
+                           "new_string": "return 10*10;"}),
+                 ("read", {"path": "cite/hello.c", "offset": 20, "limit": 5})]
+        if step < len(steps):
+            yield from tool(model, n, *steps[step])
+        else:
+            yield from answer(model, "Read.")
     elif "Ask me questions" in prompt:
         # Decisions for the user (ask_user), then the answers said back
         if step == 0:
@@ -3095,6 +4060,15 @@ def sc_gui(model, n, req):
             yield S.sleep(0.02)
         yield from text(model, "Thought it through.")
         yield from finish(model)
+    elif "Count to thirty" in prompt:
+        # Thirty lines at once, then a second of quiet, in which all of
+        # them show: open as it runs, past the 24 lines that auto folds
+        # as it ends (in sh and PowerShell alike)
+        if step == 0:
+            cmd = "; ".join(f"echo {i}" for i in range(1, 31)) + "; sleep 1"
+            yield from tool(model, n, "shell", {"command": cmd, "timeout": 60})
+        else:
+            yield from answer(model, "Counted.")
     elif "Think briefly" in prompt:
         # Reasoning for about 1.5 s, then an answer
         yield S.head()
@@ -3103,6 +4077,24 @@ def sc_gui(model, n, req):
             yield S.sleep(0.02)
         yield from text(model, "Thought briefly.")
         yield from finish(model)
+    elif "Stream into a command" in prompt:
+        # Pause as it streams: the text and the command finish, then the
+        # turn holds; resumed, a slow stream to Stop; continued, an answer
+        if step == 0:
+            yield S.head()
+            for i in range(100):
+                yield from text(model, f"into{i} ")
+                yield S.sleep(0.02)
+            yield from call(model, 0, f"call_{n}", "shell", {"command": "sleep 1"})
+            yield from finish(model, "tool_calls")
+        elif step == 1:
+            yield S.head()
+            for i in range(300):
+                yield from text(model, f"after{i} ")
+                yield S.sleep(0.01)
+            yield from finish(model)
+        else:
+            yield from answer(model, "Went on.")
     elif "Stream slowly" in prompt:
         yield S.head()
         for i in range(300):
@@ -3240,7 +4232,7 @@ def sc_gui(model, n, req):
             yield from call(model, 1, f"call_{n}_b", "shell", {
                 "command": "echo $$ > job.pid; for i in 1 2 3; do echo tick $i; "
                            "sleep 0.2; done; while :; do echo more; sleep 0.05; done",
-                "background": True})
+                "background": True, "description": "Tick, then print until killed"})
             yield from finish(model, "tool_calls")
         elif step == 1:
             yield from answer(model, "Started two jobs.")
@@ -3249,6 +4241,31 @@ def sc_gui(model, n, req):
             killed = any("the user stopped it" in c for c in seen)
             yield from answer(model, "The second job was killed." if killed
                               else "A job ended.")
+    elif "Run a long command tool" in prompt:
+        # [command nap] (tests/gui.py), until the user moves it to the
+        # background, as "Run a long command" below
+        if step == 0:
+            yield from tool(model, n, "nap", {"args": ["5"]})
+        elif step == 1:
+            moved = "the user moved it to the background" in str(last.get("content", ""))
+            yield from answer(model, "The nap runs as a job." if moved else "The nap ran out.")
+        else:
+            yield from answer(model, "The nap ended.")
+    elif "Run a command tool to stop" in prompt:
+        if step == 0:
+            yield from tool(model, n, "nap", {"args": ["30"]})
+        else:
+            stopped = "stopped by the user" in str(last.get("content", ""))
+            yield from answer(model, "The nap was stopped." if stopped else "The nap ran out.")
+    elif "Ask to read with a command" in prompt:
+        # [command lister] given a file outside the workspace, which asks
+        if step == 0:
+            yield from tool(model, n, "lister", {"args": ["-l", "../gui-cmdread/listed.txt"]})
+        elif "listed.txt" in str(last.get("content", "")) and \
+                not str(last.get("content", "")).startswith("Not run"):
+            yield from answer(model, "Listed outside, as allowed.")
+        else:
+            yield from answer(model, "Not listed: " + str(last.get("content", "")))
     elif "Run a long command" in prompt:
         # Until the user moves it to the background (Cmd+B), whose job's
         # end brings the agent back by itself
@@ -3311,6 +4328,16 @@ def sc_gui(model, n, req):
             ok = len(res) == 2 and all(r.startswith(("Created", "Replaced")) for r in res)
             yield from answer(model, "Written twice, allowed for good." if ok
                               else "Not written: " + " / ".join(res))
+    elif "Write where the pane granted" in prompt:
+        # ../gui-perms (tests/gui.py makes it), granted in the Permissions
+        # pane, or not
+        if step == 0:
+            yield from tool(model, n, "write", {"path": "../gui-perms/p.txt",
+                                                "content": "granted\n"})
+        else:
+            res = tool_results(req)[0]
+            yield from answer(model, "Written unasked." if res.startswith(("Created", "Replaced"))
+                              else "Not written: " + res[:60])
     elif "Start a desktop subagent" in prompt:
         if step == 0:
             yield from tool(model, n, "task", {"description": "Desktop",
@@ -3342,14 +4369,16 @@ def sc_gui(model, n, req):
         # Reasoning of 5 MiB, never repeating itself, collapsed once
         # committed: its record is too big for any mailbox on the way to
         # the GUI, so opening the session overflows and resyncs. Then a
-        # command that runs until the holder quits, so that the GUI shows
-        # a turn running in another process.
+        # write outside, whose ask has no deadline (tests/gui.py), so that
+        # the GUI shows a turn running in another process, which logs
+        # nothing more until the holder quits: the GUI follows that log.
         yield S.head()
         for i in range(50):
             part = "".join(f"r{i}x{j} " for j in range(12000))
             yield S.data(chunk(model, {"reasoning_content": part}))
         yield from text(model, "Holding.")
-        yield from call(model, 0, f"call_{n}", "shell", {"command": "sleep 600"})
+        yield from call(model, 0, f"call_{n}", "write", {"path": "../gui-hold.txt",
+                                                        "content": "held\n"})
         yield from finish(model, "tool_calls")
     elif "Hold me" in prompt:
         yield from answer(model, "Let go.")
@@ -3767,6 +4796,7 @@ def sc_qualified_model(model, n, req):
 
 
 sc_effort_chat = sc_qualified_model
+sc_effort_pick_chat = sc_qualified_model
 
 
 def sc_template_variant(model, n, req):
@@ -4039,7 +5069,54 @@ def an_check_result(where, content):
     return None
 
 
-def an_check(req, prefill=False):
+AN_INLINE = "inline-tools-2026-09-15"
+
+
+def an_tool_names(req):
+    """The names of a request's tools: its tools, then those added in its
+    system messages."""
+    names = [t.get("name") for t in req.get("tools", [])]
+    for m in req.get("messages", []):
+        if m.get("role") == "system":
+            names += [b.get("tool", {}).get("definition", {}).get("name")
+                      for b in m.get("content", [])]
+    return names
+
+
+def an_check_addition(req, i, beta, noinline, names):
+    """Why the API would reject system message i of a request, of tools
+    added mid-conversation, or None."""
+    msgs = req["messages"]
+    if AN_INLINE not in [x.strip() for x in beta.split(",")]:
+        return f"`tool_addition` blocks require anthropic-beta: {AN_INLINE}"
+    if noinline:
+        return "tool_addition/tool_removal is not supported on this model"
+    if i == 0 or msgs[i - 1].get("role") not in ("user", "system"):
+        return f"messages.{i}: role 'system' must follow a 'user' or 'system' message"
+    if i + 1 < len(msgs) and msgs[i + 1].get("role") not in ("assistant", "system"):
+        return (f"messages.{i}: role 'system' must precede an 'assistant' message or "
+                "end the array; the directive-only form (content: [] with "
+                "output_config) is accepted at any position")
+    content = msgs[i].get("content")
+    if not isinstance(content, list) or not content:
+        return f"messages.{i}: all messages must have non-empty content"
+    for k, b in enumerate(content):
+        where = f"messages.{i}.content.{k}"
+        tool = b.get("tool", {})
+        d = tool.get("definition", {})
+        if b.get("type") != "tool_addition" or tool.get("type") != "tool_definition":
+            return f"{where}: unexpected block type {b.get('type')} in a system message"
+        if set(b) - {"type", "tool", "cache_control"} or "cache_control" in d:
+            return f"{where}: unexpected field"
+        if not d.get("name") or d.get("input_schema", {}).get("type") != "object":
+            return f"{where}.tool.definition: a name and an input_schema of type object"
+        if d["name"] in names:
+            return f"{where}.tool.definition.name: tool names must be unique: {d['name']}"
+        names.append(d["name"])
+    return None
+
+
+def an_check(req, prefill=False, beta="", noinline=False):
     """Why the API would reject a request, or None if it would not."""
     if not isinstance(req.get("max_tokens"), int) or req["max_tokens"] < 1:
         return "max_tokens: Field required"
@@ -4066,6 +5143,10 @@ def an_check(req, prefill=False):
             return "thinking: between_tools takes no other field"
         elif kind not in ("adaptive", "disabled", "between_tools"):
             return f"thinking.type: unknown type {kind}"
+    oc = req.get("output_config")
+    if oc is not None and (set(oc) != {"effort"} or
+                           oc["effort"] not in ("low", "medium", "high", "xhigh", "max")):
+        return f"output_config: unexpected value {oc}"
     msgs = req.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return "messages: at least one message is required"
@@ -4077,11 +5158,21 @@ def an_check(req, prefill=False):
                 and isinstance(c.get("source", {}).get("data"), str))
     if pages > 100:
         return "A maximum of 100 PDF pages may be provided."
+    names = [t.get("name") for t in req.get("tools", [])]
+    shown = 0  # messages but system ones, whose roles alternate
+    prev = None
     for i, m in enumerate(msgs):
         role = m.get("role")
-        if role != ("user" if i % 2 == 0 else "assistant"):
+        if role == "system":
+            err = an_check_addition(req, i, beta, noinline, names)
+            if err:
+                return err
+            marks += sum("cache_control" in b for b in m["content"])
+            continue
+        if role != ("user" if shown % 2 == 0 else "assistant"):
             return (f'messages.{i}: roles must alternate between "user" and '
                     '"assistant", starting with "user"')
+        shown += 1
         content = m.get("content")
         if not isinstance(content, list) or not content:
             return f"messages.{i}: all messages must have non-empty content"
@@ -4120,12 +5211,13 @@ def an_check(req, prefill=False):
             else:
                 return f"{where}: unexpected block type {kind} in a {role} message"
         if role == "user":
-            calls = [] if i == 0 else [b.get("id") for b in msgs[i - 1]["content"]
-                                       if b.get("type") == "tool_use"]
+            calls = [] if prev is None else [b.get("id") for b in prev["content"]
+                                             if b.get("type") == "tool_use"]
             if sorted(calls) != sorted(results):
                 return (f"messages.{i}: tool_use ids were found without tool_result "
                         f"blocks immediately after, or the reverse: {calls} {results}")
-    if msgs[-1]["role"] == "assistant" and not prefill:
+        prev = m
+    if prev is not None and prev["role"] == "assistant" and not prefill:
         return ("This model does not support assistant message prefill. The "
                 "conversation must end with a user message.")
     if marks > 4:
@@ -4260,6 +5352,11 @@ def an_compact_default(model, n, req):
 
 def sc_an_plain(model, n, req):
     yield from an_answer(model, req, "Hello from the Messages API.")
+
+
+sc_effort_pick = sc_an_plain  # each request's output_config is what counts
+sc_effort_top = sc_an_plain
+sc_effort_top_untaken = sc_an_plain
 
 
 def sc_an_tools(model, n, req):
@@ -4401,6 +5498,63 @@ def sc_an_cache(model, n, req):
                            think=f"Read f{n} next.")
     else:
         yield from an_answer(model, req, "Read them all.")
+
+
+def sc_an_mcp_tick(model, n, req):
+    # Reasoning each step, which must stay bound across the join
+    k = step(req)
+    if k == 0:
+        yield from an_answer(model, req, "One.", think="Nothing to call yet.")
+    elif k == 1:
+        yield from an_call(model, req, n, "mcp__fake__echo", {"text": "late"},
+                           think="Echo has joined.")
+    else:
+        yield from an_answer(model, req, "Two.", think="Echoed.")
+
+
+sc_an_noinline_tick = sc_an_mcp_tick
+
+
+def an_last_call(req):
+    """The name of the call whose result ends a request, else None."""
+    msgs = [m for m in req.get("messages", []) if m.get("role") != "system"]
+    if len(msgs) < 2 or not any(b.get("type") == "tool_result" for b in msgs[-1]["content"]):
+        return None
+    calls = [b["name"] for b in msgs[-2]["content"] if b.get("type") == "tool_use"]
+    return calls[-1] if calls else None
+
+
+def sc_an_lazy(model, n, req):
+    # A prompt opens the lazy fake server, then echoes; with the server
+    # open, it only echoes; told "nothing", it only answers
+    last = an_last_call(req)
+    if last is None:
+        msgs = [m for m in req["messages"] if m.get("role") != "system"]
+        text = " ".join(b.get("text", "") for b in msgs[-1]["content"])
+        if "nothing" in text:
+            yield from an_answer(model, req, "Nothing opened.")
+        elif "mcp__fake__echo" in an_tool_names(req):
+            yield from an_call(model, req, n, "mcp__fake__echo", {"text": "again"},
+                               think="Echo again.")
+        else:
+            yield from an_call(model, req, n, "open_mcp_server", {"server": "fake"},
+                               think="Open it.")
+    elif last == "open_mcp_server":
+        yield from an_call(model, req, n, "mcp__fake__echo", {"text": "hi"},
+                           think="Now echo.")
+    else:
+        yield from an_answer(model, req, "Done.", think="Echoed.")
+
+
+sc_an_lazy_reload = sc_an_lazy
+sc_an_lazy_rewind = sc_an_lazy
+sc_an_lazy_compact = sc_an_lazy
+sc_an_lazy_title = sc_an_lazy
+sc_an_lazy_notice = sc_an_lazy
+
+
+def sc_an_lazy_title_title(model, n, req):
+    yield from an_answer(model, req, "Lazy servers")
 
 
 def sc_an_auth(model, n, req):
@@ -4827,6 +5981,38 @@ def sc_compact_manual(model, n, req):
 
 
 sc_compact_cancel = sc_compact_manual
+sc_compact_manual_cut = sc_compact_manual
+sc_compact_manual_park = sc_compact_manual
+
+
+def sc_compact_chat(model, n, req):
+    # Chat alone, no tools, each answer about 12k tokens, its first piece
+    # short, as most are: written where the summarizer's text was
+    yield S.head()
+    yield from text(model, f"Answer {n}. ")
+    yield from text(model, " ".join(f"w{n}x{i}" for i in range(9600)), 3)
+    yield from real_finish(model, req)
+sc_mcp_compact = sc_compact_manual
+sc_compact_shell = sc_compact_manual
+
+
+def sc_todo_compact(model, n, req):
+    # "read them": a list, the first item done with the first read, eight
+    # big reads, an answer; any nudge or other prompt, an answer at once
+    last = last_user_text(req)
+    k = since_user(req)
+    if last != "read them":
+        yield from real_answer(model, req, "Not yet.")
+    elif k == 0:
+        yield from real_tool(model, req, n, "todo_write",
+                             {"todos": [{"content": "read the files", "status": "in_progress"},
+                                        {"content": "sum them", "status": "pending"}]})
+    elif k == 1:
+        yield from real_tool(model, req, n, "todo_write", {"done": "read the files"})
+    elif k < 10:
+        yield from real_tool(model, req, n, "read", {"path": f"f{k-2}.txt"})
+    else:
+        yield from real_answer(model, req, "Read them.")
 
 
 def sc_compact_heed(model, n, req):
@@ -4848,6 +6034,58 @@ def sc_compact_heed(model, n, req):
         yield from real_tool(model, req, n, "read", {"path": f"f{k-2}.txt"})
     else:
         yield from real_answer(model, req, "All files read.")
+
+
+# Titles (scenarios title_*): the session's turns answer at once, and
+# its title's requests (#title) as each scenario needs.
+
+def sc_an_title(model, n, req):
+    yield from an_answer(model, req, f"Done {n}.")
+
+
+def sc_an_title_title(model, n, req):
+    yield from an_answer(model, req, "Fix the parser")
+
+
+def sc_title_fork(model, n, req):
+    yield from answer(model, f"Done {n}.")
+
+
+def sc_title_fork_title(model, n, req):
+    yield from answer(model, "**Title: Fix the parser's crash.**")
+
+
+sc_title_titler = sc_title_fork
+sc_title_none = sc_title_fork
+sc_title_slow = sc_title_fork
+sc_title_rename = sc_title_fork
+sc_title_yield = sc_title_fork
+
+
+def sc_title_small(model, n, req):
+    yield from answer(model, "The titler is not asked to chat.")
+
+
+def sc_title_small_title(model, n, req):
+    yield from answer(model, "Add a dark theme")
+
+
+def sc_title_slow_title(model, n, req):
+    # Slow enough that the next prompt comes first, then at once
+    yield S.head()
+    yield S.sleep(30 if n == 0 else 0)
+    yield from text(model, "Titled at last", 2)
+    yield from finish(model)
+
+
+sc_title_yield_title = sc_title_slow_title
+
+
+def sc_title_rename_title(model, n, req):
+    yield S.head()
+    yield S.sleep(1.5)
+    yield from text(model, "A model's title", 2)
+    yield from finish(model)
 
 
 def sc_compact_cancel_compact(model, n, req):
@@ -5925,6 +7163,9 @@ def rs_handle(handler, prefix, raw, rotate=False):
     if is_compaction(chat):
         key = model + "#compact"
         fn = SCENARIOS.get(name + "_compact", compact_default)
+    elif is_title(chat):
+        key = model + "#title"
+        fn = SCENARIOS.get(name + "_title", title_default)
     headers = {k.lower(): v for k, v in handler.headers.items()}
     n = STATE.take(key, req, headers)
     STATE.begin(prefix, model)
@@ -6235,6 +7476,7 @@ sc_cp_unlicensed = sc_plain
 sc_cp_clientid = sc_plain
 sc_cp_wire = sc_read_edit_shell
 sc_cp_wire_an = sc_an_tools
+sc_cp_wire_reload = sc_plain
 sc_rs_compaction = sc_compaction
 
 
@@ -6250,6 +7492,106 @@ def sc_rs_reasoning(model, n, req):
         yield from think(model, "It says hello.")
         yield from text(model, "It says hello.", 2)
         yield from finish(model)
+
+
+# read_terminal: the user's Terminal tabs, as the scenario set them up
+# before the prompt
+
+def sc_read_terminal(model, n, req):
+    reads = [{}, {"tab": 2, "lines": 5}, {"tab": 9}, {"tab": 1}]
+    k = step(req)
+    if k < len(reads):
+        yield from tool(model, n, "read_terminal", reads[k])
+    else:
+        yield from answer(model, "Read them.")
+
+
+def sc_read_terminal_secret(model, n, req):
+    if step(req) == 0:
+        yield from tool(model, n, "read_terminal", {"lines": 2000})
+    else:
+        yield from answer(model, "Read it.")
+
+
+def sc_read_terminal_root(model, n, req):
+    if "root" in task_prompt(req) and step(req) == 0:
+        yield from tool(model, n, "task", {"description": "Read the terminal",
+                                           "prompt": "Read the user's terminal.",
+                                           "model": second(model)})
+    elif step(req) == 0:
+        yield from tool(model, n, "read_terminal", {})
+    else:
+        yield from answer(model, "Saw: " + " / ".join(tool_results(req)))
+
+
+def sc_read_terminal_root_b(model, n, req):
+    if step(req) == 0:
+        yield from tool(model, n, "read_terminal", {})
+    else:
+        yield from answer(model, "Subagent saw: " + " / ".join(tool_results(req)))
+
+
+def sc_read_terminal_loop(model, n, req):
+    if step(req) < 7:
+        yield from tool(model, n, "read_terminal", {"tab": 1})
+    else:
+        yield from answer(model, "Done reading.")
+
+
+def sc_read_terminal_off(model, n, req):
+    if step(req) == 0:
+        yield from tool(model, n, "read_terminal", {})
+    else:
+        yield from answer(model, "Tools: " + ",".join(tool_names(req)))
+
+
+sc_read_terminal_replay = sc_read_terminal_off
+
+
+def sc_term_run(model, n, req):
+    # Each turn reads the terminal once, then says what it was told
+    if since_user(req) == 0:
+        yield from tool(model, n, "read_terminal", {})
+    else:
+        yield from answer(model, "Heard: " + user_text_all(req)[-1500:])
+
+
+def sc_term_read_commands(model, n, req):
+    reads = [{"commands": 4}, {"commands": 2, "lines": 5}, {"tab": 1, "commands": 3},
+             {"commands": 40}]
+    k = step(req)
+    if k < len(reads):
+        yield from tool(model, n, "read_terminal", reads[k])
+    else:
+        yield from answer(model, "Read them.")
+
+
+def sc_term_wait(model, n, req):
+    k = step(req)
+    if k in (0, 3, 5):
+        yield from tool(model, n, "read_terminal", {"wait": True})
+    else:
+        yield from answer(model, f"Answer {k}.")
+
+
+sc_term_run_windows = sc_term_run
+sc_term_run_parked = sc_term_run
+sc_term_marks_run = sc_term_run
+
+
+# Costs (price.cpp): the same conversations, priced
+sc_cost_plain = sc_plain
+sc_cost_unpriced = sc_plain
+sc_cost_free = sc_plain
+sc_cost_task = sc_task_depth
+sc_cost_task_b = sc_task_depth_b
+sc_cost_compaction = sc_compaction
+sc_cost_an_midstream = sc_an_midstream
+sc_cost_title_rename = sc_title_fork
+sc_cost_title_rename_title = sc_title_rename_title
+sc_cost_bg_task = sc_bg_task
+sc_cost_bg_task_b = sc_bg_task_b
+sc_cost_web_anthropic = sc_web_anthropic
 
 
 SCENARIOS = {name[3:]: fn for name, fn in globals().items()
@@ -6333,18 +7675,38 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/fake/requests":
             self.send_json(200, STATE.log(q.get("model", [""])[0]))
         elif url.path == "/fake/bytes":
-            n = int(q.get("n", ["0"])[0])
-            self.send_response(200)
+            n     = int(q.get("n", ["0"])[0])
+            rate  = int(q.get("rate", ["0"])[0])
+            rng   = self.headers.get("Range") or ""
+            start = 0
+            if rng.startswith("bytes=") and rng.endswith("-"):
+                start = min(int(rng[6:-1]), n)
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{n - 1}/{n}")
+            else:
+                self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(n))
+            self.send_header("Content-Length", str(n - start))
             self.send_header("Connection", "close")
             self.end_headers()
-            block = bytes(1 << 20)
-            while n > 0:
-                k = min(n, len(block))
-                self.wfile.write(block[:k])
-                n -= k
+            block = bytes(max(rate // 10, 1) if rate else 1 << 20)
+            n -= start
+            try:
+                while n > 0:
+                    k = min(n, len(block))
+                    self.wfile.write(block[:k])
+                    n -= k
+                    if rate:
+                        self.wfile.flush()
+                        time.sleep(0.1)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # cancelled, to resume
             self.close_connection = True
+        elif url.path == "/fake/moved":
+            self.send_response(302)
+            self.send_header("Location", q.get("to", ["/"])[0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif url.path in ("/fake/stall", "/fake/stallbody"):
             self.stall(url.path)
         elif url.path.startswith(("/web/", "/searxng/")):
@@ -6695,6 +8057,9 @@ class Handler(BaseHTTPRequestHandler):
         if is_compaction(req):
             key = model + "#compact"
             fn = SCENARIOS.get(name + "_compact", compact_default)
+        elif is_title(req):
+            key = model + "#title"
+            fn = SCENARIOS.get(name + "_title", title_default)
         n = STATE.take(key, req)
         STATE.begin(prefix, model)
         try:
@@ -6734,11 +8099,16 @@ class Handler(BaseHTTPRequestHandler):
         if is_compaction(req):
             key = model + "#compact"
             fn = SCENARIOS.get(name + "_compact", an_compact_default)
+        elif is_title(req):
+            key = model + "#title"
+            fn = SCENARIOS.get(name + "_title", an_title_default)
         headers = {k.lower(): v for k, v in self.headers.items() if k.lower() != "x-api-key"}
         n = STATE.take(key, req, headers)
         STATE.begin(prefix, model)
         try:
-            err = an_check(req, prefill=name.startswith("an_pause"))
+            err = an_check(req, prefill=name.startswith("an_pause"),
+                           beta=self.headers.get("anthropic-beta", ""),
+                           noinline=name.startswith("an_noinline"))
             if err:
                 fail(400, "invalid_request_error", err)
             else:

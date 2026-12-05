@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>  // getpwuid
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>  // rename
@@ -28,6 +29,7 @@
 #include <sys/ioctl.h>  // TIOCSCTTY, TIOCSWINSZ
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -38,9 +40,10 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #  include <dlfcn.h>       // dlsym, for the responsibility functions
-#  include <pwd.h>         // getpwuid, for loginenviron
 #  include <libproc.h>     // proc_listpids, proc_pidinfo
 #  include <sys/event.h>   // EVFILT_PROC
+#  include <sys/param.h>   // MAXPATHLEN, for sys/mount.h
+#  include <sys/mount.h>   // getfsstat, MNT_LOCAL
 #  include <sys/sysctl.h>  // KERN_PROC_UID
 #endif
 #ifdef __linux__
@@ -163,7 +166,7 @@ static void os_arenafault(Str msg)
 #endif
 
 // Reservations are mapped inaccessible and made writable as committed.
-static Region *os_reserve(Os *, iz cap)
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     iz page = pagesize();
     cap += -cap & (page - 1);
@@ -180,6 +183,7 @@ static Region *os_reserve(Os *, iz cap)
     r->base      = p + hdr;
     r->cap       = cap - hdr;
     r->committed = page - hdr;
+    regionlink(r, file, line);
     return r;
 }
 
@@ -194,18 +198,95 @@ static b32 os_commit(Region *r, iz upto)
     if (mprotect(lo, (uz)(hi - lo), PROT_READ|PROT_WRITE)) {
         return 0;
     }
-    r->committed = upto;
+#ifdef __APPLE__
+    // Pages given back reusable count again in the footprint (os_decommit)
+    madvise(lo, (uz)(hi - lo), MADV_FREE_REUSE);
+#endif
+    regioncommitted(r, upto);
     return 1;
+}
+
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = (uz)pagesize();
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = (byte *)((uz)(r->base + r->committed + page - 1) & -page);
+    if (lo < hi) {
+#if PROSPERO_ARENACHECK
+        arenaforget(lo, hi);
+#endif
+        // Dropped from the resident set (on macOS, from the footprint),
+        // then made to fault. A failure leaves dead pages mapped, never
+        // a hole in the reservation.
+#ifdef __APPLE__
+        if (madvise(lo, (uz)(hi - lo), MADV_FREE_REUSABLE)) {
+            madvise(lo, (uz)(hi - lo), MADV_DONTNEED);
+        }
+#else
+        madvise(lo, (uz)(hi - lo), MADV_DONTNEED);
+#endif
+        mprotect(lo, (uz)(hi - lo), PROT_NONE);
+    }
+    regioncommitted(r, keep);
 }
 
 static void os_release(Os *, Region *r)
 {
     byte *p = (byte *)r;
+    regionunlink(r);
 #if PROSPERO_ARENACHECK
     arenaforget(p, r->base+r->cap);
 #endif
     munmap(p, (uz)(r->base + r->cap - p));
 }
+
+#if defined(__linux__)
+// RssAnon from /proc/self/status: private resident memory, swap aside.
+static MemStat os_memstat(Os *, Arena scratch)
+{
+    enum : iz { STATUS_MAX = 1 << 14 };
+    MemStat r  = {-1, -1};
+    i32     fd = open("/proc/self/status", O_RDONLY|O_CLOEXEC);
+    if (fd < 0) {
+        return r;
+    }
+    u8 *buf = allocbytes(&scratch, STATUS_MAX);
+    iz  len = 0;
+    while (len < STATUS_MAX) {
+        iz n = read(fd, buf+len, (uz)(STATUS_MAX-len));
+        if (n<0 && errno==EINTR) continue;
+        if (n <= 0) break;
+        len += n;
+    }
+    close(fd);
+    Cut c = {};
+    for (c.tail = {buf, len}; c.tail.len;) {
+        c = cut(c.tail, '\n');
+        Cut kv = cut(c.head, ':');
+        if (kv.ok && kv.head=="RssAnon") {
+            Int kb = parseint(trim(cuttail(trim(kv.tail), 2)));  // " kB"
+            r.resident = kb.ok ? kb.val<<10 : -1;
+        }
+    }
+    return r;
+}
+#elif defined(__APPLE__)
+// The footprint, Activity Monitor's Memory.
+static MemStat os_memstat(Os *, Arena)
+{
+    MemStat        r  = {-1, -1};
+    rusage_info_v2 ri = {};
+    if (!proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *)&ri)) {
+        r.resident = (i64)ri.ri_phys_footprint;
+    }
+    return r;
+}
+#else
+static MemStat os_memstat(Os *, Arena) { return {-1, -1}; }
+#endif
 
 
 // Time and entropy
@@ -444,7 +525,8 @@ static Dirent *os_list(Os *, Arena *a, Str path)
     return head;
 }
 
-static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max)
+static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
 {
     Listing r = {};
     if (hasnul(path)) {
@@ -462,6 +544,9 @@ static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max)
     }
     r.ok = 1;
     for (struct dirent *e; (e = readdir(dir));) {
+        if (beat) {
+            beat(ctx);
+        }
         Str name = {(u8 *)e->d_name, 0};
         while (name.data[name.len]) name.len++;
         if (name == "." || name == ".." || (dirs && e->d_type==DT_REG)) {
@@ -705,6 +790,27 @@ static Str os_getenv(Os *, Arena *a, Str name)
     return clone(a, r);  // non-null even when empty
 }
 
+static BashExe os_bash(Os *os, Arena *a)
+{
+    BashExe r = {};
+    #if PROSPERO_UNABASHED
+    r.exports = 1;  // ub_exit.delta, 0.7.0 on (bashhost)
+    r.exe     = os->exe ? clone(a, Str{(u8 *)os->exe, (iz)__builtin_strlen(os->exe)}) : Str{};
+    #else
+    (void)os;
+    (void)a;
+    #endif
+    return r;
+}
+
+static b32 os_canenter(Os *, Arena scratch, Str dir)
+{
+    if (!dir.len || hasnul(dir)) return 0;
+    char       *p = cstr(&scratch, dir);
+    struct stat st;
+    return !stat(p, &st) && S_ISDIR(st.st_mode) && !access(p, X_OK);
+}
+
 static Str os_exepath(Os *, Arena *a)
 {
     #if defined(__APPLE__)
@@ -943,6 +1049,11 @@ static void os_logclose(Os *, iz log)
     close((i32)log);
 }
 
+static b32 os_logprivate(Os *, iz log)
+{
+    return !fchmod((i32)log, 0600);
+}
+
 
 // More files and the environment
 
@@ -1035,6 +1146,90 @@ static Str os_hostids(Os *, Arena *a)
     (void)a;
     return {};
 #endif
+}
+
+static b32 os_linkfar(Os *, Arena, Str) { return 0; }
+
+#if defined(__linux__)
+// /proc/self/mountinfo reports a size of 0, so it is read to its end,
+// at most FARMOUNT_MAX bytes: a longer table is parsed as far as it
+// goes, its last line cut off and passed over.
+static Str os_farmount(Os *, Arena *a, Str path)
+{
+    enum : iz { FARMOUNT_MAX = 1 << 20 };
+    if (hasnul(path)) {
+        return {};
+    }
+    i32 fd = open("/proc/self/mountinfo", O_RDONLY|O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    u8 *buf = allocbytes(a, FARMOUNT_MAX);
+    iz  len = 0;
+    while (len < FARMOUNT_MAX) {
+        iz n = read(fd, buf+len, (uz)(FARMOUNT_MAX-len));
+        if (n<0 && errno==EINTR) continue;
+        if (n <= 0) break;
+        len += n;
+    }
+    close(fd);
+    return fsmountinfo(a, {buf, len}, path);
+}
+#elif defined(__APPLE__)
+// The longest mount point at or above the path, autofs passed over (its
+// trigger sits above the share it mounts), is far when it is not local
+// (no MNT_LOCAL: SMB, NFS, AFP, WebDAV, most of macFUSE) or its type
+// says so. MNT_NOWAIT gives the kernel's last-known table without
+// asking each file system, which a dead share would not answer.
+static Str os_farmount(Os *, Arena *a, Str path)
+{
+    i32 count = getfsstat(0, 0, MNT_NOWAIT);
+    if (count <= 0) {
+        return {};
+    }
+    count += 8;  // room for mounts made meanwhile
+    struct statfs *fs = alloc<struct statfs>(a, count);
+    count = getfsstat(fs, (i32)(count*(iz)sizeof(*fs)), MNT_NOWAIT);
+    Str best    = {};
+    b32 bestfar = 0;
+    for (i32 i = 0; i < count; i++) {
+        char *on    = fs[i].f_mntonname;
+        char *ty    = fs[i].f_fstypename;
+        Str   point = {(u8 *)on, (iz)strnlen(on, sizeof(fs[i].f_mntonname))};
+        Str   type  = {(u8 *)ty, (iz)strnlen(ty, sizeof(fs[i].f_fstypename))};
+        if (!(type=="autofs") && point.len>=best.len && fsunder(point, 0, path, 0)) {
+            best    = point;
+            bestfar = !(fs[i].f_flags & MNT_LOCAL) || fsfartype(type);
+        }
+    }
+    return bestfar ? clone(a, best) : Str{};
+}
+#else
+static Str os_farmount(Os *, Arena *, Str) { return {}; }
+#endif
+
+static b32 os_haslink(Os *, Arena scratch, Str path, iz from)
+{
+    if (hasnul(path) || from<0) {
+        return 0;
+    }
+    char *c = cstr(&scratch, path);
+    for (iz end = from; end <= path.len; end++) {
+        if ((end<path.len && path[end]!='/') || end==from || path[end-1]=='/') {
+            continue;
+        }
+        char        save = c[end];
+        struct stat st;
+        c[end] = 0;
+        int r  = lstat(c, &st);
+        c[end] = save;
+        if (r) {
+            return 0;  // missing: nothing past it is reached
+        } else if (S_ISLNK(st.st_mode)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static Str os_realpath(Os *, Arena *a, Str path)
@@ -1228,6 +1423,7 @@ static b32 sendsignal(i64 id, i32 sig, b32 group)
 
 enum : iz {
     PROC_TAILMAX  = 1<<12,
+    PROC_TAILUS   = 50000,         // a tail at most this often
     PROC_BUFLEN   = 1<<16,
     PROC_QUEUEMAX = (iz)64 << 20,  // bytes waiting for a child's input
 };
@@ -1300,12 +1496,41 @@ static void put32(u8 *dst, i32 v)
     __builtin_memcpy(dst, &v, 4);
 }
 
+// The output's last bytes so far, as PROC_TAIL.
+static void posttail(Proc *p)
+{
+    iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
+    put64(p->msg, p->total);
+    for (iz i = 0; i < len; i++) {
+        p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
+    }
+    mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+}
+
+// The reader of a child's output: to its file, and its tail to the
+// mailbox at most every PROC_TAILUS. Output read within that of the
+// last tail is owed: it goes once the time is up if nothing more comes
+// meanwhile, so that a command gone quiet shows its last lines.
 static void procreader(void *arg)
 {
     Proc *p    = (Proc *)arg;
     i64   last = 0;
     b32   kept = 1;  // still writing to the file
+    b32   owed = 0;  // read since the last tail
     for (;;) {
+        if (owed) {
+            i64           left = last + PROC_TAILUS - monotonic();
+            struct pollfd pf   = {p->outfd, POLLIN, 0};
+            i32           r    = poll(&pf, 1, left>0 ? (i32)((left+999)/1000) : 0);
+            if (r<0 && errno==EINTR) {
+                continue;
+            } else if (r == 0) {
+                last = monotonic();
+                owed = 0;
+                posttail(p);
+                continue;
+            }
+        }
         iz n = read(p->outfd, p->buf, PROC_BUFLEN);
         if (n<0 && errno==EINTR) {
             continue;
@@ -1332,14 +1557,10 @@ static void procreader(void *arg)
             p->tail[p->tailpos++ & (PROC_TAILMAX-1)] = p->buf[i];
         }
         i64 now = monotonic();
-        if (now-last >= 50000) {
+        owed = now-last < PROC_TAILUS;
+        if (!owed) {
             last = now;
-            iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
-            put64(p->msg, p->total);
-            for (iz i = 0; i < len; i++) {
-                p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
-            }
-            mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+            posttail(p);
         }
     }
     close(p->outfd);
@@ -2010,8 +2231,9 @@ static Proc *os_ptyspawn(Os *os, Spawn *sp, PtySize z, iz ring, Arena scratch)
 
 // A grandchild, so nothing waits for it and no reaper sweeps it: the
 // child starts a session, forks it, and exits at once. Between fork and
-// exec only async-signal-safe calls, everything prepared ahead.
-static b32 os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> env)
+// exec only async-signal-safe calls, everything prepared ahead. cmdline
+// and window are Windows' only.
+static b32 os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> env, Str, b32)
 {
     if (!argv.len || hasnul(cwd)) {
         errno = EINVAL;
@@ -2028,8 +2250,11 @@ static b32 os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> e
         for (Str rest = path; rest.len && prog==argv[0];) {
             Cut c = cut(rest, ':');
             rest = c.tail;
+            if (!c.head.len || c.head[0]!='/') {
+                continue;  // relative (empty is "."): here, not in cwd, where it runs
+            }
             Arena a = scratch;
-            Str   p = join(&a, c.head.len ? c.head : Str("."), argv[0]);
+            Str   p = join(&a, c.head, argv[0]);
             if (!access(cstr(&a, p), X_OK)) {
                 prog = clone(&scratch, p);
             }
@@ -2053,9 +2278,15 @@ static b32 os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> e
     if (pid < 0) {
         return 0;
     } else if (!pid) {
+        // The folder and the second fork in the middle child, whose exit
+        // status says whether either failed
         setsid();
-        if (fork()) {
-            _exit(0);
+        if (dir[0] && chdir(dir)) {
+            _exit(127);
+        }
+        pid_t gpid = fork();
+        if (gpid) {
+            _exit(gpid<0 ? 127 : 0);
         }
         i32 null = open("/dev/null", O_RDWR);
         if (null >= 0) {
@@ -2066,8 +2297,11 @@ static b32 os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> e
         for (i32 fd = 3; fd < 1024; fd++) {
             close(fd);
         }
-        if (dir[0] && chdir(dir)) {
-            _exit(127);
+        // As childsignals does for a tool: what this process ignores,
+        // the program it starts does not (an editor's SIGPIPE)
+        i32 sigs[] = {SIGTERM, SIGINT, SIGHUP, SIGPIPE};
+        for (i32 sig : sigs) {
+            signal(sig, SIG_DFL);
         }
         sigset_t none;
         sigemptyset(&none);
@@ -2077,6 +2311,10 @@ static b32 os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> e
     }
     i32 status = 0;
     while (waitpid(pid, &status, 0)<0 && errno==EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+        errno = ECHILD;  // no folder there, or no second fork
+        return 0;
+    }
     return 1;
 }
 
@@ -2201,6 +2439,18 @@ static b32 os_ptyresize(Os *, Proc *p, PtySize z)
 static b32 os_ptyable(Os *)
 {
     return 1;
+}
+
+// The master reports the terminal's modes, which the slave's side set
+static i32 os_ptymode(Os *, Proc *p)
+{
+    struct termios tio = {};
+    if (tcgetattr(p->master, &tio)) {
+        return PTY_UNKNOWN;
+    } else if (!(tio.c_lflag & ICANON)) {
+        return PTY_RAW;
+    }
+    return tio.c_lflag&ECHO ? PTY_ECHO : PTY_SECRET;
 }
 
 static b32 os_ptybusy(Os *, Proc *p)
@@ -3020,9 +3270,19 @@ static void connreader(void *arg)
 {
     Conn *c   = (Conn *)arg;
     iz    max = mailmax(c->mbox);
+    #ifdef __APPLE__
+    // macOS can lose the wakeup of a read blocked on a local stream
+    // socket when the peer shuts down its side: the read sleeps on with
+    // the end already there, and any later read returns it at once. Seen
+    // a few times in 10,000 exchanges of a megabyte and its end under
+    // load, in C apart from Prospero. With a timeout the reader looks
+    // again, so a lost end costs half a second, not the connection.
+    struct timeval tv = {0, 500000};
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    #endif
     for (;;) {
         iz n = read(c->fd, c->buf, CONN_BUFLEN);
-        if (n<0 && errno==EINTR) {
+        if (n<0 && (errno==EINTR || errno==EAGAIN)) {
             continue;
         } else if (n <= 0) {
             break;
@@ -3730,6 +3990,14 @@ static Detached os_detach(Os *os, Arena scratch, Slice<Str> argv, Str cwd, Str e
         dup2(null, 0);
         dup2(null, 1);
         dup2(err>=0 ? err : null, 2);
+        // Nothing else inherited: a descriptor made close-on-exec only
+        // after its creation (a pipe on macOS, an accept), by another
+        // thread as this forked, would stay open in the engine for good
+        for (i32 fd = 3; fd < 1024; fd++) {
+            if (fd != p[1]) {
+                close(fd);
+            }
+        }
         if (chdir(ccwd)) {
             // It starts where this process is, then
         }
@@ -3962,6 +4230,9 @@ static void os_httpfree(Os *, Http *h)
 #if PROSPERO_GUI
 #  include "app.cpp"
 #  include "gui_sdl.cpp"
+#  ifdef __APPLE__
+#    include "a11y_macos.cpp"
+#  endif
 #endif
 
 #if PROSPERO_GUI && defined(__APPLE__)
@@ -4076,21 +4347,387 @@ static void loginenviron(Os *os, Arena *perm)
 #endif
 
 
+// prospero --tty-edit: an editor on a file in a terminal, as term.open's
+// edit starts it (ptyhost.cpp), with the request in PROSPERO_EDIT_*.
+// Phase one becomes the user's login shell, interactive as a terminal's
+// is, which runs phase two, "--tty-edit-in", by this program's full
+// path; phase two picks the editor by the PATH, $VISUAL and $EDITOR the
+// profile left, and becomes it, through sh -c. A chain of execs: the
+// editor ends as the terminal's own process, its exit the terminal's,
+// and with no shell above it, a Ctrl+Z never strands it stopped.
+
+static Str edstr(char const *s)
+{
+    Str r = {(u8 *)s, 0};
+    for (; s && s[r.len]; r.len++) {}
+    return r;
+}
+
+static Str edenv(char const *name)
+{
+    return edstr(getenv(name));
+}
+
+[[noreturn]] static void edfail(Str why)
+{
+    writeall(2, "prospero: ");
+    writeall(2, why);
+    writeall(2, "\n");
+    _exit(127);
+}
+
+static Arena edarena(Os *os)
+{
+    Region *r = os_reserve(os, (iz)1<<28);
+    if (!r) {
+        edfail("out of memory");
+    }
+    return newarena(r);
+}
+
+struct EdFind {
+    Os *os;
+    Str path;
+    Str home;
+};
+
+// Whether the shell's PATH has an editor's program, executable, and
+// whether it is busybox's or toybox's, whose vi takes no +N.
+static i32 edfound(void *ctx, Arena *a, Str prog)
+{
+    EdFind *f    = (EdFind *)ctx;
+    Arena   perm = *a;
+    if (cfgtilde(prog)) {
+        prog = concat(&perm, f->home, cuthead(prog, 1));
+    }
+    Arena tmp = carve(&perm, 1<<20);
+    Str   exe = findprog(f->os, &perm, tmp, f->path, prog, {}, 0);
+    if (!exe.len || hasnul(exe) || access(cstr(&perm, exe), X_OK)) {
+        return EDITOR_MISSING;
+    }
+    Str real = os_realpath(f->os, &perm, exe);
+    Str name = basename(real.len ? real : exe);
+    b32 box  = startswith(name, "busybox") || startswith(name, "toybox");
+    return box ? EDITOR_BOX : EDITOR_FOUND;
+}
+
+// Phase two: the editor, in place of this process.
+[[noreturn]] static void ttyeditin()
+{
+    Os    os = {};
+    Arena a  = edarena(&os);
+    Str   file = clone(&a, edenv("PROSPERO_EDIT_FILE"));
+    if (!file.len) {
+        edfail("no file to edit");
+    }
+    Int    line = parseint(edenv("PROSPERO_EDIT_LINE"));
+    Int    col  = parseint(edenv("PROSPERO_EDIT_COL"));
+    i32    ln   = line.ok && line.val>0 && line.val<=1000000000 ? (i32)line.val : 0;
+    i32    cn   = col.ok && col.val>0 && col.val<=1000000000 ? (i32)col.val : 0;
+    // sh takes an empty or relative PATH entry as one in the current
+    // folder, the session's, where the agent writes files: the editor
+    // is looked for, and run, by the full-path entries alone, so that
+    // what runs is what was found
+    Str path = edenv("PATH");
+    Buf pb(&a, path.len+1);
+    for (Str rest = path; rest.len;) {
+        Cut c = cut(rest, ':');
+        rest = c.tail;
+        if (c.head.len && c.head[0]=='/') {
+            if (pb.len) {
+                putbyte(&pb, ':');
+            }
+            print(&pb, c.head);
+        }
+    }
+    Str clean = finish(&pb);
+    if (clean.len) {
+        setenv("PATH", cstr(&a, clean), 1);
+    } else {
+        unsetenv("PATH");  // sh's own default
+    }
+    EdFind f    = {&os, clean, edenv("HOME")};
+    EditPick pick = editpick(&a, edenv("PROSPERO_EDIT_EDITOR"), edenv("PROSPERO_EDIT_TEMPLATE"),
+                             edenv("VISUAL"), edenv("EDITOR"), edfound, &f);
+    if (!pick.cmd.len && !pick.tmpl.len) {
+        edfail("no editor here: set $VISUAL or $EDITOR, or install vi");
+    }
+    EditRun run = editorrun(&a, pick.cmd, pick.tmpl, file, ln, cn, pick.nojump);
+    if (run.why.len) {
+        edfail(run.why);
+    }
+    char **av = alloc<char *>(&a, run.args.len+5);
+    av[0] = (char *)"sh";
+    av[1] = (char *)"-c";
+    av[2] = cstr(&a, run.script);
+    av[3] = cstr(&a, run.name);
+    for (iz i = 0; i < run.args.len; i++) {
+        av[4+i] = cstr(&a, run.args[i]);
+    }
+
+    // The tab's name, OSC 1, then none of the request for the editor
+    Buf b(&a, 16 + run.name.len);
+    print(&b, "\x1b]1;");
+    for (iz i = 0; i < run.name.len; i++) {
+        u8 c = run.name[i];
+        if (c>=0x20 && c!=0x7f) {
+            putbyte(&b, c);
+        }
+    }
+    putbyte(&b, 7);
+    writeall(1, finish(&b));
+    char const *names[] = {
+        "PROSPERO_EDIT_FILE", "PROSPERO_EDIT_LINE", "PROSPERO_EDIT_COL",
+        "PROSPERO_EDIT_EDITOR", "PROSPERO_EDIT_TEMPLATE", "PROSPERO_EDIT_LOGIN",
+    };
+    for (iz i = 0; i < countof(names); i++) {
+        unsetenv(names[i]);
+    }
+    execve("/bin/sh", av, environ);
+    edfail(concat(&a, "cannot run /bin/sh: ", os_lasterr(&os, &a)));
+}
+
+// The login shell: $SHELL if a full path, else the account's, else
+// /bin/sh.
+static Str edshell(Arena *a)
+{
+    Str shell = edenv("SHELL");
+    if (!shell.len || shell[0]!='/') {
+        struct passwd *pw = getpwuid(getuid());
+        shell = pw ? clone(a, edstr(pw->pw_shell)) : Str{};
+        shell = shell.len && shell[0]=='/' ? shell : Str("/bin/sh");
+    }
+    return shell;
+}
+
+// This program's path, for phase two: not os_exepath on Linux, which
+// names a rebuild's replacement, another program, which phase two must
+// not be; what, refused, if it was replaced on disk.
+static Str edself(Os *os, Arena *a, Str what)
+{
+    #ifdef __linux__
+    Str self = {};
+    iz    cap = 4096;
+    char *buf = (char *)allocbytes(a, cap);
+    iz    len = readlink("/proc/self/exe", buf, (uz)cap-1);
+    if (len > 0) {
+        buf[len] = 0;
+        self = {(u8 *)buf, len};
+        struct stat st;
+        if (endswith(self, " (deleted)") && stat(buf, &st)) {
+            edfail(concat(a, what, ": this program was replaced on disk since its "
+                          "engine started, which must start again first"));
+        }
+    }
+    (void)os;
+    return self;
+    #else
+    (void)what;
+    return os_exepath(os, a);
+    #endif
+}
+
+// Become shell with editshell's flags, running "exec 'SELF' FLAG", else
+// /bin/sh so; returns only where neither starts, or where this
+// program's path is not one every shell kind reads alike
+// (editshellsafe), for phase two to run in place, without the profile.
+static void edphase(Arena *a, Str shell, Str self, Str flag, b32 login)
+{
+    if (!editshellsafe(self)) {
+        return;
+    }
+    Str cmd = concat(a, concat(a, concat(a, "'", self), "' "), flag);
+    Str shells[] = {shell, "/bin/sh"};
+    for (iz k = 0; k < countof(shells); k++) {
+        Slice<Str> argv = editshell(a, shells[k], cmd, login);
+        char     **av   = alloc<char *>(a, argv.len+1);
+        for (iz i = 0; i < argv.len; i++) {
+            av[i] = cstr(a, argv[i]);
+        }
+        execve(av[0], av, environ);
+    }
+}
+
+// Phase one: the login shell, which runs phase two.
+[[noreturn]] static void ttyedit()
+{
+    Os    os    = {};
+    Arena a     = edarena(&os);
+    Str   shell = edshell(&a);
+    b32   login = !(edenv("PROSPERO_EDIT_LOGIN") == "0");
+    Str   self  = edself(&os, &a, "cannot start the editor");
+    edphase(&a, shell, self, "--tty-edit-in", login);
+    ttyeditin();
+}
+
+
+// prospero --tty-run: a code block of the agent's, run in a terminal
+// as term.open's run starts it (ptyhost.cpp), with the request in
+// PROSPERO_RUN_TEXT, _LANG, _SHELL (the terminal's shell) and _LOGIN.
+// It shows the command, dimmed, then becomes its shell: a POSIX sh's
+// interactive, so that its rc files define what a pasted command would
+// find (nvm, conda), running the text by -c; for another (fish, csh)
+// the login shell runs phase two, "--tty-run-in", which runs the text
+// in the block's own shell if this machine has it (bash, zsh, ksh),
+// else /bin/sh. PowerShell's runs in pwsh, by psrunboot. The command's
+// exit is the terminal's.
+
+static char const *const runnames[] = {
+    "PROSPERO_RUN_TEXT", "PROSPERO_RUN_LANG", "PROSPERO_RUN_SHELL", "PROSPERO_RUN_LOGIN",
+};
+
+// A program on PATH, by its full-path entries alone, as phase two of an
+// edit finds its editor: else null.
+static Str runfind(Os *os, Arena *a, Str prog)
+{
+    Str path = edenv("PATH");
+    Buf pb(a, path.len+1);
+    for (Str rest = path; rest.len;) {
+        Cut c = cut(rest, ':');
+        rest = c.tail;
+        if (c.head.len && c.head[0]=='/') {
+            if (pb.len) {
+                putbyte(&pb, ':');
+            }
+            print(&pb, c.head);
+        }
+    }
+    Str clean = finish(&pb);
+    Arena tmp = carve(a, 1<<20);
+    Str   exe = clean.len ? findprog(os, a, tmp, clean, prog, {}, 0) : Str{};
+    return exe.len && !hasnul(exe) && !access(cstr(a, exe), X_OK) ? exe : Str{};
+}
+
+// sh -c's text: options may follow -c, so text that would read as one
+// goes after a newline.
+static char *runarg(Arena *a, Str text)
+{
+    b32 opt = text.len && (text[0]=='-' || text[0]=='+');
+    return cstr(a, opt ? concat(a, "\n", text) : text);
+}
+
+// Phase two: the block's shell, else /bin/sh, in place of this process.
+[[noreturn]] static void ttyrunin()
+{
+    Os    os   = {};
+    Arena a    = edarena(&os);
+    Str   text = clone(&a, edenv("PROSPERO_RUN_TEXT"));
+    Str   lang = clone(&a, edenv("PROSPERO_RUN_LANG"));
+    if (!text.len) {
+        edfail("nothing to run");
+    }
+    for (iz i = 0; i < countof(runnames); i++) {
+        unsetenv(runnames[i]);
+    }
+    Str exe = {};
+    Str want[] = {"bash", "zsh", "ksh"};
+    for (iz i = 0; !exe.len && i < countof(want); i++) {
+        exe = equalfold(trim(lang), want[i]) ? runfind(&os, &a, want[i]) : Str{};
+    }
+    exe = exe.len ? exe : Str("/bin/sh");
+    char *av[] = {cstr(&a, exe), (char *)"-c", runarg(&a, text), 0};
+    execve(av[0], av, environ);
+    edfail(concat(&a, concat(&a, concat(&a, "cannot run ", exe), ": "), os_lasterr(&os, &a)));
+}
+
+// Phase one: the header, then the shell.
+[[noreturn]] static void ttyrun()
+{
+    Os    os    = {};
+    Arena a     = edarena(&os);
+    Str   text  = clone(&a, edenv("PROSPERO_RUN_TEXT"));
+    Str   lang  = clone(&a, edenv("PROSPERO_RUN_LANG"));
+    Str   shell = clone(&a, edenv("PROSPERO_RUN_SHELL"));
+    b32   login = !(edenv("PROSPERO_RUN_LOGIN") == "0");
+    if (!text.len) {
+        edfail("nothing to run");
+    }
+
+    // What runs, dimmed, so that the scrollback and the agent see it
+    Buf b(&a, text.len + 16);
+    print(&b, "\x1b[2m");
+    print(&b, text);
+    print(&b, "\x1b[0m\n");
+    writeall(1, finish(&b));
+
+    if (termrunlang(lang) == RUN_PS) {
+        Str pwsh = runfind(&os, &a, "pwsh");
+        if (!pwsh.len) {
+            edfail("PowerShell blocks run in pwsh, which is not on PATH");
+        }
+        for (iz i = 1; i < countof(runnames); i++) {
+            unsetenv(runnames[i]);  // the text stays, for psrunboot
+        }
+        char *av[6] = {};
+        i32   n     = 0;
+        av[n++] = cstr(&a, pwsh);
+        if (login) {
+            av[n++] = (char *)"-Login";  // it must come first
+        }
+        av[n++] = (char *)"-NoLogo";
+        av[n++] = (char *)"-Command";
+        av[n++] = (char *)psrunboot;
+        execve(av[0], av, environ);
+        edfail(concat(&a, "cannot run pwsh: ", os_lasterr(&os, &a)));
+    }
+
+    shell = shell.len && shell[0]=='/' ? shell : edshell(&a);
+    Str  name    = basename(shell);
+    Str  posix[] = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash"};
+    b32  sh      = 0;
+    for (iz i = 0; !sh && i < countof(posix); i++) {
+        sh = name == posix[i];
+    }
+    if (sh) {
+        for (iz i = 0; i < countof(runnames); i++) {
+            unsetenv(runnames[i]);
+        }
+        char *av[6] = {};
+        i32   n     = 0;
+        av[n++] = cstr(&a, shell);
+        if (login) {
+            av[n++] = (char *)"-l";
+        }
+        av[n++] = (char *)"-i";
+        av[n++] = (char *)"-c";
+        av[n++] = runarg(&a, text);
+        execve(av[0], av, environ);
+        setenv(runnames[0], cstr(&a, text), 1);  // for phase two after all
+        setenv(runnames[1], cstr(&a, lang), 1);
+    }
+    unsetenv("PROSPERO_RUN_SHELL");
+    unsetenv("PROSPERO_RUN_LOGIN");
+    edphase(&a, shell, edself(&os, &a, "cannot run the command"), "--tty-run-in", login);
+    ttyrunin();
+}
+
+
 // prospero --tty-probe: a stand-in shell for testing terminals, which
-// reads a command a line from its terminal and answers on it, without
-// echo or output processing, so that what it writes arrives as written:
+// reads a command a line from its terminal and answers on it, raw (no
+// line discipline, echo or output processing), so that what it writes
+// arrives as written, and never as a password prompt would read:
 //
 //   size           "size COLSxROWS XPXxYPX"
 //   echo TEXT      "TEXT"
 //   flood N        N bytes of floodbyte, then "flood end"
 //   env NAME       "env NAME=VALUE", or "env NAME unset"
 //   cwd            "cwd DIR"
+//   args           "args [WORD] [WORD]...", each of its own arguments
+//                  after its name, with controls, brackets and backslash
+//                  as \xHH
 //   hup FILE       on SIGHUP, write "hup" to FILE and exit 129
 //   sleep MS       "slept" once MS passed
 //   busy MS        a job in the foreground for MS, then "busy done"
 //   nohup SECONDS  a child that ignores SIGHUP and lives that long,
 //                  "nohup PID"
 //   exit N         exit with status N
+//   pass [MS]      after MS, echo off in line mode, "Password: ", a line
+//                  read, then "\r\npass got LINE\r\n", as a program that
+//                  prints what it read
+//   cooked, raw    a shell's line mode with echo, or back: "cooked", "raw"
+//   say TEXT       "TEXT\r\n"
+//   lines N        "line 1\r\n" to "line N\r\n"
+//   title TEXT     OSC 2, the window's title
 //
 // It starts with "probe ready", and a resize prints "winch COLSxROWS".
 
@@ -4167,15 +4804,46 @@ static u8 floodbyte(i64 i)
     return (u8)(i%64==63 ? '\n' : 'a' + (i/64 + i%64)%26);
 }
 
+// A word of "args", in brackets: controls, brackets and backslash as \xHH.
+static void probeword(ProbeOut *o, Str w)
+{
+    probeput(o, " [");
+    for (iz i = 0; i < w.len; i++) {
+        u8 c = w[i];
+        if (c<0x20 || c==0x7f || c=='[' || c==']' || c=='\\') {
+            u8 hex[] = {'\\', 'x', (u8)"0123456789abcdef"[c>>4], (u8)"0123456789abcdef"[c&15]};
+            probeput(o, {hex, 4});
+        } else {
+            probeput(o, {w.data+i, 1});
+        }
+    }
+    probeput(o, "]");
+}
+
+// The probe's terminal modes: raw (no line discipline, no echo, so that
+// it never looks like a password prompt), cooked (a shell's: lines and
+// echo), or a password's (lines, no echo). Signals stay on throughout.
+enum { PROBE_RAW, PROBE_COOKED, PROBE_PASS };
+
+static void probemode(i32 mode, i32 when)
+{
+    struct termios tio = {};
+    if (tcgetattr(0, &tio)) {
+        return;
+    }
+    tio.c_oflag &= ~(tcflag_t)OPOST;
+    tio.c_lflag &= ~(tcflag_t)(ECHO|ECHONL|ICANON);
+    tio.c_lflag |= mode==PROBE_COOKED ? (tcflag_t)(ECHO|ICANON) :
+                   mode==PROBE_PASS   ? (tcflag_t)ICANON : 0;
+    tio.c_cc[VMIN]  = 1;
+    tio.c_cc[VTIME] = 0;
+    tcsetattr(0, when, &tio);
+}
+
 static void ttyprobe(char **argv)
 {
-    (void)argv;
-    struct termios tio = {};
-    if (!tcgetattr(0, &tio)) {
-        tio.c_oflag &= ~(tcflag_t)OPOST;
-        tio.c_lflag &= ~(tcflag_t)(ECHO|ECHONL);
-        tcsetattr(0, TCSANOW, &tio);
-    }
+    i32 mode = PROBE_RAW;
+    probemode(mode, TCSANOW);
     struct sigaction sa = {};
     sa.sa_handler = probeonwinch;  // no SA_RESTART: read returns
     sigaction(SIGWINCH, &sa, 0);
@@ -4238,6 +4906,12 @@ static void ttyprobe(char **argv)
                 probeput(&o, " unset");
             }
             probeflush(&o);
+        } else if (cmd == "args") {
+            probeput(&o, "args");
+            for (char **w = argv+1; *w; w++) {
+                probeword(&o, edstr(*w));
+            }
+            probeflush(&o);
         } else if (c.head == "cwd") {
             char dir[1024];
             probeput(&o, "cwd ");
@@ -4272,9 +4946,17 @@ static void ttyprobe(char **argv)
             probeput(&o, "busy done");
             probeflush(&o);
         } else if (c.head=="nohup" && n.ok) {
+            // SIGHUP blocked across the fork: a Close right after its pid
+            // is printed would otherwise reach the child, in the group in
+            // front, before it ignores the signal (it has hup's handler)
+            sigset_t hup, old;
+            sigemptyset(&hup);
+            sigaddset(&hup, SIGHUP);
+            sigprocmask(SIG_BLOCK, &hup, &old);
             pid_t pid = fork();
             if (!pid) {
-                signal(SIGHUP, SIG_IGN);
+                signal(SIGHUP, SIG_IGN);  // discards one pending
+                sigprocmask(SIG_SETMASK, &old, 0);
                 i32 null = open("/dev/null", O_RDWR);
                 dup2(null, 0);
                 dup2(null, 1);
@@ -4282,11 +4964,57 @@ static void ttyprobe(char **argv)
                 probenap(n.val*1000);
                 _exit(0);
             }
+            sigprocmask(SIG_SETMASK, &old, 0);
             probeput(&o, "nohup ");
             probeint(&o, pid);
             probeflush(&o);
         } else if (c.head=="exit" && n.ok) {
             _exit((int)n.val);
+        } else if (c.head=="pass" && (!arg.len || n.ok)) {
+            // As sudo asks: after a pause (typing may go ahead of it),
+            // echo off with what was typed kept, a prompt, then a line;
+            // what was read is printed, a program's slip
+            probenap(arg.len ? n.val : 0);
+            probemode(PROBE_PASS, TCSADRAIN);
+            writeall(1, "Password: ");
+            u8 pw[256];
+            iz pwlen = 0;
+            for (;;) {
+                iz r = read(0, pw+pwlen, (size_t)(countof(pw)-pwlen));
+                if (r<0 && errno==EINTR) {
+                    continue;
+                } else if (r <= 0) {
+                    _exit(0);
+                }
+                pwlen += r;
+                if (pw[pwlen-1]=='\n' || pwlen==countof(pw)) {
+                    break;
+                }
+            }
+            pwlen -= pwlen && pw[pwlen-1]=='\n';
+            probemode(mode, TCSANOW);
+            writeall(1, "\r\npass got ");
+            writeall(1, {pw, pwlen});
+            writeall(1, "\r\n");
+        } else if (cmd=="cooked" || cmd=="raw") {
+            mode = cmd=="cooked" ? PROBE_COOKED : PROBE_RAW;
+            probemode(mode, TCSANOW);
+            probeput(&o, cmd);
+            probeflush(&o);
+        } else if (c.head == "say") {
+            writeall(1, arg);
+            writeall(1, "\r\n");
+        } else if (c.head=="lines" && n.ok) {
+            for (i64 i = 1; i <= n.val; i++) {
+                probeput(&o, "line ");
+                probeint(&o, i);
+                probeput(&o, "\r");
+                probeflush(&o);
+            }
+        } else if (c.head == "title") {
+            writeall(1, "\x1b]2;");
+            writeall(1, arg);
+            writeall(1, "\x07");
         } else if (cmd.len) {
             probeput(&o, "? ");
             probeput(&o, cmd);
@@ -4304,12 +5032,514 @@ static void ttyprobe(char **argv)
 extern "C" int prospero_desktop(int argc, char **argv);
 #endif
 
+// A fatal fault says what it was on standard error before the process
+// dies of it, as it would anyway. A window launched from a terminal
+// runs detached, its standard error in gui.log, and nobody waits on it:
+// this line is all its launch can report of a crash (#74). Only what is
+// safe in a signal handler: sigaction, write, raise. A fault returns to
+// fault again, with the default action back (put back here too), so the
+// system's crash report or core sees the very same fault; one sent with
+// kill is raised again instead. A handler already there (a sanitizer's)
+// is left alone.
+static u8 crashstack[1<<16];
+
+static void crashhex(u8 *buf, iz *len, uz v)
+{
+    buf[(*len)++] = '0';
+    buf[(*len)++] = 'x';
+    i32 shift = (i32)sizeof(uz)*8 - 4;
+    while (shift>0 && !(v>>shift & 15)) shift -= 4;
+    for (; shift >= 0; shift -= 4) {
+        buf[(*len)++] = (u8)"0123456789abcdef"[v>>shift & 15];
+    }
+}
+
+static void crashsig(int sig, siginfo_t *si, void *)
+{
+    // SA_RESETHAND may not reset SIGILL and SIGTRAP (POSIX allows it, and
+    // macOS does so): a trap would return to trap again forever, saying
+    // so each time, rather than die
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, 0);
+
+    Str name = {}, what = {};
+    switch (sig) {
+    case SIGSEGV: name = "SIGSEGV"; what = "a bad memory access";    break;
+    case SIGBUS:  name = "SIGBUS";  what = "a bad memory access";    break;
+    case SIGILL:  name = "SIGILL";  what = "an illegal instruction"; break;
+    case SIGFPE:  name = "SIGFPE";  what = "an arithmetic fault";    break;
+    case SIGTRAP: name = "SIGTRAP"; what = "a trap";                 break;
+    case SIGABRT: name = "SIGABRT"; what = "an abort";               break;
+    }
+    b32 sent = si->si_code==SI_USER || si->si_code==SI_QUEUE;
+    #ifdef SI_TKILL
+    sent |= si->si_code==SI_TKILL;
+    #endif
+
+    u8  buf[256];
+    iz  len    = 0;
+    Str part[] = {"prospero: crashed with ", name, ", ", what};
+    for (i32 i = 0; i < countof(part); i++) {
+        copybytes(buf+len, part[i].data, part[i].len);
+        len += part[i].len;
+    }
+    if (sig!=SIGABRT && !sent) {
+        Str at = " at address ";
+        copybytes(buf+len, at.data, at.len);
+        len += at.len;
+        crashhex(buf, &len, (uz)si->si_addr);
+    }
+    #ifdef __APPLE__
+    Str report = "; macOS keeps its report in ~/Library/Logs/DiagnosticReports";
+    copybytes(buf+len, report.data, report.len);
+    len += report.len;
+    #endif
+    buf[len++] = '\n';
+    writeall(2, Str(buf, len));
+
+    if (sig==SIGABRT || sent) {
+        raise(sig);  // the default action, back already
+    }
+}
+
+static void crashnote()
+{
+    stack_t ss = {};
+    ss.ss_sp    = crashstack;
+    ss.ss_size  = sizeof(crashstack);
+    sigaltstack(&ss, 0);  // so that a stack overflow is said too
+
+    int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT};
+    for (i32 i = 0; i < countof(sigs); i++) {
+        int              sig = sigs[i];
+        struct sigaction old = {};
+        sigaction(sig, 0, &old);
+        // Null is the default whatever the flags: a parent's spawn may
+        // leave SA_SIGINFO set on it (as uv's Python does)
+        if (old.sa_handler == SIG_DFL) {
+            struct sigaction sa = {};
+            sa.sa_sigaction = crashsig;
+            sa.sa_flags     = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK | SA_NODEFER;
+            sigemptyset(&sa.sa_mask);
+            sigaction(sig, &sa, 0);
+        }
+    }
+}
+
+// PROSPERO_TEST_CRASH: crash on purpose, with a bad memory access, for
+// the checks of what a crash says, or with a trap instruction ("trap").
+// "detached" crashes only the window a launch from a terminal starts,
+// and not the launch.
+static void crashtest(i32 argc, char **argv)
+{
+    char *v = getenv("PROSPERO_TEST_CRASH");
+    if (!v || !*v) {
+        return;
+    }
+    b32 detached = 0;
+    for (i32 i = 1; i < argc; i++) {
+        detached |= !__builtin_strcmp(argv[i], "--detached");
+    }
+    if (!__builtin_strcmp(v, "trap")) {
+        __builtin_trap();  // as a sanitizer's trap: SIGTRAP or SIGILL
+    } else if (__builtin_strcmp(v, "detached") || detached) {
+        u8 *volatile bad = (u8 *)(uz)0x44;  // opaque, or GCC warns
+        *bad = 0;
+    }
+}
+
+// "bash (builtin)": `prospero --bash ...` (bashstate.cpp), the process
+// that runs one command in libunabashed, as the reaper's tool in place
+// of a host bash, so the reaper, spill, jobs and Stop are as for any
+// shell. Modeled on unabashed's tools/ubhost.c. Each program it starts
+// leads a session of its own, so the soft stop's TERM, which reaches
+// only this process, goes on to every one of them (UB_GROUP).
+#if PROSPERO_UNABASHED
+#include "unabashed.h"
+
+struct BashRun {
+    Arena     *perm;
+    b32        ended;  // the exit hook ran
+    Str        pwd;
+    Str        cwd;
+    Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
+    b32        known;  // delta was reported
+    BashGuard *guard;  // --guard: what the script names is held to it
+    Os        *os;
+    Arena      scratch;  // the access hook's, carved apart from perm
+};
+
+static_assert(UB_VERSION >= 0x000900, "ub_exit.delta, linger, UB_SYSROOT, UB_TERMINAL, job control");
+
+static ub_os *bashos;
+static b32    bashterm;  // --term: the run has the terminal (UB_TERMINAL)
+
+// What the forwarder waits for: as ubhost's, every signal but those a
+// fault of the host's own raises (sent with kill, they kill it), and
+// SIGPIPE and SIGXFSZ, which the run raises on its own thread. On a
+// terminal, Linux's real-time signals too, as bash would get them.
+// SIGCHLD too, blocked everywhere: a forwarded one only wakes the run,
+// which on Linux then sees a foreground program's stop at once, where
+// it would otherwise look every 16 ms.
+static void bashwaitset(sigset_t *set)
+{
+    sigemptyset(set);
+    #if __linux__
+    if (bashterm) {
+        for (i32 sig = SIGRTMIN; sig <= SIGRTMAX; sig++) {
+            sigaddset(set, sig);
+        }
+    }
+    #endif
+    for (i32 sig = 1; sig < 32; sig++) {
+        switch (sig) {
+        case SIGKILL: case SIGSTOP:
+            continue;
+        #if !__linux__
+        case SIGILL: case SIGTRAP: case SIGBUS: case SIGFPE: case SIGSEGV:
+        case SIGSYS:
+            continue;
+        #endif
+        }
+        sigaddset(set, sig);
+    }
+}
+
+static void *bashforward(void *)
+{
+    sigset_t set;
+    bashwaitset(&set);
+    for (;;) {
+        i32 sig;
+        if (sigwait(&set, &sig)) continue;
+        // On a terminal every signal goes plainly, and at once: the
+        // kernel sent the terminal's ^C to the programs already, and a
+        // program dead of one waits (up to 250 ms) for this copy
+        b32 group = !bashterm && (sig==SIGTERM || sig==SIGINT || sig==SIGHUP);
+        ub_signal(bashos, sig | (group ? UB_GROUP : 0));
+    }
+    return 0;
+}
+
+static Str bashcstr(char const *s)
+{
+    return s ? Str{(u8 *)s, (iz)__builtin_strlen(s)} : Str{};
+}
+
+// The exit hook, on the run's thread: copied only if it all fits, so
+// that it never fails partway.
+static void bashonexit(void *user, ub_exit const *e)
+{
+    BashRun *r   = (BashRun *)user;
+    Str      pwd = bashcstr(e->pwd);
+    Str      cwd = bashcstr(e->cwd);
+    iz       n   = 0;
+    iz       len = pwd.len + cwd.len + 64;
+    for (; e->delta && e->delta[n]; n++) {
+        len += bashcstr(e->delta[n]).len + (iz)sizeof(Str);
+    }
+    if (!fits(r->perm, len + (iz)sizeof(Str))) {
+        return;
+    }
+    r->pwd   = clone(r->perm, pwd);
+    r->cwd   = clone(r->perm, cwd);
+    r->known = e->delta != 0;
+    r->delta = {};
+    if (n) {
+        r->delta.data = alloc<Str>(r->perm, n);
+        r->delta.len  = r->delta.cap = n;
+        for (iz i = 0; i < n; i++) {
+            r->delta[i] = clone(r->perm, bashcstr(e->delta[i]));
+        }
+    }
+    r->ended = 1;
+}
+
+// A whole small file, or empty.
+// The access hook: each file the script names, held to the session's
+// guard (bashguard.cpp). The reason is copied as the hook returns.
+static int bashonaccess(void *user, ub_access const *acc, char const **reason)
+{
+    static char why[256];
+    BashRun *run   = (BashRun *)user;
+    b32      write = acc->op==UB_OPEN &&
+                     (acc->flags & (UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND));
+    i32      op    = write ? BASHG_WRITE : acc->op==UB_TEMPFILE ? BASHG_TEMP : BASHG_READ;
+    Str      path  = bashcstr(acc->path);
+    i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
+    if (r == BASHG_ALLOW) {
+        return 0;
+    }
+    Str text = bashguardwhy(r);
+    iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
+    __builtin_memcpy(why, text.data, (size_t)n);
+    why[n]  = 0;
+    *reason = why;
+    return -UB_EACCES;
+}
+
+static Str bashslurp(Arena *a, Str path)
+{
+    i32 fd = open(cstr(a, path), O_RDONLY|O_CLOEXEC);
+    if (fd < 0) return {};
+    Buf b(a, 1<<12);
+    for (;;) {
+        reserve(&b, 1<<12);
+        iz n = read(fd, b.data+b.len, (uz)(b.cap-b.len));
+        if (n < 0 && errno==EINTR) continue;
+        if (n <= 0) break;
+        b.len += n;
+    }
+    close(fd);
+    return finish(&b);
+}
+
+[[noreturn]] static void bashexit(i32 status)
+{
+    if (status < 0) {
+        if (status != -UB_ENOMEM) {
+            writeall(2, "prospero: bash (builtin): the run failed\n");
+        }
+        _exit(status==-UB_ENOMEM ? 2 : 126);
+    }
+    if (status & UB_SIGNALED) {
+        i32 sig = (status & 255) - 128;
+        switch (sig) {
+        // These would dump core or leave a crash report naming prospero
+        case SIGQUIT: case SIGILL: case SIGTRAP: case SIGABRT: case SIGBUS:
+        case SIGFPE: case SIGSEGV: case SIGSYS: case SIGXCPU: case SIGXFSZ:
+        #ifdef SIGEMT
+        case SIGEMT:
+        #endif
+            _exit(128 + sig);
+        }
+        signal(sig, SIG_DFL);
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, sig);
+        pthread_sigmask(SIG_UNBLOCK, &set, 0);
+        kill(getpid(), sig);
+        _exit(128 + sig);
+    }
+    _exit(status & 255);
+}
+
+// A handler that never runs: the signal stays blocked in every thread
+static void bashnever(int) {}
+
+[[noreturn]] static void bashhost(i32 argc, char **argv)
+{
+    Os      os  = {};
+    Region *reg = os_reserve(&os, sizeof(void *)==8 ? (iz)1<<32 : (iz)1<<26);
+    if (!reg) {
+        writeall(2, "prospero: out of memory\n");
+        _exit(2);
+    }
+    Arena a = newarena(reg);
+
+    Str *args = alloc<Str>(&a, argc);
+    for (i32 i = 0; i < argc; i++) {
+        args[i] = bashcstr(argv[i]);
+    }
+    BashArgs ba = bashargs(args, argc, 1);
+    if (!ba.ok) {
+        writeall(2, "prospero: --bash: ");
+        writeall(2, ba.err);
+        writeall(2, "\n");
+        _exit(2);
+    }
+
+    // --term: a Terminal tab's shell, under --reap-tty, which made this
+    // process its terminal's session leader with its group in front.
+    // The library checks this too, but an early refusal says why.
+    bashterm = ba.term;
+    if (bashterm) {
+        pid_t self = getpid();
+        if (!isatty(0) || !isatty(2) || getsid(0)!=self ||
+            tcgetsid(2)!=self || tcgetpgrp(2)!=getpgrp()) {
+            writeall(2, "prospero: --bash --term: needs a terminal whose "
+                        "session it leads\n");
+            _exit(2);
+        }
+    }
+
+    // Dispositions as a host bash would get them: SIGCHLD the default,
+    // for the library's waits, and ignored signals stay ignored. macOS
+    // directs SIGPIPE and SIGXFSZ at the process, so the host ignores
+    // them, unseen by the run.
+    signal(SIGCHLD, SIG_DFL);
+    u64 sigign = 0;
+    for (i32 sig = 1; sig < 64; sig++) {
+        struct sigaction sa;
+        if (!sigaction(sig, 0, &sa) && sa.sa_handler==SIG_IGN) {
+            sigign |= (u64)1 << (sig-1);
+        }
+    }
+    #if __APPLE__
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);
+    // XNU discards a signal whose default is to ignore it, blocked or
+    // not, unless it has a handler: so a resize would never reach the
+    // forwarder. Programs still start with these at their default.
+    // SIGCHLD's has no SA_NOCLDSTOP, which would hide stops from the
+    // run (the run's kqueue sees SIGCHLD anyway: one path for both).
+    signal(SIGCHLD, bashnever);
+    if (bashterm) {
+        signal(SIGWINCH, bashnever);
+        signal(SIGURG,   bashnever);
+        signal(SIGIO,    bashnever);
+    }
+    #endif
+
+    // Room for the run's descriptors (ub_config.fds), which programs
+    // inherit as their limit too; nothing inherited past stdio leaks on
+    struct rlimit rl;
+    if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur<512) {
+        rlim_t want = rl.rlim_max<1024 ? rl.rlim_max : 1024;
+        if (want > rl.rlim_cur) {
+            rl.rlim_cur = want;
+            setrlimit(RLIMIT_NOFILE, &rl);
+        }
+    }
+    for (i32 fd = 3; fd < 1024; fd++) {
+        i32 fl = fcntl(fd, F_GETFD);
+        if (fl >= 0) fcntl(fd, F_SETFD, fl|FD_CLOEXEC);
+    }
+
+    // The environment, with the carried exports, and PWD only if it
+    // still names where this starts
+    Slice<Str> env = {};
+    for (char **e = environ; *e; e++) {
+        env = push(&a, env, bashcstr(*e));
+    }
+    // The guard, without which an agent's run must not start
+    BashGuard guard = {};
+    if (ba.guard.len) {
+        guard = bashguarddecode(&a, bashslurp(&a, ba.guard));
+        if (!guard.ok) {
+            writeall(2, "prospero: --bash: bad guard file\n");
+            _exit(2);
+        }
+    }
+
+    BashState carry = {};
+    if (ba.carry.len) {
+        carry = bashstatedecode(&a, bashslurp(&a, ba.carry));
+        if (carry.ok && carry.known) {
+            env = bashapply(&a, env, carry.exports, 0);
+        }
+    }
+    Str pwd = envget(env, "PWD", 0);
+    if (pwd.len) {
+        struct stat p, d;
+        if (stat(cstr(&a, pwd), &p) || stat(".", &d) ||
+            p.st_dev!=d.st_dev || p.st_ino!=d.st_ino) {
+            env = envdel(&a, env, "PWD", 0);
+        }
+    }
+    char const **envp = alloc<char const *>(&a, env.len+1);
+    for (iz i = 0; i < env.len; i++) {
+        envp[i] = cstr(&a, env[i]);
+    }
+
+    i32 nargs = argc - ba.rest + 1;
+    char const **bargv = alloc<char const *>(&a, nargs+1);
+    bargv[0] = "bash";
+    for (i32 i = 1; i < nargs; i++) {
+        bargv[i] = argv[ba.rest+i-1];
+    }
+
+    BashRun run = {};
+    run.perm = &a;
+    ub_config cfg = {};
+    cfg.user = &run;
+    cfg.fds    = 256;
+    cfg.exit   = bashterm ? 0 : bashonexit;  // a tab carries no state
+    if (guard.ok) {
+        run.guard   = &guard;
+        run.os      = &os;
+        run.scratch = carve(&a, (iz)1<<20);
+        cfg.access  = bashonaccess;
+    }
+    cfg.linger = 1000;  // TERM, then this long, below the 2 s stop_grace
+    // In a tab the run's programs outlive it as bash's would: a Close
+    // hangs up the host and its jobs, and disowned or nohup'd jobs live
+    // on, but for those that ran in its group (background pipelines,
+    // `( )&`, coprocs), which die with it
+    cfg.flags  = bashterm ? UB_TERMINAL : 0;
+
+    ub_cmd cmd = {};
+    cmd.argc   = nargs;
+    cmd.argv   = bargv;
+    cmd.env    = envp;
+    cmd.std[0] = 0;
+    cmd.std[1] = 1;
+    cmd.std[2] = 2;
+    cmd.pid    = getpid();
+    cmd.ppid   = getppid();
+    cmd.sigign = sigign;
+
+    sigset_t set;
+    bashwaitset(&set);
+    pthread_sigmask(SIG_BLOCK, &set, 0);
+    bashos = ub_new(&cfg);
+    if (!bashos) {
+        writeall(2, "prospero: bash (builtin): cannot start\n");
+        _exit(126);
+    }
+    pthread_t t;
+    pthread_create(&t, 0, bashforward, 0);
+    i32 status = ub_run(bashos, &cmd);
+
+    // The state for the next run, only from one that ended on its own:
+    // the exports carried in with the run's own changes over them, when
+    // it reported them (decisions.md, 2026-11-24)
+    if (ba.state.len && run.ended && status>=0 && !(status & UB_SIGNALED)) {
+        BashState st = {};
+        st.pwd = run.pwd;
+        st.cwd = run.cwd;
+        if (run.known) {
+            Slice<Str> base = carry.ok && carry.known ? carry.exports : Slice<Str>{};
+            st.exports = bashmerge(&a, base, run.delta, 0);
+            st.known   = 1;
+            st.changed = run.delta.len > 0;
+        }
+        Str data = bashstateencode(&a, &st);
+        i32 fd   = open(cstr(&a, ba.state), O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            writeall(fd, data);
+            close(fd);
+        }
+    }
+    // ub_free never: the forwarder may still be in ub_signal
+    bashexit(status);
+}
+#else
+[[noreturn]] static void bashhost(i32, char **)
+{
+    writeall(2, "prospero: bash (builtin) is not in this build\n");
+    _exit(126);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc>1 && reapmode(argv[1])) {
         reap(argc, argv);
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--bash")) {
+        bashhost(argc, argv);
     } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-probe")) {
         ttyprobe(argv);
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-edit")) {
+        ttyedit();
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-edit-in")) {
+        ttyeditin();
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-run")) {
+        ttyrun();
+    } else if (argc>1 && !__builtin_strcmp(argv[1], "--tty-run-in")) {
+        ttyrunin();
     }
     #if PROSPERO_DESKTOP
     if (argc>1 && !__builtin_strcmp(argv[1], "desktop")) {
@@ -4322,6 +5552,8 @@ int main(int argc, char **argv)
         fd = dup(fd);
     }
     signal(SIGPIPE, SIG_IGN);
+    crashnote();
+    crashtest(argc, argv);
 
     Os os = {};
     i32 life[2];
@@ -4347,6 +5579,21 @@ int main(int argc, char **argv)
 
     #ifdef __linux__
     os.exe = (char *)"/proc/self/exe";  // this binary, even if replaced
+    if (access(os.exe, X_OK)) {
+        // No /proc, as for this Linux engine on FreeBSD (Linuxulator),
+        // where only programs under its /compat/linux see linprocfs:
+        // where it started from, made absolute, as reapers run later
+        // from another directory
+        Str self = {(u8 *)argv[0], 0};
+        while (self.data[self.len]) self.len++;
+        char cwd[4096];
+        if (self.len && self[0]!='/' && getcwd(cwd, sizeof(cwd))) {
+            Str dir = {(u8 *)cwd, 0};
+            while (dir.data[dir.len]) dir.len++;
+            self = join(&a, dir, self);
+        }
+        os.exe = cstr(&a, self);
+    }
     #else
     Str exe = os_exepath(&os, &a);
     os.exe = exe.len ? cstr(&a, exe) : argv[0];

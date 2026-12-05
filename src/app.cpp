@@ -51,7 +51,8 @@
 // thinking, how reasoning shows, and [ui] tools, how tool rows fold,
 // come the same ways and apply to every session's view at once
 // (setthinking, settools). [ui] count, what folded reasoning counts,
-// applies the same way (setcount). [ui] font_size sets the
+// applies the same way (setcount), and so does [ui] tail_lines, the
+// height of a tail (settaillines). [ui] font_size sets the
 // text's size, which the View menu's zoom scales for this run only
 // (setzoom), both applied between frames (fontsize). The layout
 // file is written by a thread of its own (Saver), since a write that is
@@ -74,8 +75,14 @@
 #include "filewalk.cpp"
 #include "sidebar.cpp"
 #include "dock.cpp"
-#include "termset.cpp"
+#include "fileset.cpp"
 #include "palette.cpp"
+#include "modelpick.cpp"
+#include "nav.cpp"
+#include "dropto.cpp"
+#include "a11y.cpp"
+#include "gemma.cpp"   // after dock.cpp: PROSPERO_DEVTOOLS
+#include "gemmachat.cpp"
 
 enum : i64 {
     STREAM_PERIOD = 1000000/30,  // µs between frames showing new deltas
@@ -93,6 +100,8 @@ enum : iz {
     REQ_MAX    = 64,      // commands awaiting replies
     FIND_BUDGET = 2<<20,  // bytes of text a frame searches at most
 };
+
+static_assert((iz)NAV_TEXT >= FIELD_MAX);  // a Settings page name fits
 
 enum : i64 {
     QUIT_GRACE = 6000000,  // µs to wait for the engine to stop
@@ -115,6 +124,13 @@ enum : i32 {
 enum : i32 {
     SIDESORT_ACTIVITY,  // roots by their latest activity, the default
     SIDESORT_CREATED,   // newest made first
+};
+
+// What the sidebar's live sessions are under (the view button), kept
+// with the layout
+enum : i32 {
+    SIDEVIEW_GROUPS,    // the user's groups, the default
+    SIDEVIEW_FOLDERS,   // a heading for each project folder (byfolder)
 };
 
 // Input kinds, recorded for staleness reports
@@ -188,6 +204,10 @@ enum : u32 {
                         // + and its result, or ! and why it failed
     TASK_CTRNOTE,       // its progress: NAME, a line, then the note
     TASK_FONTS,         // the system's fonts picked (findfonts): a line each
+    TASK_OPENFILE,      // Open file's path (fileanswerput): LINE0 LINE1 PATH, then
+                        // a line with its section
+    TASK_FS,            // a file worker's answer, or beat after holding (guifs):
+                        // fsdone's, making no frame of its own
 };
 
 // Item rectangles the scripted checklist aims at
@@ -231,6 +251,7 @@ enum : i32 {
     RECT_CUTUNDO,    // the rewound conversation's Undo
     RECT_CUTFILES,   // the rewind confirmation's files checkbox
     RECT_INFOBTN,    // the session's Info
+    RECT_PERMSBTN,   // the session bar's Permissions
     RECT_COMPACTHDR, // the latest compaction card's header
     RECT_THINKHDR,   // the latest reasoning's header drawn
     RECT_RAIL,       // the latest fold rail drawn
@@ -249,6 +270,7 @@ enum : i32 {
     RECT_REFRESHINC, // the settings window's Refresh includes
     RECT_CODEBLOCK,  // the code block aimed at (selectcode), else the latest
     RECT_CODECOPY,   // and its Copy button, while shown
+    RECT_CODERUN,    // and its Run button, while shown
     RECT_SHELLBTN,   // the session bar's toggles
     RECT_TOOLSBTN,
     RECT_THINKBTN,
@@ -260,11 +282,13 @@ enum : i32 {
     RECT_CFGFIND,    // its search field
     RECT_CFGCLEAR,   // and the X that empties it
     RECT_ADDOPEN,    // its Add for each named kind, in order: endpoint,
-    RECT_ADDOPEN1,   // model, role, shell, remote, mcp
+    RECT_ADDOPEN1,   // model, role, shell, theme, remote, mcp, command
     RECT_ADDOPEN2,
     RECT_ADDOPEN3,
     RECT_ADDOPEN4,
     RECT_ADDOPEN5,
+    RECT_ADDOPEN6,
+    RECT_ADDOPEN7,
     RECT_DELETE,     // the page's Delete, and its confirmation's buttons
     RECT_DELOK,
     RECT_DELCANCEL,
@@ -281,16 +305,23 @@ enum : i32 {
     RECT_CMEDITOR,
     RECT_CMREDO,
     RECT_CMCUT,
+    RECT_CMASK,      // the terminal's menu's Ask about this
     RECT_MODEL0,     // /model's first model
     RECT_SIDELINK,   // a side chat's link to its original
     RECT_NEWMODEL,   // the new session dialog's model combo
     RECT_NEWPICK,    // its first pick other than the default model
     RECT_QUEUEITEM,  // the transcript's first queued message
     RECT_LASTMSG,    // the transcript's last message, if drawn
+    RECT_TOOLPATH,   // the latest tool row's path, a link to its file
+    RECT_FILESPANE,  // the Files pane's window, as last drawn
+    RECT_OUTCLOSE,   // the Output window's title bar X, floating
     RECT_THEME0,     // the theme's choices in its open list
     RECT_PANE0 = RECT_THEME0 + THEME_COUNT,  // View's toggle of each pane
     RECT_COUNT = RECT_PANE0 + PANE_COUNT,
 };
+
+// The Adds of the named kinds, one rectangle each (RECT_ADDOPEN...)
+enum : i32 { RECT_ADDOPENS = RECT_ADDOPEN7 - RECT_ADDOPEN + 1 };
 
 static_assert(countof(viewnames) == PANE_COUNT);  // help.cpp's view: names
 
@@ -353,6 +384,17 @@ struct MetricsSnap {
     i64    at;          // when it was taken
 };
 
+// ImGui's heap, through its allocator hooks, counted for the memory
+// report: each block carries its size in a 16-byte header.
+struct ImHeap {
+    ImGuiMemAllocFunc alloc;  // ImGui's own, wrapped
+    ImGuiMemFreeFunc  free;
+    void             *ud;
+    i64               bytes;  // live, atomic
+};
+
+enum : iz { MEMGAUGES = 5 };  // memgauges' count
+
 struct Fake {
     Os      *os;
     Mailbox *out;        // records to the GUI
@@ -407,6 +449,7 @@ enum : i32 {
 struct GuiEndpoint {
     Str        name;
     Str        url;
+    Str        kind;    // as configured: openai, builtin, ...
     b32        ok;
     Str        err;     // why not, if not
     Slice<Str> models;  // ids, as listed
@@ -438,6 +481,7 @@ struct GuiRole {
     Str name;
     Str desc;
     Str tools;  // the tools it gives, as a line
+    b32 plans;  // whether they include exit_plan_mode, so plan mode
 };
 
 struct GuiHost {
@@ -473,6 +517,7 @@ struct GuiHost {
     Str        version;
     Slice<Str> cmds;    // the commands it takes
     Slice<Str> caps;    // and its features (putcaps)
+    b32        nopty;   // its hello says it has no pseudoconsoles (XP)
     Str        home;    // its home directory, ~ there (homeshow), if known
     b32        relist;  // a command changed its list: ask again (drainmail)
     i32        trashdays; // its Trash keeps sessions this long, as its list
@@ -494,6 +539,7 @@ struct GuiHost {
     // from an engine older than config.get's roles), and its [model]
     // sections with their ids
     Slice<GuiRole> roles;
+    Str            roledflt;  // its configuration's role, for a new session there
     Slice<GuiModel> confs;
     // Its endpoints' listings (models), for the model pickers: the latest
     // answer, shown while another is asked for, with the defaults then
@@ -596,7 +642,10 @@ struct GuiSession {
     ImGuiWindow *win;       // its transcript's child window, last frame
     Rect         row;       // where the sidebar drew it last
     b32          stick;     // the transcript follows its bottom
+    View        *sizeview;  // a new text size puts back sizeat in this
+    Anchor       sizeat;    //   view when next drawn (fontsize), else null
     b32          readonly;  // another process holds it: replayed only
+    b32          released;  // and has let go of it since: open it again
     Str          kept;      // or the container it ran in, gone (ctrkeep)
     b32          listed;    // in the latest sessions list
     b32          locked;    // listed as open in another process
@@ -604,6 +653,7 @@ struct GuiSession {
     Str          title;     // from the list until opened
     Str          cwd;
     b32          nofolder;  // cwd is a folder of its own, from the list
+    Str          root;      // its project's folder, from the list if not cwd
     Str          model;
     Str          parent;    // a subagent's, from the list until opened
     b32          remote;    // and that parent is on another host
@@ -622,9 +672,11 @@ struct GuiSession {
     i32          depth;     // under its parent in the sidebar, this frame
     b32          kidask;    // a subagent below it needs an answer, this frame
     // Its compose box (compose.cpp): the draft, in a reservation of its
-    // own made as it is first needed, untouched pages costing nothing
+    // own made as it is first needed, committed as its text needs
     Region      *dregion;
-    char        *draft;     // DRAFT_MAX+1 bytes, null until made
+    Arena        darena;    // the draft's alone, so that it grows in place
+    char        *draft;     // dcap bytes of DRAFT_MAX+1, null until made
+    iz           dcap;
     DraftClock   dclock;
     ImGuiID      draftid;   // the box's item, as last drawn
     i32          hist;      // recalling history entry hist (1 the newest), else 0
@@ -644,15 +696,24 @@ struct GuiSession {
     MentionEdit  medit;     // a pick's edit, waiting for the box's next frame
     MentionKeep  mattach;   // a picked file, attached as the next frame begins
     i32          mutebeg;   // the '@' the user dismissed, -1 for none
+    b32          slashmute; // Esc dismissed the slash popup, until its
+                            // word is gone
     i32          draftslen; // the draft's length last frame, to spot a paste
     AttBox      *att;       // images attached to the draft, null until one is
     Str          group;     // its group, from the list (only a root's counts)
     b32          archived;  // from the list (only a root's counts)
     i64          trashed;   // epoch ms it went to the Trash, else 0 (only
                             // a root's counts)
+    i64          asideid;   // its latest archive, group or trash command:
+                            // unanswered, a list keeps the three as set here
     b32          gone;      // deleted: shown nowhere
+    b32          picked;    // in the sidebar's selection (pickable)
     Slice<SkillItem> skills;  // what /name invokes, as its engine lists them
     i64          skillsid;  // that list's skills in flight, 0 if none
+    i64          fetchid;   // skill.fetch in flight, before its prompt
+    Str          fetchskill;  // which, and the prompt that follows it
+    Str          fetchargs;
+    Str          fetchtext;
     GitWatch     git;       // its branch, and asking for it (guigit)
     // Desktop notifications (toastpass): its history, as of its open, its
     // records up to histseq (else written by histts) being no news; the
@@ -667,6 +728,17 @@ struct GuiSession {
     QForm       *qform;     // the answers to the agent's questions, null
                             // until it first asks
     TermSet      terms;     // a root's terminal tabs (term.cpp)
+    FileSet      files;     // and its Files tabs (files.cpp)
+    Str          keepreq;   // the plan's ask to answer (keepans) once
+    Str          keepans;   //   the engine takes the message with
+                            //   attachments sent with it
+    b32          plantab;   // its plan is out in a Terminal tab of its
+                            //   root (Edit plan), read again as the
+                            //   editor is done (plantabsweep)
+    u64          paneseen[PANE_COUNT];  // each pane's content (panesig)
+                            //   as last drawn showing it, 0 if not yet
+    i64         *seen;      // its entry in Gui.seenacts, once looked up
+    b32          boldrow;   // its row was last drawn unread, in bold
 };
 
 // A command awaiting its reply.
@@ -676,13 +748,15 @@ struct Request {
     GuiSession *s;
     GuiHost    *h;   // where it went
     Str         quote;  // a side chat's draft (guiside), else null
+    Str         group;  // a new session's group (guinew), else null
 };
 
 // The toast for sessions just moved to the Trash: its Undo restores
 // them, its Delete now deletes them for good.
 struct TrashToast {
-    u64        host;   // their host's uid, 0 if none
+    u64        host;   // the first one's host's uid, 0 if none
     Slice<Str> sids;   // the roots
+    Slice<u64> hosts;  // and each one's host's uid
     Str        text;
     i64        until;  // when it goes, in sched µs, unless hovered
 };
@@ -706,8 +780,8 @@ struct OutFile {
 };
 
 // A folder listed for a path field's completion (pathpick.cpp): on this
-// machine, by the GUI itself, else by the host's engine (dir), on its way
-// meanwhile. Each is kept a little while (DIRLIST_TTL), then listed again
+// machine, by the window's file workers (files.cpp's GFS_LIST), else by
+// the host's engine (dir), on its way meanwhile. Each is kept a little while (DIRLIST_TTL), then listed again
 // when wanted, its entries shown until the new ones come.
 struct DirList {
     u64              host;  // its host's uid, 0 for a free slot
@@ -715,7 +789,7 @@ struct DirList {
     Slice<PathEntry> ents;
     Str              err;   // why it could not be listed
     i64              at;    // when asked, µs (sched)
-    i64              id;    // its dir command in flight, 0 if none
+    i64              id;    // its dir command or job in flight, 0 if none
     b32              got;   // ents and err are an answer
     b32              more;  // there were more entries than these
     b32              files; // files listed too, for the '@' picker: a listing
@@ -747,6 +821,8 @@ struct PathComp {
     b32      shown;    // typed in since the last accept, or Up or Down
     b32      refocus;  // the field to have the keyboard again, its caret
                        // at the end: after a click on a row
+    b32      tabwait;  // Tab pressed while the folder was being listed:
+                       // it completes once the listing comes
     // For the checklist: the dropdown as drawn last
     i32      rows;     // its picks, 0 if it was not drawn
     char     first[64];
@@ -774,6 +850,102 @@ struct PalWin {
     char                first[64];
 };
 
+// Where a link is, for one to a file (help.cpp's DEST_FILE): the
+// session in whose root's Files tabs it opens (null for the window's
+// own), the host its file is on (a uid, 0 for this computer), the
+// folder a relative path is from, and whether paths there are Windows'.
+// Help, the greeting and Diagnostics leave it zero, and a link there to
+// a file opens nothing.
+struct LinkFrom {
+    GuiSession *s;
+    u64         host;
+    Str         base;   // null for none: only absolute paths resolve
+    b32         win;
+    b32         opens;  // file links open: there is a session or a file
+    Str         file;   // the file the text is (Files' Markdown), whose
+                        // "#section" links stay in it, else null
+};
+
+// A file link right-clicked, for the text's context menu (filelinkmenu):
+// what it resolved to as it was clicked, kept in place of the link and
+// its LinkFrom, whose strings may be the frame's.
+struct LinkMenu {
+    b32         on;         // the menu is for a link to a file
+    GuiSession *s;          // as LinkFrom
+    u64         host;
+    b32         win;
+    i32         line0;      // its lines, 1-based, else 0
+    i32         line1;
+    i32         col;        // on line0, else 0
+    u8          path[1024]; // resolved
+    i32         pathlen;    // 0 if it did not resolve
+    u8          section[FILES_SECTION];
+    i32         sectionlen;
+    u8          why[160];   // why it opens nothing, else empty
+    i32         whylen;
+};
+
+// Inline code naming a file (doc.cpp's DocCand) is drawn as a link once
+// the file is found: on this computer by filestat on the window's file
+// workers, on another host by fs.stat there. Asked only of what is
+// drawn, and remembered by host
+// and resolved path (codelinks, files.cpp). Each path is a CodeLink in
+// a hash trie in the cache's own Region, CODELINK_REGION reserved: the
+// whole cache is forgotten at once when CODELINK_MAX paths are held or
+// the next one would not fit, so it never holds more than that.
+enum : i32 {
+    CODELINK_BATCH = 16,         // paths in one batch, here or there
+    CODELINK_AGAIN = 15000000,   // a miss is asked again once drawn this much later
+    CODELINK_MAX   = 16384,      // paths held, then all forgotten
+    CODELINK_HOSTS = 8,          // hosts asked at once, a batch each
+};
+
+enum : iz {
+    CODELINK_REGION = (iz)4 << 20,
+};
+
+enum : u8 {
+    CODE_NEW,     // not asked yet, or asked and lost: asked when drawn
+    CODE_ASKING,  // in a batch, built or sent
+    CODE_FILE,    // a file: a link
+    CODE_MISS,    // not a file, when asked: asked again later
+};
+
+struct CodeLink {
+    CodeLink *child[4];
+    u64       key;    // hash of host and path
+    u64       host;   // uid, 0 for this computer
+    Str       path;   // resolved
+    i64       asked;  // ticks of the answer, a miss's
+    iz        rootlen;// here, its folder's bytes as last asked: only links
+                      // below it are refused (os_haslink)
+    u8        state;  // CODE_*
+    u8        linked; // a miss for a link on its way, never stat'ed
+};
+
+// One host's batch, fs.stat there, or the window's pool here (GFS_LINKS):
+// built as its paths are drawn, sent at the frame's end, one in flight
+// per host.
+struct CodeAsk {
+    u64       host;  // uid, 0 for a free slot
+    i64       id;    // the request in flight, 0 while built
+    i64       sent;  // ticks
+    i32       n;
+    CodeLink *paths[CODELINK_BATCH];
+};
+
+struct CodeLinks {
+    Region   *r;      // null until first needed
+    Arena     mem;
+    byte     *base;   // mem's beginning, to forget everything
+    CodeLink *root;
+    i32       count;
+    b32       waiting;  // a span turned away by a batch in flight or full:
+                        // the next answer draws again
+    CodeAsk   local;    // this computer's, its host 0
+    CodeAsk   asks[CODELINK_HOSTS];
+};
+
 // A Markdown document, read-only, shown as the transcript shows a
 // message, its text selectable and copied likewise (drawdoc): the Plan
 // window's plan, or any other text. Its view holds the document as one
@@ -789,6 +961,8 @@ struct DocView {
     u64          press;     // the link pressed (hash), 0 if none
     i32          pressmsg;  // in this message
     Str          section;   // a heading to scroll to once laid out
+    LinkFrom     from;      // where its links to files are
+    ViewSearch  *find;      // hits marked, if over v, else null
 };
 
 static DocView *newdocview(Arena *perm, Os *os, ViewCache *c)
@@ -826,12 +1000,27 @@ struct PlanFile {
     i64         id;     // the command in flight, 0 if none
     Str         err;
     b32         have;   // the file was read whole: it exists
+    b32         cut;    // or its first PLAN_MAX bytes, with more after
     i32         got;    // reads finished, the text whole
     Arena       mem;
     byte       *base;
     DocView    *doc;    // null until first shown
     i32         docgot; // the read it shows
     View       *docv;   // and whose plan that is
+};
+
+// An ssh remote's plan file read again through its engine, as the
+// editor here left it (Edit plan): for its ask, which holds Approve
+// until the text is in.
+struct PlanRead {
+    GuiSession *s;      // whose plan, null if none
+    Str         req;    // its ask
+    i64         id;     // the command in flight, 0 if none
+    i64         off;
+    b32         again;  // to ask (again) once its host is up
+    Buf         text;
+    Arena       mem;
+    byte       *base;
 };
 
 // A file the Changes pane lists, as git.cpp's gitstatusjson gives it.
@@ -869,6 +1058,49 @@ struct Changes {
     i64              ms;     // how long git took
     Arena            mem;
     byte            *base;
+};
+
+// A row of the Permissions pane (onperms): a "root" of the workspace (why from where), a "path"
+// granted or denied (access read, write or deny, or none, turned off
+// here), and the other kinds: "desktop" (name, a class), "mcp" (name, a
+// server, or an older grant's tool or project key), "web" (name search,
+// or fetch with host) and "image".
+struct PermRow {
+    Str kind;
+    Str name;
+    Str host;
+    Str access;
+    Str why;
+    b32 on;
+    b32 pane;    // given in the pane
+    b32 config;  // a write grant on a configuration file
+    b32 holds;   // a folder holding configuration files, which still ask
+};
+
+// The Permissions pane's: see onperms.
+struct Perms {
+    GuiSession    *s;        // whose these are, else none yet
+    i64            id;       // the grants in flight, else 0
+    i64            sending;  // a grant in flight, else 0
+    u32            rev;      // the view's permrev, and the configuration's
+    i64            cfgrev;   // rev, when asked
+    b32            stale;    // to ask again, a change sent
+    Str            err;      // why there are none
+    Slice<PermRow> rows;
+    b32            desktop;  // what may be granted: the desktop tool,
+    b32            search;   // web search, web fetch, and containers
+    b32            fetch;
+    b32            containers;
+    b32            webask;   // [web] ask, false letting both go unasked
+    Slice<Str>     mcp;      // the session's MCP servers
+    Slice<Str>     images;   // [container] images
+    Arena          mem;
+    byte          *base;
+    char           add[1024];  // the add row's path, and its access:
+    i32            addas;      // 0 read, 1 write, 2 deny
+    char           host[256];  // a fetch host to add
+    char           image[256]; // an image to add
+    char           fail[512];  // why the latest change was refused
 };
 
 // A folder probed for a worktree session (guiwtprobe): whether one can
@@ -912,6 +1144,7 @@ struct CfgRow {
     Str        sentval;
     b32        typed;    // the field edited since, not yet sent (loadcfg)
     b32        active;   // the field has the focus, as last drawn
+    b32        read;     // its seconds shown as a time, as last drawn
     Rect       page;     // the first of a section's: its page in the list
 };
 
@@ -932,6 +1165,7 @@ struct CfgHead {
 enum : u32 {
     SAVE_LAYOUT = 1,
     SAVE_LAST,
+    SAVE_BIG,     // a SaveBig: a layout too big for the mailbox, in a region
 };
 
 struct Saver {
@@ -940,6 +1174,13 @@ struct Saver {
     Str      path;
     Arena    scratch;
     Event    done;     // the last layout is written
+};
+
+// A layout posted by reference: the saver writes it, then releases its
+// region, so that every write goes through the one thread, in order.
+struct SaveBig {
+    Region *r;
+    Str     data;
 };
 
 // Screenshots: a desktop call's PNG, out/CALL.png in its session's
@@ -1045,6 +1286,45 @@ enum : i32 {
     EXP_ASKING,   // the dialog is up
 };
 
+// A file dropped on the window, kept for the next frame, which routes
+// it (droproute): ImGui knows only then what is there. The files of one
+// drop are consecutive, at one point.
+struct DropAt {
+    DropAt *next;
+    Str     path;
+    f32     x, y;   // in ImGui's units, as its MousePos
+    b32     at;     // x and y are known: else at no point (a title bar)
+};
+
+// Bytes reserved for the files dropped before a frame routes them: what
+// doesn't fit is attached at once.
+enum { DROP_QUEUE = 1<<20 };
+
+// A drag over the window, as the platform tells of it (gui_dragover)
+enum : i32 {
+    DRAG_OVER,   // over the window, at a point or over its title bar
+    DRAG_LEAVE,  // gone: dropped, cancelled, or off the window
+};
+
+// Files dragged over the window, from the platform's first word of it
+// to its leaving, a drop, or pointer input (gui_input), which no
+// platform gives a window while a drag is over it. Each frame names
+// where a drop would go (dragwhere) and outlines that place with a card
+// that says so (drawdragover). Frames come only as it changes.
+struct DragOver {
+    b32      on;
+    f32      x, y;     // where, in ImGui's units, if at
+    b32      at;       // else over the title bar
+    DropLoad load;     // what it holds, as far as the platform knows
+    b32      refused;  // the platform was told a drop here is refused
+    i32      to;       // DROPTO_*, as this frame names it
+    b32      amber;    // the files would not go: why, in detail
+    char     label[FIELD_MAX];
+    char     detail[FIELD_MAX];
+    Rect     place[DROPTO_COUNT];  // the places drawn this frame (dragplace)
+    b32      shown;    // its card drew this frame
+};
+
 // A file dialog asked for (askpath), kept in case the platform has none
 // to show, as Linux without a desktop portal or zenity has not: a field
 // of this window asks instead, its answer posted as the dialog's would be.
@@ -1061,6 +1341,158 @@ struct PathAsk {
     b32   shown;             // and drawn, last frame
     char  buf[FIELD_MAX];    // the field, from where the dialog would start
     Str   err;               // why the path typed was not taken
+};
+
+// Open file's modal (files.cpp): the path typed, with an ask of its own
+// rather than pask, whose single slot an attach's fallback may hold.
+// on the host whose files it opens (uid 0 for this computer).
+struct FileAsk {
+    PathAsk p;
+    u64     host;     // whose path it is, 0 for this computer
+    u8      err[96];  // p.err's bytes, made from filepath's
+    // The path is checked, here on the window's pool, on another host
+    // there (fs.stat), before the modal closes, "Checking..." meanwhile
+    // once it has taken FILES_NOTEDELAY
+    i64     statid;   // the check in flight, else 0
+    i64     statat;   // when it was asked, ticks
+    b32     close;    // its answer came and was posted: the modal closes
+    b32     opening;  // posted, not yet taken (TASK_OPENFILE), for the checklist
+    u8      answer[FIELD_MAX + 64];  // posted when it says a file
+    iz      answerlen;
+    b32     stated;   // an answer came from there, for the checklist
+    b32     dropped;  // a file dropped filled the field: its state to reload
+    b32     atend;    // just opened: the caret to the end, once the field is active
+    b32     selall;   // the checklist types a whole path over the field: select it first
+};
+
+enum : i64 {
+    FILES_NOTEDELAY = 250000,  // ticks a read or check takes before it says so
+};
+
+enum : i32 {  // the window's file jobs (FsPut.kind, files.cpp's guifs)
+    GFS_FILE = 1,  // the fetch's read (filereadall), into its Region's buffer
+    GFS_STAT,      // a path's stat: a tab's check (filewatch), or Open file's
+    GFS_LINKS,     // inline code's paths, each with its rootlen (codelinksflush)
+    GFS_LIST,      // a folder's entries, for a path typed (dirget)
+    GFS_WALK,      // the '@' index's walk (mention.cpp, filewalkrun)
+};
+
+// A read on the window's pool (GFS_FILE): where its worker
+// writes, at the start of its fetch's Region, set before the job is put
+// and never changed after.
+struct GfsFile {
+    u8 *buf;
+    iz  max;
+    b32 image;  // read whole, or not at all past max
+};
+
+// A file read into a tab, for the front tab shown only: here on the
+// window's pool, by a worker, whole or to its cap, into r's buffer; on
+// another host through its engine (fs.read), a part (FILES_PART) at a
+// time. What came is in r, at most FILES_MAX bytes, the rest of r the
+// scratch that makes it a body. There, asked again for after a
+// reconnect, a request slot evicted (REQ_MAX), or a reply lost on the
+// way, up to three times.
+struct FileFetch {
+    FileTab *ft;       // the tab it reads for, else null for none
+    u32      serial;   // and its serial then
+    u64      host;     // its host's uid
+    i64      id;       // the part asked for, or the job here, else 0
+    i64      askedat;  // ticks when the read began, for "Reading..."
+    Region  *r;        // the pool's, once given up while its worker runs
+    GfsFile *head;     // at r's start
+    Arena    mem;      // r past buf
+    u8      *buf;
+    iz       max;      // its room: the bytes read at most
+    i64      off;      // bytes in buf
+    i64      size;     // the file's, as the first part said, else -1
+    i64      mtime;
+    i32      again;    // restarts as it changed
+    i32      lost;     // replies lost, asked again
+    b32      changed;  // it changed again: what came is kept
+    b32      reload;   // its tab is read already, and shown meanwhile
+    i64      ts;       // when the first part was read, on its host's clock
+};
+
+// A file's text view as drawdoc draws it (DocView of chunk messages, a
+// line a block): what to show, where to go, and where it is. The caller
+// keeps it across frames, filling in the inputs each frame.
+struct DocLines {
+    // In
+    b32 wrap;     // at the pane's width, else at FILES_COLS columns
+    i32 cols;     // the widest line's columns
+    i32 lines;    // the file's, for the gutter's width
+    i32 band0;    // lines banded, 1-based and clamped, else 0
+    i32 band1;
+    i32 jump0;    // lines to scroll to, 1-based and clamped, else 0
+    i32 jump1;
+    i32 jumpcol;  // a column on jump0's line shown, 1-based, else 0
+    b32 restore;  // go to top, dy and scrollx
+    FileFind *find;   // hits marked, else null
+    FindHit reveal;   // a hit brought into view if out of it, len 0 for none
+    f32 covered;  // the height a bar covers at the view's top
+    // In with restore, and out
+    i32 top;      // the line at the view's top, 0-based
+    f32 dy;       // how far past its top
+    f32 scrollx;
+    // Out
+    b32 jumped;   // the jump landed, or the reveal
+    b32 restored; // and the restore
+    b32 recorded; // top, dy and scrollx are as drawn
+    // Kept
+    f32 lasth;    // the view's height last frame
+    f32 seenw;    // the widest line drawn, unwrapped, grown as drawn
+};
+
+// Where the Files pane's text was drawn last, for the checklist.
+struct FileShown {
+    View  *v;       // null if no text view was drawn
+    ImVec2 wpos;    // its child window's top left
+    f32    winh;
+    f32    pad;     // text's origin from wpos, unscrolled
+    f32    gutter;
+    f32    scrolly;
+    f32    scrollx;
+    f32    width;   // laid out at
+    b32    hbar;    // a horizontal scrollbar
+    b32    band;    // the band was drawn
+    b32    carried; // a hit was drawn carried over a chunk's start
+    f32    winw;    // the view's width, without its scrollbar
+};
+
+// The Files pane's find bar (files.cpp), one for the pane, over the
+// file shown: its text searched as it is (FileFind), or a Markdown
+// file as rendered (a ViewSearch of its own); or, in line mode, Go to
+// line's field.
+enum : i32 {
+    FBAR_FIND,
+    FBAR_LINE,
+};
+
+struct FileFindBar {
+    FileFind   *text;
+    ViewSearch *md;
+    char       *q;          // the field, FIELD_MAX
+    b32         open;
+    i32         mode;       // FBAR_*
+    b32         focus;      // focus its field next frame
+    b32         held;       // the bar had the focus last frame
+    b32         active;     // its field had the keyboard
+    FileBody   *body;       // what the search is of
+    i32         bmode;      // as FMODE_*
+    u32         serial;     // the front tab it was opened for
+    FindHit     from;       // the first hit at or after this is picked
+    b32         pick;       // pick a hit, cur < 0
+    b32         typed;      // and go to it
+    b32         reveal;     // the current hit, brought into view
+    b32         done;       // searched to the end
+    b32         drawn;      // this frame
+    f32         barh;       // the bar's bottom below the text's top
+    u8          shown[48];  // the count as drawn, for the checklist
+    i32         shownlen;
+    char        line[32];   // Go to line's field
+    b32         back;       // line mode leaves to find mode
+    b32         bad;        // Enter found no line in it
 };
 
 struct Export {
@@ -1141,7 +1573,7 @@ enum : i32 {
 // An attachment: an image, or a text file (file).
 struct AttImage {
     Region *r;      // what follows, until sent or removed
-    Arena   mem;
+    Arena  *mem;    // in r itself (attarena)
     Str     data;   // as attached, empty once withdrawn from the queue
     Str     mime;
     i32     w;
@@ -1191,7 +1623,7 @@ enum : i32 {
 // Item rectangles by name, for the checklist: menu items by label,
 // headings and fold arrows by what they are for.
 enum : i32 {
-    NAMED_MAX    = 256,
+    NAMED_MAX    = 1024,
     SIDEDUMP_MAX = 1<<14,  // bytes of the sidebar's tree as text
 };
 
@@ -1199,9 +1631,36 @@ struct Named {
     u8   name[64];
     iz   len;
     Rect r;
+    i32  frame;  // when last drawn
+    i32  moved;  // when first drawn where it is
 };
 
 struct DriveOp;
+struct AxGui;
+struct Preedit;
+
+// A transcript place Back or Forward goes to, laid out where drawn.
+struct NavTo {
+    GuiSession *sess;  // null if none waits
+    View       *view;  // in this view, else left alone
+    Anchor      an;
+};
+
+// What a platform hook delivered inside a frame, held for after it
+// (guilater): Win32 dispatches posted messages within a COM call the
+// frame makes (ShellExecuteW, SHOpenFolderAndSelectItems), where these
+// would change sessions and write the frame arena under live copies.
+enum : i32 { LATER_TRAY, LATER_TOAST, LATER_TOASTFAIL, LATER_DROP };
+
+struct GuiLater {
+    i32 kind;
+    i32 item;   // tray item, toast id
+    Str path;   // a drop's, in perm
+    f32 x, y;
+    b32 at;
+};
+
+struct Builtin;
 
 struct Gui {
     Os                *os;
@@ -1219,11 +1678,16 @@ struct Gui {
     f32                scale;      // DPI content scale
     b32                mac;
     b32                quit;
-    Palette           *pal;        // the theme in effect
+    Palette           *pal;        // the theme in effect, palnow
+    Palette            palnow;
     i32                themeset;   // THEME_*, from [ui] theme
+    Str                themename;  // or a [theme NAME] of the configuration's
+    Palette            themecustom;  // that theme's palette
+    b32                themehas;   // themename names one, so it is in effect
     i32                thinkset;   // THINK_*, from [ui] thinking
     i32                toolset;    // TOOLS_*, from [ui] tools
     i32                countset;   // COUNT_*, from [ui] count
+    i32                taillines;  // a tail's lines, from [ui] tail_lines
     b32                sysdark;    // the system prefers dark
     b32                syshas;     // the platform said so once
     b32                titleok;    // the window's frame follows the theme
@@ -1308,6 +1772,7 @@ struct Gui {
     b32                reissuing;  // replies may be lost: send again
     i64                resyncs;
     Region            *replayr;    // log copies for resyncs
+    iz                 vcachemin;  // the least a view cache reset gives back
     Region            *cmdr;       // commands being written
     iz                 inboxcap;
 
@@ -1322,9 +1787,27 @@ struct Gui {
     Map<b32>          *folds;      // the user's fold choices (sidebar.cpp)
     Slice<Str>         groups;     // the groups' order, empty ones included
     b32                sidedirty;  // folds or groups changed: kept with the layout
+    Map<i64>          *seenacts;   // each root's lastact as of when its
+                                   //   Transcript was last in front
+                                   //   (sessunread), by seenkey, kept
+                                   //   with the layout; 0 for none
     i32                sidesort;   // SIDESORT_*: the sidebar's order, kept with the layout
+    i32                sideview;   // SIDEVIEW_*: and what it is under, likewise
     i64                sideframe;  // the frame the sidebar last drew, to tell
                                    // when it shows again
+    u64                sideheld[SIDE_HELDMAX]; // its folder headings' keys, hashed,
+    i32                sideheldlen;            // in the order last drawn
+    // The sidebar's selection: sessions picked by Ctrl/Cmd- and
+    // Shift-clicks (GuiSession.picked), for what is done to them all
+    i32                pickn;      // how many, this frame (pickprune)
+    b32                picktrash;  // they are in the Trash (all or none are)
+    GuiSession        *pickanchor; // the row a Shift-click picks from
+    GuiSession        *picknope;   // a row clicked so that cannot be picked, while
+                                   // the pointer stays: its tip says why
+    GuiSession        *pickhit;    // a row clicked with Ctrl/Cmd or Shift this
+    b32                picktoggle; // frame, and which: resolved once the rows
+    b32                pickrange;  // are known (pickclick)
+    ImVec4             pickrect;   // the selection's bar, x0 y0 x1 y1, while shown
     GuiSession        *menusess;   // the session the context menu is for
     b32                dragcancel; // a session's drag ended by Escape: none
                                    // again until the button is up
@@ -1340,6 +1823,7 @@ struct Gui {
     char              *namebuf;    // the naming dialog's field
     i32                nameask;    // NAME_*
     GuiSession        *namesess;
+    Slice<GuiSession *> nameroots; // or, for a new group, these (the picks)
     Str                namegroup;  // NAME_GROUP: the group renamed
     b32                opennamer;  // open it next frame
     Slice<GuiSession *> delroots;  // to delete once confirmed, with their subagents
@@ -1356,6 +1840,7 @@ struct Gui {
     b32                openexport; // the Markdown export's options
     GuiSession        *exportsess;
     char              *modelbuf;   // the model picker's own name
+    RecentModels       recent;     // the models used last, by host (modelpick.cpp)
     u64                hostuids;
 
     // Hosts
@@ -1406,12 +1891,25 @@ struct Gui {
     char              *rempath;    // and its prospero, all New section's
     i32                addepkind;  // a new endpoint's kind, EP_*
     GuiHost           *newhost;    // the new session's host
+    Str                newgroup;   // and its group, from a "+" under one
+    b32                newingroup; // the dialog's: it goes in newgroup
     OutFile            out;        // the Output window's file
     PlanFile           plan;       // the Plan window's
+    PlanRead           planread;   // an ssh remote's plan, as edited
+    i64                planreads;  // its replies, for the checklist
+    b32                planreadhold; // the checklist's: it waits to ask
     Changes            changes;    // the Changes pane's
+    Perms              perms;      // the Permissions pane's
+    b32                permsshown; // and whether it drew this frame
     i32                helppage;   // the Help window's topic (HELP_*)
     DocView           *helpdoc;    // and its page, null until first shown
+    DocView           *diagdoc;    // Settings' diagnostics, null until shown
+    u64                diaghash;   // of the text it shows
+    DocView           *logdoc;     // the Log window's, null until shown
+    i64                logn;       // lines logged so far
+    i64                logshown;   // logn when logdoc was set
     DocView           *greeting;   // the Community Edition's, null until shown
+    DocView           *setupdoc;   // no endpoint yet: how to set one up, likewise
     i32                helpshown;  // the topic in helpdoc, plus one
     b32                helpnarrow; // its topics were a combo, not a list
     i64                helpframe;  // the frame they were last drawn in
@@ -1421,6 +1919,11 @@ struct Gui {
     u64                linkpress;  // the transcript's link pressed (hash), 0 if none
     i32                linkmsg;    // in this message
     Str                linkopened; // a web link followed under the checklist
+    u8                 linktipped[256]; // and the last link's tooltip
+    i32                linktippedlen;
+    i32                toolpathmsg; // RECT_TOOLPATH's row, under the checklist
+    LinkMenu           linkmenu;   // the text menu's file link, if any
+    CodeLinks          codelinks;  // inline code's files, found or not
     Images             img;        // screenshots
     b32                outopen;
     b32                outfocus;   // brought to the front next frame
@@ -1429,6 +1932,7 @@ struct Gui {
     f64                scrollto;   // -1 if none
     b32                dragging;
     i32                menumsg;    // the message the context menu is for
+    i32                menuoff;    //   and where in its text, else -1
     View              *copiedview; // a code block's Copy, clicked then
     i32                copiedmsg;
     i32                copiedblk;
@@ -1441,9 +1945,12 @@ struct Gui {
     b32                findfocus;  // focus its field next frame
     b32                findactive; // its field had the keyboard
     b32                findheld;   // the bar had the focus last frame
+    u8                 findshown[48];  // its count as drawn, for the checklist
+    i32                findshownlen;
     b32                askactive;  // a question form's field had it
     f32                qformdrawn; // the latest question form's height, drawn
     b32                findjump;   // scroll to the current hit
+    b32                findstill;  // searched again for another session: it stays put
     i32                findfrom;   // a first hit is from this message on
 
     // Dialogs and settings
@@ -1482,6 +1989,7 @@ struct Gui {
     Str                wtquote;    // and the draft it gets
     b32                openwt;
     Str                newrole;    // in this role, if any
+    b32                newroleset; // newrole picked, else the host's default
     PathComp           pc;         // newcwd's completion
     PalWin             palw;       // the Ctrl/Cmd+K palette
     i64                viewseq;    // sessions shown so far (GuiSession.viewseq)
@@ -1491,8 +1999,7 @@ struct Gui {
     GuiSession        *denysess;
     b32                denytimed;  // the ask has a deadline
     i64                denytouch;  // when ask.touch last went, epoch ms
-    i32                opendeny;   // 2 to keep planning
-    b32                denyplan;
+    i32                opendeny;   // to open "Deny with note"
     b32                openrewind; // the rewind confirmation, for
     GuiSession        *rewsess;
     Str                rewcall;    // a call's change and those after, or
@@ -1557,6 +2064,19 @@ struct Gui {
     // Compose box: the editor a draft is out in (one at a time), and
     // what the box's popups have open
     Str                editor;     // [ui] editor
+    Str                edjumpfmt;  // [ui] editor_line, Open in editor's template
+    Str                edremote;   // [ui] editor_remote, an ssh remote's file's template
+    Str                editorkept; // [ui] editor before OP_TERMEDITOR's
+    Str                editjump;   // Open in editor's latest command, for the
+    i64                editjumps;  //   checklist, and how many
+    u64                edfoundkey; // editorfound's last answer, by program
+    i64                edfoundat;  //   and PATH, when (µs, os_ticks), and the
+    Str                edfound;    //   path it found (in perm), null if none
+    u8                 fjumpwhy[160]; // why the Files toolbar's Open in editor
+    i32                fjumpwhylen;   //   is disabled, as last drawn
+    i32                fedithow;      // and how it would open the file (FE_*),
+    u8                 fedittip[256]; //   with its tooltip, for the drive
+    i32                fedittiplen;
     Str                fontsset;   // [ui] fonts, at startup
     Slice<FontFile>    sysfonts;   // found, merged before the next frame
     Str                terminal;   // [ui] terminal
@@ -1573,6 +2093,8 @@ struct Gui {
     GuiSession        *edsess;     // whose draft it edits, or null
     b32                edplan;     // its plan file instead (Edit plan)
     b32                edcfg;      // or the configuration file (Settings)
+    b32                edfar;      // the plan is an ssh remote's, which the
+                                   //   editor reaches itself
     Str                edreq;      // and that plan's ask, empty if none
     i64                planedits;  // plans edited, for the checklist
     Str                revealed;   // the file guishow showed last, for
@@ -1581,6 +2103,16 @@ struct Gui {
     // Desktop notifications ([ui] notify, toastpass)
     u32                notify;     // NOTIFY_*
     b32                nomentions; // [ui] mentions = false: '@' is plain text
+    // Holding the system awake while a session works ([ui] keep_awake,
+    // awakepass): the setting, whether it is held, and the latest reason
+    // the platform could not, said in the log
+    b32                keepawake;
+    b32                awake;
+    Str                awakewhy;
+    i32                axset;      // [ui] accessibility (AXSET_*)
+    b32                axlint;     // --a11y-lint: log what is unnamed
+    AxGui             *ax;         // accessibility (a11y_imgui.cpp), unless off
+    Preedit           *ime;        // an input method's composition (ime.cpp)
     i32                toastids;   // the last id given a root
     b32                toastprep;  // the platform made ready
     Str                toastwhy;   // the latest refusal, said in the log
@@ -1657,8 +2189,12 @@ struct Gui {
                                      //   the source's status, without its keys
     GuiSession        *pickmodel;  // /model's list is open for it
     GuiSession        *pickshell;  // /shell's list is open for it
-    i32                menuact;    // a context menu pick waiting for the box
+    GuiSession        *pickeffort; // /effort's list is open for it
+    i32                menuact;    // a context menu pick waiting for its field
+    u32                menuid;     // that field (fieldmenu)
     i32                menuwait;   // frames it has waited
+    i32                menusel[3]; // the field's selection as the menu opened:
+                                   //   start, end and cursor, or -1 for none
     i32                draftsout;  // drafts sent, not yet answered
 
     // Menu bar, toolbar and layout
@@ -1667,6 +2203,8 @@ struct Gui {
     b32                pauses;
     b32                panes[PANE_COUNT];  // shown, as the View menu says
     i64                panedrawn[PANE_COUNT];  // total.frames when last drawn
+    u32                paneunread; // panes marked changed (beginpane)
+                                   //   and not in front, as bits
     i32                inpane;     // PANE_*+1 while drawing it, else 0
     // A failed connect, deployment or update (hostfailed), told in a
     // toast in the pane it began from, or the other where that is not
@@ -1678,12 +2216,16 @@ struct Gui {
     TrashToast         trashtoast;
     i32                panefocus;  // PANE_*+1 to bring to the front, else 0
     i32                floatpane;  // PANE_*+1 to float or dock back (OP_FLOAT)
+    i32                dockpane;   // PANE_*+1 to dock beside dockwith (OP_DOCKWITH)
+    i32                dockwith;
     ImVec2             floatsize;  // its size floating, 0 wide to dock back
     ImGuiID            floatdock;  // the dock node it was in, to go back to
     b32                floating;   // floatdock is saved
+    b32                settingswide; // Settings to float wide if cramped (setpane)
     b32                openabout;
     f32                fontbase;   // [ui] font_size
     f32                zoom;       // the View menu's, for this run only
+    i64                zoomat;     // when it last changed, for its hint
     f32                zoomwheel;  // Ctrl+wheel notches short of a step
     b32                fontdirty;  // the size changed: fontsize next frame
     WinGeom            geom;       // the window's, as last placed
@@ -1693,13 +2235,15 @@ struct Gui {
     b32                firstrun;   // no layout file: Help floats in front
     b32                restored;   // read the layout file: the panes as they
                                    // first appear leave its tabs selected
-    b32                firstextras;  // and Settings and Hosts with it, till
+    b32                firstextras;  // and Settings with it, till
                                      // the main host's endpoints list a model
     b32                configured; // a model or remote host (cfgconfigured)
     i32                helpfocus;  // frames until Help is focused, on a first run
     ImGuiID            firstpane;  // the first run's floating dock node,
     ImVec2             firstspace; // centered in a dock space this size,
     Rect               firstbox;   // there, until moved
+    b32                helptabbar; // Help's tab bar always shown: in the first
+                                   // run's pane, till a drag of it ends
     DockLayout         layout;     // the layout picked, to apply (dock.cpp)
     b32                layoutpending;  // picked this frame
     b32                layoutnow;  // to apply this frame
@@ -1716,15 +2260,20 @@ struct Gui {
     b32                opendellayout;
     i32                dellayout;  // the layout to delete, +1
     b32                openmodal;
+    u32                homeless;     // panes with no home in the dock space yet
+                                     //   (Terminal, Files), given one as shown
     // The Terminal pane (term.cpp)
-    b32                termhome;     // it has no home in the dock space yet
     TermTab           *termspare;    // closed tabs, to reuse
     GuiSession        *termbarroot;  // whose tabs the bar showed last
     ImRect             termgrid;     // the front tab's grid, as last drawn
     u32                termserial;   // the last tab's serial
     b32                termfocus;    // focus the terminal when next drawn
+    b32                termnavgo;    // the same, once Enter or Space is up
     GuiSession        *termaddto;    // root wanting a new tab once sized
+    b32                termletgo;    // the grid lets go of the keyboard: an
+                                     //   editor's tab closed, back to Files
     i32                closeterms;   // busy tabs the quit dialog counted
+    i32                closejobs;    // sessions with jobs it counted
     i32                termscroll;   // [terminal] scrollback, for new tabs
     i32                termregions;  // tabs' blocks reserved, for the drive
     b32                termwaitshown; // the front tab showed Reconnecting, for the drive
@@ -1746,14 +2295,59 @@ struct Gui {
     i32                termforcecols;  // the checklist's grid size, past
     i32                termforcerows;  // its pane's, else 0
     i32                termverts;    // its window's vertices, as last drawn
+    // The Files pane (files.cpp)
+    FileTab           *filespare;    // closed tabs, to reuse
+    GuiSession        *filebarroot;  // whose tabs the bar showed last
+    u32                fileserial;   // the last tab's serial
+    b32                filewrap;     // new tabs wrap: the last choice made
+    FileKeeps          fkeep;        // tabs kept in the layout file, until
+                                     // their roots are found (filesrestore)
+    FileAsk            fask;         // Open file's modal
+    FileFetch          ffetch;       // a file on another host, coming
+    DocLines           flines;       // the text view's state, as drawn
+    FileShown          fshown;       // and where, for the checklist
+    FileFindBar        ffind;        // its find bar
+    FileTab           *fshowing;     // the tab drawn last
+    u32                fshowingserial; // its serial then
+    i32                fshowingmode; // and its mode
+    FileBody          *fshowingbody; // and its body
+    u8                 fnotes[256];  // the notes it showed, for the checklist
+    i32                fnoteslen;
+    u32                fnotesserial; // the tab they were for, 0 if none
+    i32                fnotesstate;  // its state then (FTAB_*)
+    FileBody          *fnotesbody;   // and its body
+    i32                fmarktop;     // a top line the checklist remembered
+    b32                filesdrawn;   // the pane was drawn this frame
+    ImGuiWindow       *fileswindow;  // its window, as last drawn, else null
+    b32                closekey;     // macOS's Window → Close (Cmd+W), for menukeys
+    i64                fileloads;    // files read, once each as made a body,
+                                     // for the checklist
+    FsPool            *fs;           // this computer's file workers (guifs)
+    Arena              fsmem;        // their scratch, apart from the frame's
+    b32                fsclosing;    // their jobs ended (fsquit): no answers
+    b32                fileswin;     // the window had the focus, as last drawn
+    b32                filesfocus;   // and the pane
+    b32                fimgshown;    // an image tab drew its image
+    ImVec2             fimgsize;     // at this size
+    ImVec2             fimgroom;     // in a child this big
 
     // Files and log
     Str                statedir;
     Str                opensid;    // --session SID: shown once listed
+    Builtin           *bl;         // the built-in model (builtin.cpp)
     Str                inipath;
     Saver             *saver;      // writes inipath, or null: written here
     iz                 logfd;
     Slice<Str>         logs;
+
+    // Memory report (memreport.cpp)
+    iz                 memlogfd;   // PROSPERO_MEMLOG's file, or -1
+    i64                memlogat;   // its next line is due, os_ticks
+    ImHeap             imheap;
+    Arena              memmem;     // the Metrics pane's report, made anew
+    byte              *membase;    // each second
+    MemReport          memsnap;
+    i64                memsnapat;  // the snapshot it goes with
 
     // Measurement
     i64                quitat;     // µs, 0 if none
@@ -1816,6 +2410,7 @@ struct Gui {
     i32                infoagents;   // of them AGENTS.md
     i32                infomems;     // memories the info listed
     b32                infowork;     // the info had the work's rows
+    b32                infocmds;     // its Commands row named nap and lister
     i32                bgbadge;      // the session shown was badged background
     b32                outshown;     // the Output window showed text
     i32                thumbsdrawn;  // thumbnails drawn with their image
@@ -1831,10 +2426,19 @@ struct Gui {
     b32                workedshown;  // a turn's work, in its last message's header
     i32                railfold;     // the message the fold rail last folded, plus one
     b32                railseen;     //   its header drawn in view this frame
-    i32                gaugeshown;   // the gauge drew: 1, 2 if amber
+    i32                tailsdrawn;   // messages' tails the transcript drew
+    f32                tailh;        //   the latest one's window, as drawn
+    View              *flashview;    // the view of the message last folded or
+    i32                flashmsg;     //   opened by hand, plus one, outlined a
+    i64                flashms;      //   moment from then, folded (foldflash)
+    f32                flashy0;      //   where its header was to stay
+    f32                flashy;       //   and where it was drawn last
+    i32                gaugeshown;   // the gauge drew: 1, 2 if amber, 3 a count
+                                     // alone (no window known)
     i32                drivecodemsg; // the code block selectcode chose, or
     i32                drivecodeblk; //   -1 for any
-    Anchor             driveanchor;  // the top edge before a resize
+    Anchor             driveanchor;  // the top edge before a resize or zoom
+    f32                drivesize;    //   at this text size (zoom)
     i32                drivefound;   // the find hit first current
     b32                shotshown;    // the Screenshot window drew its image
     ImVec2             shotsize;     // at this size
@@ -1854,6 +2458,9 @@ struct Gui {
     b32                held;         // a wake came during the hold
     Str                cfgsnap;      // the config file before an edit
     GuiSession        *drivesess;    // the session OP_MARKSESS remembered
+    NavSpot            navmark;      // the transcript's place CHK_NAVPLACE remembered
+    i32                navmarkback;  // and Back's and Forward's reach CHK_NAVDEPTH did
+    i32                navmarkfwd;
     b32                modelsshown;  // /model's list drew
     i32                picksframe;   // the new session's model list drew then
     Str                pickwant;     // its first pick other than the default
@@ -1861,12 +2468,18 @@ struct Gui {
     Str                picked;       // what Create sent, "ENDPOINT/MODEL"
     i64                tailseen;     // tool.out records for running rows
     b32                drive;
+    b32                instep;       // a step runs: frames it draws step none
     i32                drivepc;
     i64                driveat;
     i32                drivechecks;
     i32                drivefails;
+    i32                driverounds;  // --rounds: OP_REPEAT's count
+    i32                driveround;   // OP_REPEAT's passes so far
     i64                driveframes;  // total.frames when a wait began
     f32                splitx;       // dock splitter before the drag
+    i32                pressop[8];   // T_PRESSED moves until OP_UP,
+    ImVec2             pressat[8];   // and their items' places at OP_DOWN
+    i32                npress;
     Rect               rects[RECT_COUNT];
     Named              named[NAMED_MAX];
     i32                nnamed;
@@ -1891,21 +2504,28 @@ struct Gui {
     i32                nops;
     b32                minclose;     // ask to close once minimized
     Counts             markcounts;   // totals at the last OP_MARK
+    i64                markdue[DUE_COUNT];    // deadline wakes since, by source
+    i64                markbusy[BUSY_COUNT];  // frames since, by busy reason
     i64                markat;
     i32                reveal;       // RECT_* the settings scroll to, or -1
     Str                showpage;     // the settings page the list scrolls to
     Str                longval;      // the long setting before its edit
     WinGeom            geommark;     // the window's, as OP_GEOMMARK found it
     b32                slashshown;   // the slash popup drew
+    // Esc, which closes what is open before it stops a turn (escapecancel)
+    GuiSession        *eschint;      // Esc left this session's box mid-turn,
+    i64                eschintat;    // then: "Esc again stops" a while
+    b32                eschintshown; // and that toast drew
     b32                mentionshown; // the '@' popup drew
     i32                mentionrows;  // and how many rows it listed
     i32                mentionkind;  // MENTION_*: where its candidates came
                                      //   from (the enum is not defined yet)
     b32                mentiontrunc; // its list was capped
     b32                mentiontag;   // its pick was drawn marked attached
-    b32                mentionhold;  // the '@' index's walk is held, so the
-                                     //   picker lists a folder (OP_MENTIONHOLD)
-    b32                cmenushown;   // the compose box's context menu drew
+    b32                mentionhold;  // the '@' index's walk is held, not put,
+                                     //   so the picker lists a folder
+                                     //   (OP_MENTIONHOLD)
+    b32                cmenushown;   // a field's context menu drew (fieldmenu)
     u32                cmenustate;   // and what it enabled: 1 undo, 2 redo,
                                      // 4 cut and copy, 8 paste, 16 editor
     i32                histshown;    // the box showed history entry N/M
@@ -1919,17 +2539,44 @@ struct Gui {
     i32                attshown;     // attached images drawn above it
     i32                attready;     // of them with their thumbnail
     i64                drops;        // files dropped on the window
+    b32                wakelater;    // a wake came inside a frame (guilater)
+    Slice<GuiLater>    later;        // and what else did, to replay after it
+    Region            *dropr;        // those dropped at a point, until the
+    Arena              dropa;        // next frame routes them (DROP_QUEUE)
+    DropAt            *drophead;
+    DropAt            *droptail;
+    DragOver           drag;         // files dragged over the window
+    f32                drivedragfx;  // OP_DRAG's answer: 1 taken, 0
+                                     // refused, -1 the platform says nothing
     u64                attask;       // the attach dialog's latest ask
     GuiSession        *attsess;      // and for which session
     b32                attpend;      // while that dialog is open
     Str                clipkept;     // the clipboard's text, for the
                                      // checklist's paste to restore
     Str                clippng;      // and the image it put there
+    i32                clipowned;    // copies that reached the checklist's
+    i32                clipshared;   // own pasteboard alone, or with the
+                                     // real one's changing too (clipownafter)
     b32                promptfocus;  // activate the box when next drawn
     i32                promptend;    // 1: with the caret at the draft's end,
                                      // 2: the box is active to put it there
     b32                promptactive; // the box was active when last drawn
+
+    Nav                nav;          // back and forward through jumps (navgui.cpp)
+    i32                navpane;      // the pane last focused (navtrack)
+    NavTo              navto;        // a transcript place to go back to
+    f32                navhelpy;     // and Help's scroll, while navhelp
+    b32                navhelp;
+    b32                newmine;      // newid is a session the user asked for
 };
+
+// Back and forward through jumps (navgui.cpp)
+static void     navjump(Gui *);
+static void     memgauges(Gui *, Str *, i64 *);
+static void     navtrack(Gui *);
+static b32      navgo(Gui *, i32);
+static NavSpot *navwhereto(Gui *, i32);
+static Str      navname(Gui *, Arena *, NavSpot *);
 
 // Log to standard error, the log file, and the Log window, which then
 // needs a frame to show it.
@@ -1958,6 +2605,7 @@ static void guilog(Gui *g, Str msg)
         g->logs.len--;
     }
     g->logs = push(&g->perm, g->logs, msg);
+    g->logn++;
 }
 
 static void fakecmd(Gui *g, u32 type, Str payload)
@@ -1999,6 +2647,49 @@ static GuiSession *findlocal(Gui *g, Str sid)
         }
     }
     return 0;
+}
+
+// A session's entry in seenacts, made if make, else null if none. Its
+// key is its sid, and a remote's host's name after a ':' (a sid has no
+// ':'), cut at 256 bytes; a local host's name is a pid, a run's, so a
+// session moved to the background keeps its entry. Built on the stack:
+// callers hold copies of the frame.
+static i64 *seenslot(Gui *g, GuiSession *s, b32 make)
+{
+    if (s->seen) {
+        return s->seen;
+    }
+    u8 buf[256];
+    iz n = 0;
+    for (iz i = 0; i<s->sid.len && n<countof(buf); i++) {
+        buf[n++] = s->sid[i];
+    }
+    if (s->host->kind==GH_REMOTE && n<countof(buf)) {
+        buf[n++] = ':';
+        for (iz i = 0; i<s->host->name.len && n<countof(buf); i++) {
+            buf[n++] = s->host->name[i];
+        }
+    }
+    Str  key = {buf, n};
+    i64 *p   = upsert(&g->seenacts, key, (Arena *)0);
+    if (!p && make) {
+        p = upsert(&g->seenacts, clone(&g->perm, key), &g->perm);
+    }
+    s->seen = p;
+    return p;
+}
+
+// A root first known here, with no entry kept: as it is now is read.
+static void seenbase(Gui *g, GuiSession *s)
+{
+    if (s->parent.len || !s->lastact) {
+        return;  // a subagent, never unread, or no activity known yet
+    }
+    i64 *seen = seenslot(g, s, 1);
+    if (!*seen) {
+        *seen        = s->lastact;
+        g->sidedirty = 1;
+    }
 }
 
 static GuiSession *addsess(Gui *g, GuiHost *h, Str sid)
@@ -2043,7 +2734,7 @@ static View *sessview(Gui *g, GuiSession *s)
 }
 
 // The session shown, or none.
-static void draftsend(Gui *, GuiSession *);
+static void draftsend(Gui *, GuiSession *, b32 typing = 0);
 
 static void setcur(Gui *g, GuiSession *s)
 {
@@ -2074,6 +2765,18 @@ static void request(Gui *g, i64 id, i32 cmd, GuiSession *s, GuiHost *h)
     slot->cmd = cmd;
     slot->s   = s;
     slot->h   = h;
+}
+
+// Whether a command still awaits its reply. Not once its slot is taken
+// by a newer one, nor once reissue gave up on it, so never for good.
+static b32 awaiting(Gui *g, i64 id)
+{
+    for (i32 i = 0; id && i < REQ_MAX; i++) {
+        if (g->reqs[i].id == id) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static Request takereq(Gui *g, i64 id)
@@ -2131,6 +2834,12 @@ static void cmdfail(Gui *g, GuiHost *h, Arena scratch, i64 id, Str err)
 static void cmdsend(Gui *g, EvOut *w, Arena scratch)
 {
     Str      line  = evend(w);
+    byte    *past  = (byte *)(line.data + line.len);
+    if (past>scratch.beg && past<=scratch.end) {
+        // The copy was taken before evend, which may have grown the
+        // buffer in place into it
+        scratch.beg = past;
+    }
     GuiHost *h     = g->cmdhost;
     b32      quiet = g->cmdquiet;
     g->cmdquiet = 0;
@@ -2270,6 +2979,7 @@ static Slice<GuiRole> replyroles(Arena *a, Json *j)
         for (Json *t = jsonget(k, "tools")->child; t; t = t->next) {
             print(&b, b.len ? Str(", ") : Str(""));
             print(&b, jsonstr(t));
+            role.plans |= jsonstr(t) == "exit_plan_mode";
         }
         role.tools = finish(&b);
         if (role.name.len) {
@@ -2277,6 +2987,32 @@ static Slice<GuiRole> replyroles(Arena *a, Json *j)
         }
     }
     return r;
+}
+
+// The default role in a config.get reply, trimmed, null if none.
+static Str replyrole(Json *j)
+{
+    for (Json *s = jsonget(j, "settings")->child; s; s = s->next) {
+        if (!jsonstr(jsonget(s, "kind")).len && jsonstr(jsonget(s, "key"))=="role") {
+            return trim(jsonstr(jsonget(s, "value")));
+        }
+    }
+    return {};
+}
+
+// The role a new session on h starts in unless another is picked: its
+// configuration's default role where h offers it, else none.
+static Str defaultrole(Gui *g, Arena *a, GuiHost *h)
+{
+    b32            main  = h == g->main;
+    Str            want  = main ? replyrole(g->cfg) : h->roledflt;
+    Slice<GuiRole> roles = main ? replyroles(a, g->cfg) : h->roles;
+    for (iz i = 0; want.len && i < roles.len; i++) {
+        if (roles[i].name == want) {
+            return want;
+        }
+    }
+    return {};
 }
 
 // Whether a [model] section's name in a config.get reply is a model's
@@ -2370,9 +3106,13 @@ static void onhostmodels(Gui *g, GuiHost *h, Arena scratch, Json *j, b32 ok, Str
         h->roles = {};
         for (iz i = 0; i < roles.len; i++) {
             GuiRole c = {clone(&g->perm, roles[i].name), clone(&g->perm, roles[i].desc),
-                         clone(&g->perm, roles[i].tools)};
+                         clone(&g->perm, roles[i].tools), roles[i].plans};
             h->roles = push(&g->perm, h->roles, c);
         }
+    }
+    Str role = ok ? replyrole(j) : Str{};
+    if (role != h->roledflt) {
+        h->roledflt = clone(&g->perm, role);
     }
     Slice<GuiModel> confs = ok ? replyconfs(&scratch, j) : Slice<GuiModel>{};
     same = confs.len == h->confs.len;
@@ -2763,8 +3503,13 @@ static Str mcpstatus(Gui *g, Arena *a, Str name, u32 *dot)
     } else if (state == "failed") {
         print(&b, "failed");
         *dot = g->pal->bad;
+    } else if (jsonint(jsonget(m, "lazy"), 0)) {
+        print(&b, "not running: lazy, it starts once an agent opens it");
     } else {
         print(&b, "not running: it starts for a session that uses it");
+    }
+    if (m && jsonint(jsonget(m, "lazy"), 0) && state=="ready") {
+        print(&b, "; lazy, opened by an agent");
     }
     if (m && http && state!="auth" && !confirm) {
         print(&b, jsonint(jsonget(m, "signedin"), 0) ? Str("; signed in")
@@ -2836,7 +3581,13 @@ static void mcpsay(Gui *g, Str name, Str msg, b32 bad)
     g->mcpmsg    = clone(&g->perm, msg);
     g->mcpmsgfor = clone(&g->perm, name);
     g->mcpbad    = bad;
-    Str line = concat(&g->frame, concat(&g->frame, name, ": "), msg);
+    // In perm: a caller (drawmcptools) may be drawing from a copy of
+    // the frame, which a line at its base would write over
+    Buf b(&g->perm, name.len + 2 + msg.len);
+    print(&b, name);
+    print(&b, ": ");
+    print(&b, msg);
+    Str line = finish(&b);
     guilog(g, line);
     cfgsay(g, line, !bad);
 }
@@ -2863,12 +3614,12 @@ static void mcpsigned(Gui *g, Str msg, b32 bad)
     g->mcplistat = 0;  // listed again at once
 }
 
-static void mcpbrowse(Gui *g, Str url)
+static void mcpbrowse(Gui *g, Arena scratch, Str url)
 {
     if (g->mcpbrowser) {
         os_httpfree(g->os, g->mcpbrowser);
     }
-    Arena   a = g->frame;
+    Arena   a = scratch;
     HttpReq r = {};
     r.method    = "GET";
     r.url       = url;
@@ -2962,7 +3713,7 @@ static void mcpsignin(Gui *g, Str name)
 
 // A device flow's code came (endpoint.auth): shown with GitHub's page,
 // which the browser opens, while mcp.code waits for it to be entered.
-static void ondevicecode(Gui *g, Str url, Str code)
+static void ondevicecode(Gui *g, Arena scratch, Str url, Str code)
 {
     g->mcpcode    = clone(&g->perm, code);
     g->mcpcodeurl = clone(&g->perm, url);
@@ -2977,14 +3728,15 @@ static void ondevicecode(Gui *g, Str url, Str code)
     cmdsend(g, &w, a);
     if (g->drive && !g->realreveal) {
         // The checklist's stand-in enters it
-        mcpbrowse(g, concat(&g->frame, concat(&g->frame, url, "?user_code="), code));
-    } else if (!os_guiopenurl(g->os, g->frame, url)) {
-        mcpsay(g, g->mcpname, concat(&g->frame, "Visit ", url), 0);
+        Str to = concat(&scratch, concat(&scratch, url, "?user_code="), code);
+        mcpbrowse(g, scratch, to);
+    } else if (!os_guiopenurl(g->os, scratch, url)) {
+        mcpsay(g, g->mcpname, concat(&scratch, "Visit ", url), 0);
     }
 }
 
 // mcp.auth's reply: the browser sent to sign in.
-static void onmcpauth(Gui *g, Json *j, b32 ok, Str err)
+static void onmcpauth(Gui *g, Arena scratch, Json *j, b32 ok, Str err)
 {
     Str url  = jsonstr(jsonget(j, "url"));
     Str code = jsonstr(jsonget(j, "code"));
@@ -2992,14 +3744,14 @@ static void onmcpauth(Gui *g, Json *j, b32 ok, Str err)
         mcpsigned(g, err.len ? err : Str("the engine gave no page to sign in at"), 1);
         return;
     } else if (code.len) {
-        ondevicecode(g, url, code);
+        ondevicecode(g, scratch, url, code);
         return;
     }
     g->mcpcmd = 0;
     mcpsay(g, g->mcpname, "Sign in in the browser, which then comes back here", 0);
     if (g->drive && !g->realreveal) {
-        mcpbrowse(g, url);
-    } else if (!os_guiopenurl(g->os, g->frame, url)) {
+        mcpbrowse(g, scratch, url);
+    } else if (!os_guiopenurl(g->os, scratch, url)) {
         mcpsigned(g, concat(&g->frame, "the browser could not be opened: visit ", url), 1);
     }
 }
@@ -3054,7 +3806,7 @@ static void mcpbrowsed(Gui *g, Record r)
         g->mcpnext = status/100==3 && to.len ? clone(&g->perm, to) : Str{};
     } else if (r.type == HTTP_DONE) {
         if (g->mcpnext.len) {
-            mcpbrowse(g, g->mcpnext);
+            mcpbrowse(g, g->frame, g->mcpnext);
         } else if (g->mcpbrowser) {
             os_httpfree(g->os, g->mcpbrowser);
             g->mcpbrowser = 0;
@@ -3098,6 +3850,8 @@ static void onhostlist(Gui *g, GuiHost *h, Arena scratch, Json *j, b32 ok)
         putbyte(&sig, 0);
         print(&sig, jsonstr(jsonget(e, "url")));
         putbyte(&sig, 0);
+        print(&sig, jsonstr(jsonget(e, "kind")));
+        putbyte(&sig, 0);
         print(&sig, jsonint(jsonget(e, "ok"), 0));
         print(&sig, jsonstr(jsonget(e, "err")));
         print(&sig, jsonint(jsonget(e, "signedin"), 0));
@@ -3124,6 +3878,7 @@ static void onhostlist(Gui *g, GuiHost *h, Arena scratch, Json *j, b32 ok)
         GuiEndpoint ep = {};
         ep.name = clone(a, jsonstr(jsonget(e, "name")));
         ep.url  = clone(a, jsonstr(jsonget(e, "url")));
+        ep.kind = clone(a, jsonstr(jsonget(e, "kind")));
         ep.ok   = jsonint(jsonget(e, "ok"), 0) != 0;
         ep.err  = clone(a, jsonstr(jsonget(e, "err")));
         ep.signedin = jsonint(jsonget(e, "signedin"), 0) != 0;
@@ -3144,16 +3899,8 @@ static void onhostlist(Gui *g, GuiHost *h, Arena scratch, Json *j, b32 ok)
     scheddirty(&g->sched);
 }
 
-// A model to pick for a new session, or to switch a session to.
-struct ModelPick {
-    Str endpoint;  // an endpoint's name, or the default's (maybe a URL)
-    Str model;
-    Str label;     // as shown: ENDPOINT/MODEL
-    Str err;       // an endpoint that failed: a row of its own, disabled
-    b32 dflt;      // the defaults, which go first
-};
-
-// Whether picks begin with the defaults, as endpoint and model.
+// Whether picks (ModelPick, modelpick.cpp) begin with the defaults, as
+// endpoint and model.
 static b32 isdefault(Slice<ModelPick> picks, Str endpoint, Str model)
 {
     return picks.len && picks[0].dflt && picks[0].endpoint==endpoint &&
@@ -3258,8 +4005,8 @@ static ModelPick modeltyped(GuiHost *h, Str text)
 }
 
 // The main host's first listing, on a first run that showed Settings
-// and Hosts because nothing was configured: a default model, as the
-// endpoints listed one, is enough to start with, so they close again.
+// because nothing was configured: a default model, as the endpoints
+// listed one, is enough to start with, so it closes again.
 static void firstlisted(Gui *g, GuiHost *h)
 {
     if (!g->firstextras) {
@@ -3269,7 +4016,6 @@ static void firstlisted(Gui *g, GuiHost *h)
     if (h->modeldflt.len) {
         g->configured           = 1;
         g->panes[PANE_SETTINGS] = 0;
-        g->panes[PANE_HOSTS]    = 0;
     }
 }
 
@@ -3309,8 +4055,9 @@ static void guiconfigset(Gui *g, Str kind, Str name, Str key, Str value)
 
 // An endpoint's kind was just set to kind: its url follows, to the new
 // kind's own service (epkindurl), when it is unset, still another
-// kind's own, or the placeholder a new section gets (cfgseed's). A url
-// the user wrote stays.
+// kind's own, or the placeholder a new section gets (cfgseed's), and
+// such a url goes for the built-in model, which has none. A url the
+// user wrote stays.
 static void epurlfollow(Gui *g, Str name, Str kind)
 {
     Str to  = epkindurl(epkindof(kind));
@@ -3325,7 +4072,9 @@ static void epurlfollow(Gui *g, Str name, Str kind)
     for (i32 k = 0; k < (i32)countof(epkinds); k++) {
         stock |= cur.len && cur==epkindurl(k);
     }
-    if (to.len && stock && cur!=to) {
+    if (epkindof(kind)==EP_BUILTIN && cur.len && stock) {
+        guiconfigset(g, "endpoint", name, "url", {});  // it has none
+    } else if (to.len && stock && cur!=to) {
         guiconfigset(g, "endpoint", name, "url", to);
     }
 }
@@ -3388,6 +4137,12 @@ static void guiopen(Gui *g, GuiSession *s)
 // Show a session, opening it here first if needed.
 static void guiselect(Gui *g, GuiSession *s)
 {
+    if (s->gone) {
+        // Deleted, as a message's sender may be: nothing to open, and a
+        // view made now would never be let go (#124)
+        g->lasterr = Str("the session was deleted");
+        return;
+    }
     if (!s->view && g->enginekind!=ENGINE_FAKE) {
         guiopen(g, s);
     }
@@ -3436,6 +4191,8 @@ static void planpart(Gui *g)
     putstr(&w.json, "plan.md");  // in the session's directory
     putkey(&w.json, "off");
     putint(&w.json, f->off);
+    putkey(&w.json, "max");
+    putint(&w.json, PLAN_MAX - f->off);
     f->id = g->nextid;
     cmdsend(g, &w, a);
 }
@@ -3467,6 +4224,7 @@ static void guiplan(Gui *g)
     f->off  = 0;
     f->err  = {};
     f->have = 0;
+    f->cut  = 0;
     planpart(g);
 }
 
@@ -3496,8 +4254,8 @@ static void showfile(Gui *g, GuiSession *s, Str path)
     scheddirty(&g->sched);
 }
 
-// A part of the plan arrived, and then the next, if more, as long as
-// the plan is no longer than the engine takes (PLAN_MAX).
+// A part of the plan arrived, and then the next, if more, up to what
+// the engine puts to the user (PLAN_MAX): past it, the start shows.
 static void onplanfile(Gui *g, Json *j, b32 ok, Str err)
 {
     PlanFile *f = &g->plan;
@@ -3507,20 +4265,152 @@ static void onplanfile(Gui *g, Json *j, b32 ok, Str err)
         f->err = err=="no such file" ? Str{} : clone(&f->mem, err);
         return;
     }
-    Str text = jsonstr(jsonget(j, "text"));
-    if (f->text.len+text.len > (iz)64<<10) {
-        f->err = "too long to show";
-        return;
-    }
-    print(&f->text, text);
-    f->off = jsonint(jsonget(j, "off"), f->off);
-    if (jsonint(jsonget(j, "more"), 0) && f->s) {
+    print(&f->text, jsonstr(jsonget(j, "text")));
+    f->off   = jsonint(jsonget(j, "off"), f->off);
+    b32 more = jsonint(jsonget(j, "more"), 0) != 0;
+    if (more && f->s && f->off<PLAN_MAX) {
         planpart(g);
     } else {
+        f->cut  = more && f->off>=PLAN_MAX;
         f->have = 1;
         f->got++;
     }
     scheddirty(&g->sched);
+}
+
+static i32  planask(View *);
+static void planreadgo(Gui *);
+static void setnote(Gui *, GuiSession *, Str, b32, b32);
+
+// Ask for the next part of the plan read again (PlanRead), unless the
+// checklist holds it.
+static void planreadpart(Gui *g)
+{
+    PlanRead *r = &g->planread;
+    if (g->planreadhold) {
+        r->again = 1;
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256);
+    EvOut w = cmdopen(g, &b, CMD_FILE, r->s);
+    putkey(&w.json, "path");
+    putstr(&w.json, "plan.md");  // in the session's directory
+    putkey(&w.json, "off");
+    putint(&w.json, r->off);
+    r->id    = g->nextid;
+    r->again = 0;
+    cmdsend(g, &w, a);
+}
+
+// Read session s's plan file again, from its start, through its engine
+// on an ssh remote, for its ask req, else for the plan's ask waiting:
+// with none, only the Plan window fetches it again.
+static void planreadstart(Gui *g, GuiSession *s, Str req)
+{
+    PlanRead *r = &g->planread;
+    View     *v = s ? s->view : 0;
+    i32       i = !v ? -1 : req.len ? findask(v, req) : planask(v);
+    if (i < 0) {
+        if (v) v->planver++;
+        return;
+    }
+    if (!r->base) {
+        r->mem  = newarena(os_reserve(g->os, (iz)1<<20));
+        r->base = r->mem.beg;
+    }
+    r->mem.beg = r->base;
+    r->s     = s;
+    r->req   = clone(&r->mem, v->msgs[i].tool->req);
+    r->text  = Buf(&r->mem, (iz)64<<10);
+    r->off   = 0;
+    r->id    = 0;
+    r->again = 1;  // asked now, or once its host is up (planreadgo)
+    planreadgo(g);
+}
+
+// Each frame: the plan's read asked for (again) once its host is up, and
+// started over if its host went with it in flight.
+static void planreadgo(Gui *g)
+{
+    PlanRead *r = &g->planread;
+    if (!r->s) {
+        return;
+    }
+    b32 live = hostlive(g, r->s);
+    if (r->id && !live) {
+        r->id       = 0;  // a reply to it, if any, matches nothing
+        r->again    = 1;
+        r->off      = 0;
+        r->text.len = 0;
+    } else if (r->again && !r->id && live) {
+        planreadpart(g);
+    }
+}
+
+// The plan read again is in, or is not: its ask shows it, empty if it is
+// gone or too long (so Approve refuses it, as for a plan here), and
+// Approve goes.
+static void planreaddone(Gui *g, Str text, b32 put)
+{
+    PlanRead   *r = &g->planread;
+    GuiSession *s = r->s;
+    View       *v = s->view;
+    r->s  = 0;
+    r->id = 0;
+    if (!v) {
+        return;
+    }
+    i32 i = findask(v, r->req);
+    if (put && i >= 0) {
+        settext(v, &v->msgs[i], trimright(text), 1);
+        g->planedits++;
+    }
+    v->planver++;
+    scheddirty(&g->sched);
+}
+
+// A part of the plan read again (planreadpart) arrived.
+static void onplanread(Gui *g, Arena scratch, Json *j, b32 ok, Str err)
+{
+    PlanRead   *r = &g->planread;
+    GuiSession *s = r->s;
+    r->id = 0;
+    g->planreads++;
+    if (!s) {
+        return;
+    } else if (!ok && !hostlive(g, s)) {
+        r->again    = 1;  // its host went: asked again once it is back
+        r->off      = 0;
+        r->text.len = 0;
+        return;
+    } else if (!ok && (err=="no such file" || startswith(err, "cannot read the file"))) {
+        planreaddone(g, {}, 1);
+        return;
+    } else if (!ok) {
+        Arena a = scratch;
+        Buf   b(&a, 256 + err.len);
+        print(&b, "cannot read the plan from ");
+        print(&b, s->host->name);
+        print(&b, " again (");
+        print(&b, err);
+        print(&b, "): it shows as it was, and Approve takes the file as it is then");
+        setnote(g, s, finish(&b), 1, 0);
+        planreaddone(g, {}, 0);
+        return;
+    }
+    Str text = jsonstr(jsonget(j, "text"));
+    if (r->text.len+text.len > (iz)64<<10) {
+        planreaddone(g, {}, 1);  // too long to put to the user
+        return;
+    }
+    print(&r->text, text);
+    r->off = jsonint(jsonget(j, "off"), r->off);
+    if (jsonint(jsonget(j, "more"), 0)) {
+        planreadpart(g);
+    } else {
+        planreaddone(g, Str{r->text.data, r->text.len}, 1);
+    }
 }
 
 // A part of the Output window's file arrived. The window keeps 64 MiB at
@@ -3608,6 +4498,26 @@ static void killtex(Gui *g, GuiTex *t)
     }
 }
 
+// A texture of a whole image, shrunk to fit one if it is too big for
+// one, in scratch. Null if there is no memory for it.
+static GuiTex *bigtex(Gui *g, Arena scratch, Image *p)
+{
+    i32  w  = p->width;
+    i32  h  = p->height;
+    u8  *px = p->rgba;
+    if (w>IMG_TEXMAX || h>IMG_TEXMAX) {
+        f32 s  = (f32)IMG_TEXMAX / (f32)(w>h ? w : h);
+        i32 tw = (i32)((f32)w*s);
+        i32 th = (i32)((f32)h*s);
+        tw = tw<1 ? 1 : tw;
+        th = th<1 ? 1 : th;
+        px = shrink(&scratch, px, w, h, tw, th);
+        w  = tw;
+        h  = th;
+    }
+    return newtex(g, px, w, h);
+}
+
 // Between frames: release the textures the renderer has destroyed.
 static void imgreap(Gui *g)
 {
@@ -3637,6 +4547,8 @@ static void imgrequest(Gui *g)
     putint(&w.json, f->off);
     putkey(&w.json, "encoding");
     putstr(&w.json, "base64");
+    putkey(&w.json, "max");
+    putint(&w.json, FILES_PART);  // under a far host's reserve for replies
     f->id = g->nextid;
     cmdsend(g, &w, a);
 }
@@ -3741,22 +4653,7 @@ static void imgdone(Gui *g, Image *p, Str err)
             v->state = IMG_FAILED;
             imgset(&v->err, err);
         } else {
-            // Too big for a texture: shrunk to fit one
-            i32   w  = p->width;
-            i32   h  = p->height;
-            u8   *px = p->rgba;
-            if (w>IMG_TEXMAX || h>IMG_TEXMAX) {
-                f32   s = (f32)IMG_TEXMAX / (f32)(w>h ? w : h);
-                i32   tw = (i32)((f32)w*s);
-                i32   th = (i32)((f32)h*s);
-                Arena a  = f->mem;
-                tw = tw<1 ? 1 : tw;
-                th = th<1 ? 1 : th;
-                px = shrink(&a, px, w, h, tw, th);
-                w  = tw;
-                h  = th;
-            }
-            v->tex   = newtex(g, px, w, h);
+            v->tex   = bigtex(g, f->mem, p);
             v->state = v->tex ? IMG_READY : IMG_FAILED;
             imgset(&v->err, v->tex ? Str{} : Str("out of memory"));
         }
@@ -3933,7 +4830,8 @@ static void imgdrop(Gui *g, GuiSession *s)
 // role, whose own may differ, the defaults the host's endpoints listed
 // go along, which the engine would pick alike, given those listings.
 static void guinew(Gui *g, GuiHost *h, Str cwd, Str endpoint, Str model, Str role = {},
-                   b32 plan = 0, b32 nofolder = 0, b32 wt = 0, Str wtname = {})
+                   b32 plan = 0, b32 nofolder = 0, b32 wt = 0, Str wtname = {},
+                   Str group = {})
 {
     if (!endpoint.len && !model.len && !role.len && h->listgot) {
         endpoint = h->epdflt;
@@ -3970,10 +4868,19 @@ static void guinew(Gui *g, GuiHost *h, Str cwd, Str endpoint, Str model, Str rol
         if (wtname.len) putstrkey(&w.json, "name", wtname);
         putend(&w.json);
     }
+    if (group.len && hostcap(h, "new.group")) {
+        putstrkey(&w.json, "group", group);
+    }
+    for (i32 i = 0; group.len && i<REQ_MAX; i++) {
+        if (g->reqs[i].id == g->nextid) {
+            g->reqs[i].group = clone(&g->perm, group);  // for its reply
+        }
+    }
     putkey(&w.json, "attended");
     putint(&w.json, 1);
     g->newid  = g->nextid;
     g->newerr = {};
+    g->newmine = 1;  // unless the caller says otherwise
     cmdsend(g, &w, a);
 }
 
@@ -4034,6 +4941,37 @@ static void guiskill(Gui *g, GuiSession *s, Str skill, Str args, Str text)
     cmdsend(g, &w, a);
 }
 
+static void setnote(Gui *, GuiSession *, Str, b32, b32);
+
+// Invoke a skill (guiskill), one that another computer shares fetched
+// first where the session's engine can (skill.fetch): the prompt goes
+// once its copy is current (onskillfetch). Meanwhile the window vouches
+// for this fetch to that computer as the user's own (guirelayin).
+static void guiskillgo(Gui *g, GuiSession *s, Str skill, Str args, Str text)
+{
+    SkillItem *k = 0;
+    for (iz i = 0; !k && i < s->skills.len; i++) {
+        k = s->skills[i].name==skill ? &s->skills[i] : 0;
+    }
+    if (!k || !k->from.len || !hostcap(s->host, "skill.fetch")) {
+        guiskill(g, s, skill, args, text);
+        return;
+    }
+    Arena a    = newarena(g->cmdr);
+    Str   note = concat(&a, concat(&a, "fetching ", skill), concat(&a, " from ", k->from));
+    Buf   b(&a, 256 + skill.len);
+    EvOut w = cmdopen(g, &b, CMD_SKILLFETCH, s);
+    putkey(&w.json, "name");
+    putstr(&w.json, skill);
+    s->fetchid    = g->nextid;
+    s->fetchskill = clone(&g->perm, skill);
+    s->fetchargs  = clone(&g->perm, args);
+    s->fetchtext  = clone(&g->perm, text);
+    s->stick      = 1;
+    setnote(g, s, note, 0, 0);
+    cmdsend(g, &w, a);
+}
+
 // A skills reply: the list kept anew only when it changed.
 static void onskills(Gui *g, GuiSession *s, Json *j, b32 ok)
 {
@@ -4046,7 +4984,8 @@ static void onskills(Gui *g, GuiSession *s, Json *j, b32 ok)
                t->desc==jsonstr(jsonget(k, "description")) &&
                t->path==jsonstr(jsonget(k, "path")) &&
                t->hidden==(jsonget(k, "hidden")->boolean != 0) &&
-               t->builtin==(jsonget(k, "builtin")->boolean != 0);
+               t->builtin==(jsonget(k, "builtin")->boolean != 0) &&
+               t->from==jsonstr(jsonget(k, "from"));
     }
     if (!ok || same) {
         return;
@@ -4059,6 +4998,7 @@ static void onskills(Gui *g, GuiSession *s, Json *j, b32 ok)
         t.path   = clone(&g->perm, jsonstr(jsonget(k, "path")));
         t.hidden  = jsonget(k, "hidden")->boolean != 0;
         t.builtin = jsonget(k, "builtin")->boolean != 0;
+        t.from    = clone(&g->perm, jsonstr(jsonget(k, "from")));
         s->skills = push(&g->perm, s->skills, t);
     }
     scheddirty(&g->sched);
@@ -4091,11 +5031,60 @@ static void guicancel(Gui *g, GuiSession *s)
     cmdsend(g, &w, a);
 }
 
+// Why the session cannot be paused (pause) or continued now, else null:
+// Pause while its turn runs and is not paused; continue to end a pause,
+// or after a turn cut short, while idle.
+static Str pausewhy(Gui *g, GuiSession *s, b32 cont)
+{
+    (void)g;
+    View *v = s ? s->view : 0;
+    if (!v) {
+        return "Open the session";
+    } else if (s->readonly) {
+        return "Another process has this session open";
+    } else if (!hostcap(s->host, "pause")) {
+        return "This host's engine is too old to pause; update the engine";
+    } else if (!cont && !v->busy) {
+        return "Nothing runs to pause";
+    } else if (!cont && v->paused) {
+        return "Paused already";
+    } else if (cont && v->busy && !v->paused) {
+        return "The turn runs: it is not paused";
+    } else if (cont && !v->busy && !v->paused && !v->contmsg) {
+        return "Nothing to continue: the last turn was not cut short";
+    }
+    return {};
+}
+
+static void guipause(Gui *g, GuiSession *s)
+{
+    if (pausewhy(g, s, 0).len) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128);
+    EvOut w = cmdopen(g, &b, CMD_PAUSE, s);
+    cmdsend(g, &w, a);
+}
+
+static void guicontinue(Gui *g, GuiSession *s)
+{
+    if (pausewhy(g, s, 1).len) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128);
+    EvOut w = cmdopen(g, &b, CMD_CONTINUE, s);
+    cmdsend(g, &w, a);
+}
+
 // A tool row the user may move to the background: a command running in
-// the foreground, or a task whose subagent is at work.
+// the foreground (a shell's or a command tool's), or a task whose
+// subagent is at work.
 static b32 bgrow(ViewTool *t)
 {
-    return t->status==VTOOL_RUNNING && !t->job && (t->name=="shell" || t->name=="task");
+    return t->status==VTOOL_RUNNING && !t->job &&
+           (t->name=="shell" || t->direct || t->name=="task");
 }
 
 // Whether the session's turn waits for something the user may move to
@@ -4215,6 +5204,21 @@ static void guishell(Gui *g, GuiSession *s, Str shell)
     EvOut w = cmdopen(g, &b, CMD_SHELL, s);
     putkey(&w.json, "shell");
     putstr(&w.json, shell);
+    s->cmdid   = g->nextid;
+    s->cmdtext = {};
+    s->note    = {};
+    cmdsend(g, &w, a);
+}
+
+// The session's effort from here on, one of its levels, or "" for its
+// model's own: its next request carries it.
+static void guieffort(Gui *g, GuiSession *s, Str effort)
+{
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128 + effort.len);
+    EvOut w = cmdopen(g, &b, CMD_EFFORT, s);
+    putkey(&w.json, "effort");
+    putstr(&w.json, effort);
     s->cmdid   = g->nextid;
     s->cmdtext = {};
     s->note    = {};
@@ -4447,6 +5451,23 @@ static void guianswer(Gui *g, GuiSession *s, Str req, Str decision, Str note)
     cmdsend(g, &w, a);
 }
 
+// A plan answered with the Prompt's message: the plan's ask req, still
+// waiting, answered with decision and no note, just after the message
+// sent with it as a steer, which the agent reads with that outcome, so
+// the message has all the Prompt has, attachments, mentions, lines.
+// Send keeps planning, "deny" (2026-11-25); the card's Approve with
+// message approves, "allow" or "clear", in one step (#46, 2026-12-03).
+static void planwith(Gui *g, GuiSession *s, Str req, Str decision)
+{
+    View *v = s->view;
+    i32   i = v && req.len ? findask(v, req) : -1;
+    if (i>=0 && v->msgs[i].tool->kind=="plan" && v->msgs[i].tool->answer==VASK_PENDING) {
+        guianswer(g, s, req, decision, {});
+        guilog(g, decision=="deny" ? Str("kept planning, with the message sent")
+                                   : Str("approved the plan, with the message sent"));
+    }
+}
+
 // The user works on the answer to a waiting ask: its clock starts over
 // (ask.touch), at most every 10 s, where the engine can (cap).
 static void guitouch(Gui *g, GuiSession *s, Str req, i64 *touched, Str cap)
@@ -4619,6 +5640,23 @@ static i32 running(Gui *g)
     return n;
 }
 
+// Sessions of this process's engine between turns, but with background
+// jobs running, which quitting would kill (#39). A job's end starts the
+// agent's next turn, so the session's work isn't done, and it may go on
+// in the background as a turn does.
+static i32 jobbing(Gui *g)
+{
+    if (g->enginegone || g->host) {
+        return 0;
+    }
+    i32 n = 0;
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        n += s->host->kind==GH_ENGINE && !sessbusy(s) && s->view &&
+             !s->readonly && s->view->jobsrun>0;
+    }
+    return n;
+}
+
 // Sessions at work elsewhere, which closing the window leaves running:
 // on background hosts, this process's own included, and remote ones.
 static i32 elsewhere(Gui *g)
@@ -4660,9 +5698,9 @@ static b32 quitdone(Gui *g)
 // leave the other hosts, then exit once all that is done, or after
 // QUIT_GRACE regardless. Sessions on the other hosts run on.
 static void draftsendall(Gui *);
-static void editcancel(Gui *);
+static void editcancel(Gui *, Arena);
 
-static void startquit(Gui *g)
+static void startquit(Gui *g, Arena scratch)
 {
     if (g->quitting) {
         return;
@@ -4670,7 +5708,7 @@ static void startquit(Gui *g)
     g->quitting = 1;
     g->quitby   = os_ticks(g->os) + QUIT_GRACE;
     draftsendall(g);  // before the hosts are left
-    editcancel(g);
+    editcancel(g, scratch);
     closehosts(g);
     if (!g->enginegone && !g->host) {
         Arena a = newarena(g->cmdr);
@@ -4687,9 +5725,11 @@ static void startquit(Gui *g)
 
 // Records from the engine
 
-static void settheme(Gui *, i32);
+static void settheme(Gui *, Str);
+static b32  themehead(Gui *, iz);
 static void setthinking(Gui *, i32);
 static void setcount(Gui *, i32);
+static void settaillines(Gui *, Str);
 static void settools(Gui *, i32);
 static void setfontbase(Gui *, Str);
 
@@ -4722,17 +5762,24 @@ static void setcfgstr(Gui *g, Str *dst, CfgRow r)
 }
 
 static void wslremotes(Gui *);
-static void setnotify(Gui *, u32);
+static void setnotify(Gui *, Arena, u32);
 
-static void palbuild(Gui *, b32);
+static void palbuild(Gui *, Arena, b32);
+static void bloffer(Gui *, b32);
+static void blhello(Gui *);
+static b32  blrelayin(Gui *, Arena, Json *);
+static b32  blflush(Gui *);
+static void blgone(Gui *);
+static void bldrawcard(Gui *, Arena);
+static void bldrawpage(Gui *, Arena);
 
 // The settings window's rows, from a config.get reply line, and the
 // theme they set.
-static void loadcfg(Gui *g, Str line)
+static void loadcfg(Gui *g, Arena scratch, Str line)
 {
     // What is typed in a field and not yet sent, as the field just gone
     // to after another's edit went out, outlives the rows made anew
-    Arena      t     = g->frame;
+    Arena      t     = scratch;
     Slice<CfgRow> typed = {};
     for (iz i = 0; i < g->cfgrows.len; i++) {
         CfgRow *o = &g->cfgrows[i];
@@ -4760,7 +5807,9 @@ static void loadcfg(Gui *g, Str line)
         d.own  = jsonint(jsonget(h, "own"), 0) != 0;
         g->cfgheads = push(a, g->cfgheads, d);
     }
-    Json *schema = jsonget(j, "schema");
+    Json *schema    = jsonget(j, "schema");
+    Str   themewant = {};
+    b32   themerow  = 0;
     for (Json *s = jsonget(j, "settings")->child; s; s = s->next) {
         CfgRow r = {};
         r.kind    = jsonstr(jsonget(s, "kind"));
@@ -4792,17 +5841,29 @@ static void loadcfg(Gui *g, Str line)
             }
         }
         if (r.kind=="ui" && r.key=="theme") {
-            settheme(g, themeparse(r.value));
+            themewant = r.value;  // once the rows of its [theme NAME] are in
+            themerow  = 1;
+            for (iz i = 0; i < g->cfgheads.len; i++) {
+                if (themehead(g, i)) {
+                    r.choices = push(a, r.choices, g->cfgheads[i].name);
+                }
+            }
         } else if (r.kind=="ui" && r.key=="thinking") {
             setthinking(g, thinkparse(r.value));
         } else if (r.kind=="ui" && r.key=="tools") {
             settools(g, toolsparse(r.value));
         } else if (r.kind=="ui" && r.key=="count") {
             setcount(g, countparse(r.value));
+        } else if (r.kind=="ui" && r.key=="tail_lines") {
+            settaillines(g, r.value);
         } else if (r.kind=="ui" && r.key=="font_size") {
             setfontbase(g, r.value);
         } else if (r.kind=="ui" && r.key=="editor") {
             setcfgstr(g, &g->editor, r);
+        } else if (r.kind=="ui" && r.key=="editor_line") {
+            setcfgstr(g, &g->edjumpfmt, r);
+        } else if (r.kind=="ui" && r.key=="editor_remote") {
+            setcfgstr(g, &g->edremote, r);
         } else if (r.kind=="ui" && r.key=="terminal") {
             setcfgstr(g, &g->terminal, r);
         } else if (r.kind=="terminal" && r.key=="scrollback") {
@@ -4812,7 +5873,9 @@ static void loadcfg(Gui *g, Str line)
         } else if (r.kind=="ui" && r.key=="mentions") {
             g->nomentions = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 0;
         } else if (r.kind=="ui" && r.key=="notify") {
-            setnotify(g, notifyparse(r.valid && r.value.len ? r.value : r.dflt));
+            setnotify(g, t, notifyparse(r.valid && r.value.len ? r.value : r.dflt));  // past typed
+        } else if (r.kind=="ui" && r.key=="keep_awake") {
+            g->keepawake = cfgbool(r.valid && r.value.len ? r.value : r.dflt) == 1;
         } else if (r.kind=="tools" && r.key=="path_prepend") {
             setcfgstr(g, &g->pathpre, r);
         } else if (r.kind=="tools" && r.key=="path_append") {
@@ -4837,16 +5900,21 @@ static void loadcfg(Gui *g, Str line)
         copybytes(r.buf, v.data, v.len);
         g->cfgrows = push(a, g->cfgrows, r);
     }
+    if (themerow) {
+        settheme(g, themewant);  // its colors as they are now, too
+    }
     wslremotes(g);
     if (g->palw.shown) {
-        palbuild(g, 1);  // its settings, as they are now, the pick kept
+        palbuild(g, t, 1);  // its settings, as they are now, the pick kept
     }
+    bloffer(g, 0);  // its builtin endpoints, as they are now
 }
 
 static void guiopen(Gui *, GuiSession *);
 static void guiclose(Gui *, GuiSession *);
 
 static void addgroup(Gui *, Str);
+static void guigroup(Gui *, GuiSession *, Str);
 
 // A session moves to another host on this machine, which shares the
 // state directory: one a background host holds, or one it let go. A
@@ -4862,6 +5930,7 @@ static void movesess(Gui *g, GuiSession *s, GuiHost *to)
     }
     s->host     = to;
     s->readonly = 0;
+    s->released = 0;
     s->kept     = {};
     s->locked   = 0;
     s->openid   = 0;
@@ -4873,7 +5942,8 @@ static void movesess(Gui *g, GuiSession *s, GuiHost *to)
 }
 
 static GuiCtr *ctrofhost(Gui *, GuiHost *);
-static void    ctrkeep(Gui *, GuiCtr *);
+static void    ctrkeep(Gui *, Arena, GuiCtr *);
+static void    filesrestore(Gui *, GuiHost *);
 
 // The sessions a host lists. A background host of another process lists
 // every session of the state directory it shares with the engine here,
@@ -4918,6 +5988,8 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
         s->sideof = s->sideof==sideof ? s->sideof : clone(&g->perm, sideof);
         s->cwd    = s->cwd==cwd       ? s->cwd    : clone(&g->perm, cwd);
         s->nofolder = jsonint(jsonget(e, "nofolder"), 0) == 1;
+        Str   root  = jsonstr(jsonget(e, "root"));  // an older engine's: none
+        s->root     = s->root==root ? s->root : clone(&g->perm, root);
         Json *wt    = jsonget(e, "worktree");
         Str   wname = jsonstr(jsonget(wt, "name"));
         Str   wbr   = jsonstr(jsonget(wt, "branch"));
@@ -4930,17 +6002,23 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
         s->mtime  = jsonint(jsonget(e, "mtime"), 0);
         i64 act   = jsonint(jsonget(e, "lastact"), 0);  // an older engine's: none
         s->lastact = act>s->lastact ? act : s->lastact;
+        seenbase(g, s);
         s->jobs   = jsonint(jsonget(e, "jobs"), 0);
         s->locked = jsonint(jsonget(e, "locked"), 0) != 0;
         s->state  = livestate(state);
         s->listed = 1;
         s->gone   = 0;  // listed, so there after all
-        Str group = jsonstr(jsonget(e, "group"));
-        s->group    = s->group==group ? s->group : clone(&g->perm, group);
-        s->archived = jsonint(jsonget(e, "archived"), 0) != 0;
-        s->trashed  = jsonint(jsonget(e, "trashed"), 0);
+        if (!awaiting(g, s->asideid)) {
+            // Else a list asked for before it, which would put the row
+            // back as it was until the list its reply asks for (relist):
+            // guitrash closes the view, which lists, then trashes
+            Str group = jsonstr(jsonget(e, "group"));
+            s->group    = s->group==group ? s->group : clone(&g->perm, group);
+            s->archived = jsonint(jsonget(e, "archived"), 0) != 0;
+            s->trashed  = jsonint(jsonget(e, "trashed"), 0);
+        }
         if (!s->parent.len && !s->archived && !s->trashed) {
-            addgroup(g, group);
+            addgroup(g, s->group);
         }
     }
     h->trashdays = (i32)jsonint(jsonget(j, "trash_days"), 0);
@@ -4948,7 +6026,7 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
         if (g->main && g->main->trashdays>0) {
             h->trashdays = g->main->trashdays;  // its Trash is the window's
         }
-        ctrkeep(g, c);
+        ctrkeep(g, g->frame, c);
     }
     if (shared) {
         // What it no longer holds is the engine's again
@@ -4963,6 +6041,7 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
             guilist(g, g->hosts);
         }
     }
+    filesrestore(g, h);  // its sessions' Files tabs, before one is shown
     GuiSession *want = g->opensid.len ? findlocal(g, g->opensid) : 0;
     if (want) {
         g->opensid = {};
@@ -4973,6 +6052,8 @@ static void onsessions(Gui *g, GuiHost *h, Json *j)
 static void onfile(Gui *, Json *, b32 ok, Str err);
 static Str  draftstr(GuiSession *);
 static void draftput(Gui *, GuiSession *, Str);
+static void imedrop(Gui *, u32);
+static void axtextput(Gui *, u32, Str);
 static void setdraft(Gui *, GuiSession *, Str);
 static void setnote(Gui *, GuiSession *, Str, b32, b32);
 static Str  sesstitle(GuiSession *);
@@ -5014,6 +6095,28 @@ static Str attachwhy(GuiSession *s)
     return {};
 }
 
+// Attachments the message has room for (dropto.cpp), all of them with
+// no message: the limit's, else its slots', where path-only chips take
+// slots but not the count.
+static i32 attachroom(AttBox *x)
+{
+    return x ? attachroom(ATTACH_MAX, attachcount(x), x->len, (i32)countof(x->imgs))
+             : (i32)ATTACH_MAX;
+}
+
+// An attachment's arena, kept at the start of its own region, so that an
+// attachment moved to another slot (attachremove) moves a pointer. An
+// Arena assigned from slot to slot is re-pointed, as the arena checker
+// sees it, which drops and, under ASan, poisons what the slot's arena
+// held: the bytes of the attachment that had just moved down.
+static Arena *attarena(Region *r)
+{
+    Arena  a = newarena(r);
+    Arena *m = alloc<Arena>(&a);
+    *m = a;  // handed off: m allocates past itself, and a, given, buries nothing as it ends
+    return m;
+}
+
 // A thumbnail of an image, fit in the box at the display's scale. Null
 // if it cannot be decoded.
 static GuiTex *attthumb(Gui *g, Str data)
@@ -5046,24 +6149,24 @@ static GuiTex *attthumb(Gui *g, Str data)
 // converts to a PNG if not a PNG or JPEG, or else a text file, which the
 // agent gets as read shows it, its bytes copied, or a PDF, whose text
 // the engine extracts, if it can ("pdf"). A binary file, by read's
-// measure, is refused. Returns why not, or empty if attached.
-static Str attachadd(Gui *g, GuiSession *s, Str data, Str label, Str src = {})
+// measure, is refused. Returns why not, in a, or empty if attached.
+static Str attachadd(Gui *g, Arena *a, GuiSession *s, Str data, Str label, Str src = {})
 {
     Str why = attachwhy(s);
     if (why.len) {
         return why;
     }
-    ImageKind k    = imagekind(g->frame, data);
+    ImageKind k    = imagekind(*a, data);
     Str       name = label.len ? label : Str("the pasted file");
     b32       pdf  = !k.mime.len && pdfsniff(data) && pdflikely(data);
     if (!k.mime.len && !hostcap(s->host, "files")) {
         return "not an image: only PNG, JPEG, GIF, WebP and BMP can be attached "
                "here, as this host's engine is too old to take text files";
     } else if (pdf && !hostcap(s->host, "pdf")) {
-        return concat(&g->frame, name, " is a PDF, which this host's engine is too "
+        return concat(a, name, " is a PDF, which this host's engine is too "
                                        "old to read: update the engine");
     } else if (!pdf && !k.mime.len && readbinary(data)) {
-        return concat(&g->frame, name, " is a binary file: only text files, PDFs "
+        return concat(a, name, " is a binary file: only text files, PDFs "
                                        "and images can be attached");
     } else if (!k.mime.len && data.len>ATTACH_FILE) {
         return pdf ? Str("too large to attach: a PDF is at most 16 MiB")
@@ -5079,22 +6182,22 @@ static Str attachadd(Gui *g, GuiSession *s, Str data, Str label, Str src = {})
         AttImage *m = s->att->imgs + s->att->len++;
         *m = {};
         m->r     = r;
-        m->mem   = newarena(r);
-        m->data  = clone(&m->mem, data);
-        m->label = clone(&m->mem, label.len ? label : Str("pasted.txt"));
+        m->mem   = attarena(r);
+        m->data  = clone(m->mem, data);
+        m->label = clone(m->mem, label.len ? label : Str("pasted.txt"));
         m->file  = 1;
         m->pdf   = pdf;
         m->bytes = data.len;
         m->lines = pdf ? 0 : countlines(startswith(data, "\xef\xbb\xbf") ? cuthead(data, 3)
                                                                            : data);
-        m->src   = clone(&m->mem, src);
+        m->src   = clone(m->mem, src);
         scheddirty(&g->sched);
         return {};
     } else if (s->view->novision) {
         return "This model takes no images: [model] vision is off for it";
     } else if (k.w<1 || k.h<1) {
-        return concat(&g->frame, concat(&g->frame, "a damaged ", k.name),
-                      concat(&g->frame, ": its size cannot be read: ", k.err));
+        return concat(a, concat(a, "a damaged ", k.name),
+                      concat(a, ": its size cannot be read: ", k.err));
     } else if (data.len > ATTACH_UPLOAD) {
         return "too large to attach: an image is at most 64 MiB";
     }
@@ -5108,20 +6211,21 @@ static Str attachadd(Gui *g, GuiSession *s, Str data, Str label, Str src = {})
     AttImage *m = s->att->imgs + s->att->len++;
     *m = {};
     m->r     = r;
-    m->mem   = newarena(r);
-    m->data  = clone(&m->mem, data);
-    m->label = clone(&m->mem, label);
+    m->mem   = attarena(r);
+    m->data  = clone(m->mem, data);
+    m->label = clone(m->mem, label);
     m->mime  = k.mime;
     m->w     = k.w;
     m->h     = k.h;
     m->tex   = attthumb(g, data);
-    m->src   = clone(&m->mem, src);  // set for an '@'-picked image too
+    m->src   = clone(m->mem, src);  // set for an '@'-picked image too
     scheddirty(&g->sched);
     return {};
 }
 
-// Attach a file, an image or text, by its path.
-static Str attachfile(Gui *g, GuiSession *s, Str path)
+// Attach a file, an image or text, by its path. Returns why not, in a,
+// or empty if attached.
+static Str attachfile(Gui *g, Arena *a, GuiSession *s, Str path)
 {
     Str why = attachwhy(s);
     if (why.len) {
@@ -5131,8 +6235,8 @@ static Str attachfile(Gui *g, GuiSession *s, Str path)
     if (!r) {
         return "out of memory to attach it";
     }
-    Arena a    = newarena(r);
-    Read  rd   = os_read(g->os, &a, path, ATTACH_UPLOAD);
+    Arena mem  = newarena(r);
+    Read  rd   = os_read(g->os, &mem, path, ATTACH_UPLOAD);
     iz    i    = path.len;
     for (; i>0 && path[i-1]!='/' && path[i-1]!='\\'; i--) {}
     Str   name = cuthead(path, i);
@@ -5140,9 +6244,9 @@ static Str attachfile(Gui *g, GuiSession *s, Str path)
     if (rd.err == READ_TOOBIG) {
         err = "too large to attach: an image is at most 64 MiB, a text file 16 MiB";
     } else if (rd.err != READ_OK) {
-        err = concat(&g->frame, "cannot read ", path);
+        err = concat(a, "cannot read ", path);
     } else {
-        err = attachadd(g, s, rd.data, name, path);
+        err = attachadd(g, a, s, rd.data, name, path);
     }
     os_release(g->os, r);
     return err;
@@ -5165,8 +6269,8 @@ static void attachnamedfile(Gui *g, GuiSession *s, Json *k)
     AttImage *m = s->att->imgs + s->att->len++;
     *m = {};
     m->r     = r;
-    m->mem   = newarena(r);
-    m->name  = clone(&m->mem, name);
+    m->mem   = attarena(r);
+    m->name  = clone(m->mem, name);
     m->label = cut(cuthead(m->name, 6), '-').tail;
     m->file  = 1;
     m->pdf   = endswith(m->label, ".pdf.txt");  // its text, kept beside it
@@ -5194,8 +6298,8 @@ static void attachnamed(Gui *g, GuiSession *s, Json *k)
     AttImage *m = s->att->imgs + s->att->len++;
     *m = {};
     m->r    = r;
-    m->mem  = newarena(r);
-    m->name = clone(&m->mem, name);
+    m->mem  = attarena(r);
+    m->name = clone(m->mem, name);
     m->mime = mime=="image/png" ? Str("image/png") : Str("image/jpeg");
     m->w    = (i32)jsonint(jsonget(k, "w"), 0);
     m->h    = (i32)jsonint(jsonget(k, "h"), 0);
@@ -5233,6 +6337,8 @@ static void attachclear(Gui *g, GuiSession *s)
 
 // The sending stopped short: the images stay, the text goes back in
 // the box if it is still empty, and the note says why.
+// arenalint: frame ok, as err is a literal or onattach's record, which
+// guirecord parsed in the frame itself, below its base
 static void attachfail(Gui *g, GuiSession *s, Str err)
 {
     AttBox *x = s->att;
@@ -5240,6 +6346,8 @@ static void attachfail(Gui *g, GuiSession *s, Str err)
     x->id     = 0;
     x->off    = 0;
     x->toklen = 0;
+    s->keepreq = {};  // not sent: the plan waits as it was
+    s->keepans = {};
     setnote(g, s, concat(&g->frame, "not sent: ", err), 1);
     if (s->cmdtext.len && !draftstr(s).len) {
         setdraft(g, s, s->cmdtext);
@@ -5325,7 +6433,7 @@ static void attachnext(Gui *g, GuiSession *s)
     x->state = ATT_SENDING;
     x->id    = g->nextid;
     s->cmdid = g->nextid;  // its failure puts the text back (onsesscmd)
-    cmdsend(g, &w, a);
+    cmdsend(g, &w, a);  // keepreq: answered once it is taken (ondone)
 }
 
 // Send the draft's text with its images.
@@ -5361,24 +6469,27 @@ static void onattach(Gui *g, GuiSession *s, EvRec *r)
         // A mention its host's engine attached, or could not: one that
         // could not goes as a path, as a mention here does, and the
         // message is sent all the same
+        // What the chip keeps comes from the host, into the chip's few
+        // KiB (mentionchip): cut short, or refused as garbled
         b32 image = jsonstr(jsonget(j, "kind")) == "image";
+        Str mime  = jsonstr(jsonget(j, "mime"));
         Str why   = {};
         if (!jsonint(jsonget(j, "ok"), 0)) {
-            why = err.len ? err : Str("the host could not attach it");
-        } else if (!name.len || name.len>128) {
+            why = err.len ? utf8head(err, 1024) : Str("the host could not attach it");
+        } else if (!name.len || name.len>128 || mime.len>64) {
             why = "the host's answer came garbled";
         } else if (image && s->view && s->view->novision) {
             why = "this model takes no images";
         }
         if (why.len) {
             m->pathonly = 1;
-            m->why      = clone(&m->mem, why);
+            m->why      = clone(m->mem, why);
             setnote(g, s, mentionpathnote(&g->frame, m->label, why), 0);
         } else {
-            m->name  = clone(&m->mem, name);
+            m->name  = clone(m->mem, name);
             m->file  = !image;
             m->pdf   = !image && endswith(name, ".pdf.txt");
-            m->mime  = clone(&m->mem, jsonstr(jsonget(j, "mime")));
+            m->mime  = clone(m->mem, mime);
             m->w     = (i32)jsonint(jsonget(j, "w"), 0);
             m->h     = (i32)jsonint(jsonget(j, "h"), 0);
             m->bytes = jsonint(jsonget(j, "bytes"), 0);
@@ -5400,7 +6511,7 @@ static void onattach(Gui *g, GuiSession *s, EvRec *r)
     x->toklen = token.len;
     x->off    = off;
     if (off == m->data.len) {
-        m->name   = clone(&m->mem, name);
+        m->name   = clone(m->mem, name);
         x->off    = 0;
         x->toklen = 0;
     }
@@ -5442,7 +6553,7 @@ static void pathfallback(Gui *g)
     scheddirty(&g->sched);
 }
 
-static void attachpick(Gui *g, GuiSession *s)
+static void attachpick(Gui *g, Arena scratch, GuiSession *s)
 {
     if (g->attpend) {
         return;
@@ -5451,7 +6562,7 @@ static void attachpick(Gui *g, GuiSession *s)
     g->attsess = s;
     Str title  = "Attach a file";
     g->attpend = pathkeep(g, ASK_OPEN, title, "~/", TASK_ATTACH, g->attask) ||
-                 os_guiopenfile(g->os, g->frame, title, OPEN_ATTACH, g->tasks,
+                 os_guiopenfile(g->os, scratch, title, OPEN_ATTACH, g->tasks,
                                 TASK_ATTACH, g->attask);
     if (!g->attpend) {
         g->attpend = 1;
@@ -5473,9 +6584,9 @@ static Str attachpending(Gui *g, GuiSession *s)
 // machine, in the platform's folder dialog, starting in the directory
 // typed, if it is one. The checklist's answer is the state directory,
 // without asking.
-static void browsestart(Gui *g, GuiHost *h)
+static void browsestart(Gui *g, Arena scratch, GuiHost *h)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     g->browseask++;
     g->browsehost = h;
     g->newerr     = {};
@@ -5494,29 +6605,48 @@ static void browsestart(Gui *g, GuiHost *h)
 
 static void fieldput(char *, Str);
 
-// A new session in dir, with the configured model, in Build mode, as a
-// launch (prospero DIR) or an open event asked (why): shown once made,
-// or failing that, the new session dialog with dir and the error.
-static void opendirnew(Gui *g, Str dir, Str why)
+// A new session in dir, with the configured model and role, in Build
+// mode, as a launch (prospero DIR) or an open event asked (why): shown
+// once made, or failing that, the new session dialog with dir and the
+// error.
+static void opendirnew(Gui *g, Arena scratch, Str dir, Str why)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     g->opened++;
     g->newhost = g->main;
     g->cwdhost = 0;
     fieldput(g->newcwd, dir);
     guilog(g, concat(&a, concat(&a, concat(&a, "a new session in ", dir), ", as "), why));
-    guinew(g, g->main, dir, {}, {});
+    guinew(g, g->main, dir, {}, {}, defaultrole(g, &a, g->main));
+    g->newmine = 0;  // not a jump of the user's
 }
 
-// A dropped file, attached to the draft shown. A directory has a new
-// session there instead: at once if opened in the application (app:
-// Finder, the Dock, open -a), else through the new session dialog,
-// dropped on the window perhaps only to be attached. The open event
-// macOS makes of prospero DIR's argument is ignored, as the launch has
-// that session already.
-static void gui_drop(Gui *g, Str path, b32 app)
+// A dropped file attached to the draft shown, saying why not.
+static void dropattach(Gui *g, Arena scratch, Str path)
 {
-    GuiSession *s = g->sess;
+    GuiSession *s   = g->sess;
+    Str         err = attachfile(g, &scratch, s, path);
+    if (err.len && s) {
+        setnote(g, s, concat(&scratch, "not attached: ", err), 1);
+    } else if (err.len) {
+        guilog(g, concat(&scratch, "not attached: ", err));
+    }
+    scheddirty(&g->sched);
+}
+
+// A dropped file, opened in the application (app: Finder, the Dock,
+// open -a) and attached to the draft shown at once, or dropped on the
+// window and queued for the next frame to route (droproute), with its
+// point (at, x and y in ImGui's units) if the platform knows one: there
+// it may open in the Files pane, fill Open file's field, or be attached
+// with the files dropped with it. A directory has a new session there
+// instead: at once if opened in the application, else through the new
+// session dialog, dropped on the window perhaps only to be attached.
+// The open event macOS makes of prospero DIR's argument is ignored, as
+// the launch has that session already.
+// arenalint: frame ok, as path is the platform's, or the checklist's in perm
+static void gui_drop(Gui *g, Str path, b32 app, f32 x, f32 y, b32 at)
+{
     g->drops++;
     if (os_stat(g->os, g->frame, path).type == STAT_DIR) {
         Str real = os_realpath(g->os, &g->frame, path);  // until the next frame
@@ -5525,29 +6655,60 @@ static void gui_drop(Gui *g, Str path, b32 app)
             g->opendup = 0;
             guilog(g, "the launch's directory came as an open event too: ignored");
         } else if (app) {
-            opendirnew(g, real, "opened in the application");
+            opendirnew(g, g->frame, real, "opened in the application");
         } else {
-            g->newhost = g->main;
-            g->newerr  = {};
-            g->opennew = 1;
-            g->cwdhost = 0;
+            g->newhost  = g->main;
+            g->newgroup = {};
+            g->newerr   = {};
+            g->opennew  = 1;
+            g->cwdhost  = 0;
             fieldput(g->newcwd, real);
         }
         scheddirty(&g->sched);
         return;
     }
-    Str err = attachfile(g, s, path);
-    if (err.len && s) {
-        setnote(g, s, concat(&g->frame, "not attached: ", err), 1);
-    } else if (err.len) {
-        guilog(g, concat(&g->frame, "not attached: ", err));
+    if (!app) {
+        // Kept past this frame's scratch, which the next frame resets
+        if (!g->dropr) {
+            g->dropr = os_reserve(g->os, DROP_QUEUE);
+            g->dropa = newarena(g->dropr);
+        }
+        if (g->dropr && fits(&g->dropa, path.len + (iz)sizeof(DropAt) + 64)) {
+            DropAt *d = alloc<DropAt>(&g->dropa);
+            d->path = clone(&g->dropa, path);
+            d->x    = x;
+            d->y    = y;
+            d->at   = at;
+            if (g->droptail) {
+                g->droptail->next = d;
+            } else {
+                g->drophead = d;
+            }
+            g->droptail = d;
+            scheddirty(&g->sched);
+            return;
+        }
+    }
+    dropattach(g, g->frame, path);
+}
+
+// Text dropped on the window, where the platform could not refuse it
+// first (Linux): said where a refused attach is.
+static void gui_droptext(Gui *g)
+{
+    Str why  = dropwhere(&g->frame, {}, {DRAGLOAD_TEXT, 1, 0}).label;
+    Str note = concat(&g->frame, "not attached: ", why);
+    if (g->sess) {
+        setnote(g, g->sess, note, 1);
+    } else {
+        guilog(g, note);
     }
     scheddirty(&g->sched);
 }
 
 // Paste: the clipboard's image, or its file, attached, an image or
 // text. Returns 0 if it holds neither, for the box to paste its text.
-static b32 attachpaste(Gui *g, GuiSession *s)
+static b32 attachpaste(Gui *g, Arena scratch, GuiSession *s)
 {
     Region *r = os_reserve(g->os, ATTACH_UPLOAD + 4096);
     if (!r) {
@@ -5568,15 +6729,31 @@ static b32 attachpaste(Gui *g, GuiSession *s)
     Str err  = {};
     b32 got  = c.data.len>0 || file;
     if (c.data.len) {
-        err = attachadd(g, s, c.data, {});
+        err = attachadd(g, &scratch, s, c.data, {});
     } else if (file) {
-        err = attachfile(g, s, c.path);
+        err = attachfile(g, &scratch, s, c.path);
     }
     os_release(g->os, r);
     if (err.len) {
-        setnote(g, s, concat(&g->frame, "not attached: ", err), 1);
+        setnote(g, s, concat(&scratch, "not attached: ", err), 1);
     }
     return got;
+}
+
+// skill.fetch replied (guiskillgo): the prompt that invokes the skill
+// now, else the failure's note, and the text back in the box if it is
+// still empty.
+static void onskillfetch(Gui *g, GuiSession *s, b32 ok, Str err)
+{
+    s->fetchid = 0;
+    if (!ok) {
+        setnote(g, s, err.len ? err : Str("fetching the skill failed"), 1);
+        if (s->fetchtext.len && !draftstr(s).len) {
+            setdraft(g, s, s->fetchtext);
+        }
+    } else if (s->view && !s->gone) {
+        guiskill(g, s, s->fetchskill, s->fetchargs, s->fetchtext);
+    }
 }
 
 // The reply to a session operation from the box (guicompact and the
@@ -5633,6 +6810,7 @@ static void onsesscmd(Gui *g, GuiHost *h, Arena scratch, Request *q, EvRec *r)
         s->note = {};  // the transcript's mark says so
     } break;
     case CMD_SHELL:
+    case CMD_EFFORT:
         s->note = {};  // the transcript's mark says so
         break;
     case CMD_FORK: {
@@ -5645,12 +6823,14 @@ static void onsesscmd(Gui *g, GuiHost *h, Arena scratch, Request *q, EvRec *r)
         }
         GuiSession *f = findsess(g, h, sid);
         f = f ? f : addsess(g, h, sid);
+        navjump(g);
         guiselect(g, f);
         if (jsonint(jsonget(j, "side"), 0)) {
             // Idle, the quote to write under, the box ready for it
             f->sideof = clone(&g->perm, s->sid);  // until the list says
             setdraft(g, f, q->quote);
             g->promptfocus = 1;
+            g->promptend   = 1;  // under the quote, to write
             Str  title = shorten(&scratch, sesstitle(s), 60);
             Json *wt   = jsonget(j, "worktree");
             if (wt->type == JSON_OBJECT) {
@@ -5691,6 +6871,7 @@ static void onimport(Gui *, GuiHost *, Arena, Request *, EvRec *);
 enum : iz {
     CHANGES_MEM  = (iz)1<<24,  // the pane's reservation
     CHANGES_ROWS = 1<<14,      // the most files it lists
+    PERMS_MEM    = (iz)1<<22,  // the Permissions pane's reservation
 };
 
 static void gitstale(Gui *g, GuiSession *s)
@@ -5798,10 +6979,190 @@ static void ongit(Gui *g, GuiSession *s, i64 id, Json *j, b32 ok)
     }
 }
 
+// The Permissions pane's (grants and grant)
+//
+// The permissions of the session shown, as its latest grants reply gave
+// them (onperms), in a reservation of their own emptied for each reply,
+// asked for again as its view's permrev moves (a grant, revoke, deny or
+// prefix record), as the configuration does, and after each change sent.
+// Rows turned off here stay listed, off, while the pane shows the same
+// session, so that an undo is a click.
+
+static b32 permsame(PermRow *a, PermRow *b)
+{
+    return a->kind==b->kind && a->name==b->name && a->host==b->host;
+}
+
+static void onperms(Gui *g, GuiSession *s, Json *j, b32 ok, Str err)
+{
+    Perms *p = &g->perms;
+    if (!p->base) {
+        p->mem  = newarena(os_reserve(g->os, PERMS_MEM));
+        p->base = p->mem.beg;
+    }
+    // The rows turned off here, which stay while it is the same session
+    Arena          t   = newarena(g->cmdr);
+    Slice<PermRow> old = {};
+    for (iz i = 0; p->s==s && i < p->rows.len; i++) {
+        PermRow r = p->rows[i];
+        if (r.kind!="root" && r.kind!="desktop" && r.kind!="mcp" && r.name!="search") {
+            r.kind   = clone(&t, r.kind);
+            r.name   = clone(&t, r.name);
+            r.host   = clone(&t, r.host);
+            r.access = {};
+            r.why    = {};
+            r.on     = 0;
+            r.config = r.holds = 0;
+            old = push(&t, old, r);
+        }
+    }
+    p->mem.beg = p->base;
+    Arena *m = &p->mem;
+    p->s     = s;
+    p->rows  = {};
+    p->mcp   = {};
+    p->images = {};
+    p->err   = ok ? Str{} : clone(m, err.len ? err : Str("cannot list the permissions"));
+    if (!ok) {
+        return;
+    }
+    for (Json *k = jsonget(j, "roots")->child; k; k = k->next) {
+        PermRow r = {};
+        r.kind   = "root";
+        r.name   = clone(m, jsonstr(jsonget(k, "path")));
+        r.access = clone(m, jsonstr(jsonget(k, "access")));
+        r.why    = clone(m, jsonstr(jsonget(k, "why")));
+        r.on     = 1;
+        p->rows  = push(m, p->rows, r);
+    }
+    for (Json *k = jsonget(j, "grants")->child; k; k = k->next) {
+        PermRow r = {};
+        Str     d = jsonstr(jsonget(k, "desktop"));
+        Str     c = jsonstr(jsonget(k, "mcp"));
+        Str     w = jsonstr(jsonget(k, "web"));
+        Str     i = jsonstr(jsonget(k, "image"));
+        r.kind = d.len ? Str("desktop") : c.len ? Str("mcp") : w.len ? Str("web") :
+                 i.len ? Str("image") : Str("path");
+        r.name = clone(m, d.len ? d : c.len ? c : w.len ? w : i.len ? i :
+                          jsonstr(jsonget(k, "path")));
+        r.host   = r.kind=="web" ? clone(m, jsonstr(jsonget(k, "host"))) : Str{};
+        r.access = clone(m, jsonstr(jsonget(k, "access")));
+        r.on     = 1;
+        r.pane   = jsonint(jsonget(k, "pane"), 0) != 0;
+        r.config = jsonint(jsonget(k, "config"), 0) != 0;
+        r.holds  = jsonint(jsonget(k, "holds_config"), 0) != 0;
+        // A path both read and written by two grants is one row, written
+        b32 dup = 0;
+        for (iz n = 0; n < p->rows.len && !dup; n++) {
+            PermRow *e = &p->rows[n];
+            if (e->kind=="path" && r.kind=="path" && e->name==r.name) {
+                e->access  = r.access=="write" ? r.access : e->access;
+                e->pane   |= r.pane;
+                e->config |= r.config;
+                e->holds  |= r.holds;
+                dup = 1;
+            }
+        }
+        if (!dup) {
+            p->rows = push(m, p->rows, r);
+        }
+    }
+    for (Json *k = jsonget(j, "denies")->child; k; k = k->next) {
+        PermRow r = {};
+        r.kind   = "path";
+        r.name   = clone(m, jsonstr(k));
+        r.access = "deny";
+        r.on     = 1;
+        r.pane   = 1;
+        p->rows  = push(m, p->rows, r);
+    }
+    for (iz i = 0; i < old.len; i++) {
+        b32 there = 0;
+        for (iz n = 0; n<p->rows.len && !there; n++) {
+            there = permsame(&p->rows[n], &old[i]);
+        }
+        if (!there) {
+            PermRow r = old[i];
+            r.kind = clone(m, r.kind);
+            r.name = clone(m, r.name);
+            r.host = clone(m, r.host);
+            r.access = r.kind=="path" ? Str("none") : Str{};
+            p->rows = push(m, p->rows, r);
+        }
+    }
+    Json *o = jsonget(j, "offers");
+    p->desktop    = jsonflag(jsonget(o, "desktop"), 0);
+    p->search     = jsonflag(jsonget(o, "search"), 0);
+    p->fetch      = jsonflag(jsonget(o, "fetch"), 0);
+    p->webask     = jsonflag(jsonget(o, "webask"), 1);
+    p->containers = jsonflag(jsonget(o, "containers"), 0);
+    for (Json *k = jsonget(o, "mcp")->child; k; k = k->next) {
+        p->mcp = push(m, p->mcp, clone(m, jsonstr(k)));
+    }
+    for (Json *k = jsonget(o, "images")->child; k; k = k->next) {
+        p->images = push(m, p->images, clone(m, jsonstr(k)));
+    }
+}
+
+// Each frame, after drawing: the shown session's permissions asked for,
+// while the pane shows, once they may have changed.
+static void guiperms(Gui *g)
+{
+    Perms      *p = &g->perms;
+    GuiSession *s = g->sess;
+    if (!g->permsshown || !s || s->gone || g->quitting || p->id || p->sending ||
+            !hostcap(s->host, "grants") || !hostlive(g, s)) {
+        return;
+    }
+    u32 rev    = s->view ? s->view->permrev : 0;
+    i64 cfgrev = g->cfg ? jsonint(jsonget(g->cfg, "rev"), 0) : 0;
+    if (p->s==s && p->rev==rev && p->cfgrev==cfgrev && !p->stale) {
+        return;
+    }
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 128);
+    EvOut w = cmdopen(g, &b, CMD_GRANTS, s);
+    p->id     = g->nextid;
+    p->rev    = rev;
+    p->cfgrev = cfgrev;
+    p->stale  = 0;
+    cmdsend(g, &w, a);
+}
+
+// A path's state set in the pane: none, read, write or deny.
+static void guigrantpath(Gui *g, GuiSession *s, Str path, Str access)
+{
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256 + path.len);
+    EvOut w = cmdopen(g, &b, CMD_GRANT, s);
+    putstrkey(&w.json, "path", path);
+    putstrkey(&w.json, "access", access);
+    g->perms.sending = g->nextid;
+    cmdsend(g, &w, a);
+}
+
+// Another kind given or taken back in the pane: key one of desktop,
+// mcp, web and image, with a fetch grant's host.
+static void guigrantkind(Gui *g, GuiSession *s, Str key, Str name, Str host, b32 on)
+{
+    Arena a = newarena(g->cmdr);
+    Buf   b(&a, 256 + name.len + host.len);
+    EvOut w = cmdopen(g, &b, CMD_GRANT, s);
+    putstrkey(&w.json, key, name);
+    if (host.len) {
+        putstrkey(&w.json, "host", host);
+    }
+    putintkey(&w.json, "on", on);
+    g->perms.sending = g->nextid;
+    cmdsend(g, &w, a);
+}
+
 static void sessgone(Gui *, GuiSession *);
+static void viewrelease(Gui *, GuiSession *);
 // The '@' picker's index (mention.cpp), which sessgone lets go: mention.cpp
 // is included with ui.cpp, further down, so its freeing is named here
 static void mentionidxdrop(Gui *, GuiSession *);
+static void mentionidxgo(Gui *, GuiSession *, Arena);
 static void mentionlate(Gui *);
 static b32  trashtoasted(Gui *, GuiSession *);
 static void updatestatus(Gui *, GuiHost *, b32 idle);
@@ -5814,6 +7175,26 @@ static void ontermenv(Gui *, Arena, Json *, b32);
 static void termopened(Gui *, GuiSession *, i64, Json *, b32, Str);
 static b32  termapply(Gui *, GuiHost *, Arena, EvRec *);
 static void termcloseall(Gui *);
+static void drawfiles(Gui *);
+static void filesweep(Gui *);
+static void filesrelease(Gui *);
+static void filesframe(Gui *);
+static void filesfont(Gui *);
+static void fileaskopen(Gui *, Arena);
+static void fileclosefront(Gui *);
+static void filefindopen(Gui *);
+static void filelineopen(Gui *);
+static Str  filefindwhy(Gui *);
+static Str  fileaskwhy(Gui *);
+static void fileanswer(Gui *, Str);
+static void onfsread(Gui *, Arena, Json *, b32, Str, i64);
+static void onfsstat(Gui *, Arena, Json *, b32, Str);
+static void onfswatch(Gui *, i64, Json *, b32, Str);
+static b32  codelinkreply(Gui *, i64, Json *, b32);
+static u64  fileuid(GuiHost *);
+static void filesstale(Gui *, u64, i64, b32);
+static void filefetchagain(Gui *, GuiHost *);
+static void filehostend(Gui *, GuiHost *);
 static void termhostlost(Gui *, GuiHost *);
 static void termcloseengine(Gui *);
 static void drawterm(Gui *);
@@ -5823,10 +7204,18 @@ static Str  termaddwhy(Gui *, GuiSession *);
 static Str  termwhy(Gui *, GuiSession *);
 static void termgo(Gui *);
 static i32  termbusy(Gui *);
+static i32  termedits(Gui *);
+struct TermTab;
+static u64  termrunkey(Str, i64, i32);
+static Str  termrunfolder(Gui *, GuiSession *);
+static Str  termrunwhy(Gui *, GuiSession *, i32, u64);
+static TermTab *termrun(Gui *, GuiSession *, Str, Str, u64);
+static Str  termruntip(Gui *, Arena *, GuiSession *, i32, Str, u64);
 static void termadd(Gui *, GuiSession *);
 static void termgrab(Gui *);
 static Str  termscreen(Gui *, Arena *);
-static ImVec2 termtextat(Gui *, Str);
+static Str  termheldscreen(Gui *, Arena *);
+static ImVec2 termtextat(Gui *, Arena, Str);
 static b32  termsizecheck(Gui *);
 
 static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
@@ -5857,7 +7246,16 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         }
         GuiSession *s = findsess(g, h, r->sid);
         s = s ? s : addsess(g, h, r->sid);
+        if (q.group.len && !s->group.len && hostcap(h, "new.group")) {
+            s->group = q.group;  // as the list will say
+            addgroup(g, s->group);
+        } else if (q.group.len && !s->group.len && hostcap(h, "group")) {
+            guigroup(g, s, q.group);  // an older engine's: grouped after
+        }
         sessview(g, s);
+        if ((mine && g->newmine) || q.s) {
+            navjump(g);  // asked for: not opendirnew's, nor the checklist's
+        }
         setcur(g, s);
         if (q.s) {
             // A worktree session of q.s (guiworktree): under it, idle,
@@ -5871,6 +7269,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             // The transcript shown with it, as View > Transcript would
             setpane(g, PANE_TRANSCRIPT, 1);
             g->promptfocus = 1;
+            g->promptend   = 1;  // under the quote, if any
         }
         guilist(g, h);
         guiskills(g, s);
@@ -5885,6 +7284,29 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             q.s->skillsid = 0;
             onskills(g, q.s, j, ok);
         }
+        return;
+
+    case CMD_SKILLFETCH:
+        if (q.s && q.s->fetchid==id) {
+            onskillfetch(g, q.s, ok, err);
+        }
+        return;
+
+    case CMD_GRANTS:
+        if (q.s && g->perms.id==id) {
+            g->perms.id = 0;
+            onperms(g, q.s, j, ok, err);
+        }
+        return;
+
+    case CMD_GRANT:
+        g->perms.sending = g->perms.sending==id ? 0 : g->perms.sending;
+        g->perms.stale   = 1;
+        fieldput(g->perms.fail, ok ? Str{} : err.len ? err : Str("cannot change the permission"));
+        if (!ok) {
+            guilog(g, concat(&scratch, "grant: ", err));
+        }
+        scheddirty(&g->sched);
         return;
 
     case CMD_GIT:
@@ -5905,6 +7327,17 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             }
             q.s->att->state = ATT_IDLE;
             q.s->att->id    = 0;
+            // A plan answered with this message (planwith), only once the
+            // engine took it, which queued it behind the ask: refused (a
+            // model that takes no images), the plan waits as it was, not
+            // approved without the message meant to go with it
+            Str req = q.s->keepreq;
+            Str ans = q.s->keepans;
+            q.s->keepreq = {};
+            q.s->keepans = {};
+            if (ok && req.len) {
+                planwith(g, q.s, req, ans);
+            }
         }
         if (q.s && q.s->cmdid==id) {
             onsesscmd(g, h, scratch, &q, r);  // a skill invoked (guiskill)
@@ -5916,11 +7349,29 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         ondir(g, scratch, id, j, ok, err);
         return;
 
+    case CMD_FSREAD:
+        if (id && id==g->ffetch.id) {
+            onfsread(g, scratch, j, ok, err, r->ts);
+        }
+        return;
+
+    case CMD_FSSTAT:
+        if (id && id==g->fask.statid) {
+            onfsstat(g, scratch, j, ok, err);
+        } else if (codelinkreply(g, id, j, ok)) {
+            // inline code's files (codelinks)
+        } else if (id) {
+            onfswatch(g, id, j, ok, err);  // a tab's check, maybe
+        }
+        return;
+
     case CMD_FILE:
         if (id == g->out.id) {
             onfile(g, j, ok, err);
         } else if (id && id==g->plan.id) {
             onplanfile(g, j, ok, err);
+        } else if (id && id==g->planread.id) {
+            onplanread(g, scratch, j, ok, err);
         } else if (id == g->img.fetch.id) {
             onimgfile(g, scratch, j, ok, err);
         } else if (id && id==g->exp.id) {
@@ -5990,6 +7441,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             return;
         }
         s->readonly = jsonint(jsonget(j, "readonly"), 0) != 0;
+        s->released = 0;
         Str kept    = jsonstr(jsonget(j, "kept"));
         if (kept != s->kept) {
             s->kept = clone(&g->perm, kept);
@@ -6011,6 +7463,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_MODEL:
     case CMD_MODE:
     case CMD_SHELL:
+    case CMD_EFFORT:
     case CMD_FORK:
     case CMD_BACKGROUND:
     case CMD_CALLSTOP:
@@ -6126,7 +7579,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         return;
 
     case CMD_RELAYOFFER:
-        if (q.h && ok) {
+        if (q.h && ok && q.h!=g->main) {  // the main one's is the built-in model's
             q.h->thin = jsonflag(jsonget(j, "thin"), 0);
         }
         return;
@@ -6141,7 +7594,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
     case CMD_MCPAUTH:
     case CMD_EPAUTH:
         if (id==g->mcpcmd && g->mcpname.len) {
-            onmcpauth(g, j, ok, err);
+            onmcpauth(g, scratch, j, ok, err);
         }
         return;
     case CMD_MCPCODE:
@@ -6185,7 +7638,7 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
             cfgsay(g, ok ? Str("Includes fetched again") : err, ok);
         }
         if (ok) {
-            loadcfg(g, line);
+            loadcfg(g, scratch, line);
         }
         if (g->mcppendfor.data && id>g->mcppendid) {
             g->mcppendfor = {};
@@ -6223,11 +7676,20 @@ static void onreply(Gui *g, GuiHost *h, Arena scratch, EvRec *r, Str line)
         } else if (ok) {
             Str path = jsonstr(jsonget(j, "path"));
             i64 at   = jsonint(jsonget(j, "line"), 0);
-            print(&b, at ? Str("Saved: ") : Str("Removed from "));
+            Str over = jsonstr(jsonget(j, "over"));
+            if (over.len) {
+                print(&b, "Set to the default: ");  // what only an include set (#63)
+            } else {
+                print(&b, at ? Str("Saved: ") : Str("Removed from "));
+            }
             print(&b, basename(path));
             if (at) {
                 putbyte(&b, ':');
                 print(&b, at);
+            }
+            if (over.len) {
+                print(&b, ", over ");
+                print(&b, basename(over));
             }
         } else {
             print(&b, "Not saved: ");
@@ -6298,6 +7760,7 @@ static void hostcaps(Gui *g, GuiHost *h, Json *j)
     h->version = h->version==version ? h->version : clone(&g->perm, version);
     hostnames(g, &h->cmds, jsonget(j, "cmds"));
     hostnames(g, &h->caps, jsonget(j, "caps"));
+    h->nopty = !jsonint(jsonget(j, "pty"), 1);  // a remote's "up" has it only as 0
     Str home = jsonstr(jsonget(j, "home"));
     h->home = h->home==home ? h->home : clone(&g->perm, home);
 }
@@ -6315,6 +7778,17 @@ static b32 sessnofolder(GuiSession *s)
 {
     View *v = s->view;
     return v && v->cwd.len ? v->nofolder : s->nofolder;
+}
+
+// The project folder the Folders view puts a session under: as the list
+// has it, else where it works; empty for a folder of its own.
+static Str sessfolder(GuiSession *s)
+{
+    View *v = s->view;
+    if (sessnofolder(s)) {
+        return {};
+    }
+    return s->root.len ? s->root : v && v->cwd.len ? v->cwd : s->cwd;
 }
 
 // Where a session works, as shown: "No folder" for a folder of its own,
@@ -6350,8 +7824,10 @@ static b32 hostcan(GuiHost *h, Str name)
 // engine is too old for drafts, or is down, keeps none: the box keeps
 // its text for this run only.
 
-// A session's draft, its buffer made on first use: reserved, and
-// untouched until typed in, it costs no memory.
+// A session's draft, its buffer made on first use: reserved, with room
+// at first for what its header's page has committed already, a few KiB,
+// and more committed only as its text needs (draftgrow). Committing a
+// whole draft's worth cost a MiB for every session ever shown (#124).
 static char *draftbuf(Gui *g, GuiSession *s)
 {
     if (!s->draft) {
@@ -6359,11 +7835,29 @@ static char *draftbuf(Gui *g, GuiSession *s)
         if (!s->dregion) {
             os_oom();
         }
-        Arena a = newarena(s->dregion);
-        s->draft = (char *)allocbytes(&a, DRAFT_MAX+1);
+        s->darena = newarena(s->dregion);
+        iz n = s->darena.end - s->darena.beg;
+        n = n<1 ? 1 : n>DRAFT_MAX+1 ? (iz)DRAFT_MAX+1 : n;
+        s->draft = (char *)allocbytes(&s->darena, n);
+        s->dcap  = n;
         s->draft[0] = 0;
     }
     return s->draft;
+}
+
+// Room in a made draft for n bytes of text and its terminator, up to a
+// draft's worth: its buffer doubles in place, the arena's only one.
+static void draftgrow(GuiSession *s, iz n)
+{
+    n = n<DRAFT_MAX ? n+1 : (iz)DRAFT_MAX+1;
+    if (n > s->dcap) {
+        iz cap = s->dcap>(DRAFT_MAX+1)/2 ? (iz)DRAFT_MAX+1 : 2*s->dcap;
+        cap = cap<n ? n : cap;
+        u8 *more = allocbytes(&s->darena, cap - s->dcap);
+        assert((char *)more == s->draft+s->dcap);
+        (void)more;
+        s->dcap = cap;
+    }
 }
 
 static Str draftstr(GuiSession *s)
@@ -6387,7 +7881,9 @@ static b32 draftkept(Gui *g, GuiSession *s)
 
 // Give the engine the draft now, if it changed since it last did. A
 // host that cannot keep it leaves it here, waiting for no deadline.
-static void draftsend(Gui *g, GuiSession *s)
+// Typing says the user paused in typing it (draftpoll), as the engine
+// may warm the built-in model for the next turn then.
+static void draftsend(Gui *g, GuiSession *s, b32 typing)
 {
     if (!s->dclock.dirty) {
         return;
@@ -6401,6 +7897,9 @@ static void draftsend(Gui *g, GuiSession *s)
     EvOut w = cmdopen(g, &b, CMD_DRAFT, s);
     putkey(&w.json, "text");
     putstr(&w.json, text);
+    if (typing) {
+        putintkey(&w.json, "typing", 1);
+    }
     cmdsend(g, &w, a);
     draftdone(&s->dclock);
     g->draftsout++;
@@ -6419,7 +7918,7 @@ static void draftpoll(Gui *g, Sched *sc)
 {
     for (GuiSession *s = g->sessions; s; s = s->next) {
         if (draftdue(&s->dclock, sc->now)) {
-            draftsend(g, s);
+            draftsend(g, s, 1);
         }
         if (s->dclock.due) {
             schedat(sc, s->dclock.due, DUE_APP);
@@ -6435,6 +7934,7 @@ static void draftput(Gui *g, GuiSession *s, Str text)
     char *buf = draftbuf(g, s);
     iz    n   = text.len<DRAFT_MAX ? text.len : (iz)DRAFT_MAX;
     while (n>0 && n<text.len && (text[n]&0xc0)==0x80) n--;
+    draftgrow(s, n);
     copybytes(buf, text.data, n);
     buf[n]  = 0;
     s->hist = 0;
@@ -6442,6 +7942,10 @@ static void draftput(Gui *g, GuiSession *s, Str text)
     if (st) {
         st->ReloadUserBufAndMoveToEnd();
     }
+    if (s == g->sess) {
+        imedrop(g, s->draftid);
+    }
+    axtextput(g, s->draftid, {(u8 *)buf, n});
     scheddirty(&g->sched);
 }
 
@@ -6502,19 +8006,86 @@ static Slice<Str> guienv(Gui *g, Arena *a)
     return envsetpath(a, os_environ(g->os, a), guipath(g, a), HOST_WINDOWS);
 }
 
-static Str editorcmd(Gui *g, Arena *a)
+// The editor set: [ui] editor, else $VISUAL, else $EDITOR, else null.
+static Str editorset(Gui *g, Arena *a)
 {
-    return editorpick(g->editor, os_getenv(g->os, a, "VISUAL"),
-                      os_getenv(g->os, a, "EDITOR"), g->mac);
+    Str cmd = editorpick(g->editor, os_getenv(g->os, a, "VISUAL"),
+                         os_getenv(g->os, a, "EDITOR"), 0);
+    return HOST_WINDOWS ? cmdhome(a, cmd, userhome(g->os, a)) : cmd;
 }
 
-// Why no file can go out to the editor now, for session s (null for the
-// configuration), or null if one can.
-static Str editorwhy(Gui *g, GuiSession *s, Arena *a)
+// The editor's command (editorpick): the one set, else on macOS the
+// default text editor.
+static Str editorcmd(Gui *g, Arena *a)
 {
-    if (!editorcmd(g, a).len) {
-        return "no editor: set [ui] editor in the settings (or $VISUAL or $EDITOR)";
-    } else if (g->edcfg) {
+    Str cmd = editorset(g, a);
+    return cmd.len || !g->mac ? cmd : Str("open -W -n -t");
+}
+
+// The editor for a draft, a plan or the configuration file, which the
+// window runs with no terminal and waits for: editorcmd's, except that
+// on macOS a terminal editor named only by $VISUAL or $EDITOR (a Dock
+// launch takes them from the login shell) gives way to the default text
+// editor, so Ctrl+G still works. A terminal [ui] editor stays, refused
+// (editorwhy).
+static Str editordraft(Gui *g, Arena *a)
+{
+    Str cmd = editorcmd(g, a);
+    if (g->mac && !trim(g->editor).len && editorterm(cmd)) {
+        cmd = "open -W -n -t";
+    }
+    return cmd;
+}
+
+// What Open in editor sends with a file to open in a Terminal tab of
+// host h (term.open's edit), h null or not a remote for this computer.
+// For this computer's file: [ui] editor_line if its program runs in a
+// terminal, else the editor set (editorset) if it does. For a remote's
+// (ssh, WSL, a container): the settings alone, never this window's
+// $VISUAL or $EDITOR, and only an editor that runs in a terminal: to a
+// host of the same OS family [ui] editor_line, else [ui] editor, as
+// written; to another family [ui] editor by its known name alone
+// (editorbare), since its path and arguments may mean nothing there.
+// Nothing (term 0) has the host's own editor run there: its login
+// shell's $VISUAL or $EDITOR, else vi. The name is its program's file
+// name, without .exe and the like, as the reply's.
+struct EditAsk {
+    Str editor;  // the editor's command, else null
+    Str tmpl;    // or its template
+    Str name;    // its program's file name
+    b32 term;    // one of them is sent, an editor that runs in a terminal
+};
+
+static b32 hostwin(GuiHost *);
+
+static EditAsk editask(Gui *g, Arena *a, GuiHost *h)
+{
+    EditAsk r      = {};
+    b32     remote = h && h->kind==GH_REMOTE;
+    Str     cmd    = trim(remote ? g->editor : editorset(g, a));
+    Str     tmpl   = trim(g->edjumpfmt);
+    if (remote && hostwin(h)!=(b32)HOST_WINDOWS) {
+        cmd  = editorbare(cmd);
+        tmpl = {};
+    } else if (remote) {
+        cmd  = editorterm(cmd) ? cmd : Str{};
+        tmpl = editorterm(tmpl) ? tmpl : Str{};
+    }
+    Str use = tmpl.len ? tmpl : cmd;
+    if (use.len && editorterm(use)) {
+        r.term   = 1;
+        r.name   = termeditname(cmdprog(use, 0));  // as the reply has it
+        r.tmpl   = tmpl.len ? tmpl : Str{};
+        r.editor = tmpl.len ? Str{} : cmd;
+    }
+    return r;
+}
+
+// Why the editor cannot take another file now, it having one out
+// already, for session s (null for the configuration), or null.
+static Str editorbusy(Gui *g, GuiSession *s)
+{
+    if (g->edcfg) {
         return "the editor has the configuration file open";
     } else if (g->edproc && g->edplan) {
         return "the editor has a plan open";
@@ -6526,34 +8097,174 @@ static Str editorwhy(Gui *g, GuiSession *s, Arena *a)
     return {};
 }
 
-// Run the editor on a file, from dir, its output to log. Null on failure.
-static Proc *editrun(Gui *g, Arena a, Str cmd, Str path, Str dir, Str log)
+// Why no file can go out to the editor now, for session s (null for the
+// configuration), or null if one can.
+static Str editorwhy(Gui *g, GuiSession *s, Arena *a)
+{
+    Str cmd = editordraft(g, a);
+    if (!cmd.len) {
+        return "no editor: set [ui] editor in the settings (or $VISUAL or $EDITOR)";
+    } else if (editorterm(cmd)) {
+        Buf b(a, 160);
+        print(&b, termeditname(cmdprog(cmd, 0)));
+        print(&b, " runs in a terminal: drafts and the configuration file "
+                  "need [ui] editor to open a window of its own");
+        return finish(&b);
+    }
+    return editorbusy(g, s);
+}
+
+// Where a program the GUI would run is: at its path if it has a
+// separator (~/ the home directory), else on the GUI's PATH. On Windows
+// a name with no extension is tried with PATHEXT's extensions only,
+// never bare, as cmd.exe would choose: VS Code's bin holds both an
+// extensionless sh script "code" and "code.cmd". Null if nowhere.
+// Network paths are never touched (one may stall for seconds): a
+// program there counts as found, and a PATH entry there is passed over.
+// On Windows the path is a full one, for cmdabs: a program named by a
+// relative path, and a relative PATH entry, are not looked at.
+static Str editorfound(Gui *g, Arena *a, Str prog)
+{
+    if (cfgtilde(prog)) {
+        prog = concat(a, userhome(g->os, a), cuthead(prog, 1));
+    }
+    Slice<Str> exts = {};
+    if (!HOST_WINDOWS || find(basename(prog), ".")>=0) {
+        exts = push(a, exts, Str{});
+    } else {
+        Str pe = trim(os_getenv(g->os, a, "PATHEXT"));
+        for (Str rest = pe.len ? pe : Str(".COM;.EXE;.BAT;.CMD"); rest.len;) {
+            Cut c = cut(rest, ';');
+            rest = c.tail;
+            if (trim(c.head).len) {
+                exts = push(a, exts, trim(c.head));
+            }
+        }
+    }
+    b32 sep = find(prog, "/")>=0 || (HOST_WINDOWS && (find(prog, "\\")>=0 || find(prog, ":")>=0));
+    if (HOST_WINDOWS && sep && !pathroot(prog, 1)) {
+        return {};
+    } else if (sep && netpath(prog, HOST_WINDOWS)) {
+        return prog;
+    }
+    Str path = sep ? Str(".") : guipath(g, a);
+    for (Str rest = path; rest.len;) {
+        Cut c = cut(rest, HOST_WINDOWS ? ';' : ':');
+        Str d = trim(c.head);
+        rest = c.tail;
+        if (d.len>=2 && d[0]=='"' && d[d.len-1]=='"') {
+            d = takehead(cuthead(d, 1), d.len-2);
+        }
+        if (!d.len || (!sep && netpath(d, HOST_WINDOWS)) ||
+                (HOST_WINDOWS && !sep && !pathroot(d, 1))) {
+            continue;
+        }
+        for (iz i = 0; i < exts.len; i++) {
+            Arena t = *a;
+            Str   p = concat(&t, sep ? prog : join(&t, d, prog), exts[i]);
+            if (os_stat(g->os, t, p).type == STAT_FILE) {
+                *a = t;
+                return p;
+            }
+        }
+    }
+    return {};
+}
+
+// editorfound's answer for prog, kept: looked for again when the
+// program or PATH changes, else at most every few seconds, since menus
+// and the toolbar ask each frame. Null if not found.
+static Str editorexe(Gui *g, Arena *a, Str prog)
+{
+    u64 key = hash(prog) ^ (hash(guipath(g, a))*1111111111111111111u);
+    i64 now = os_ticks(g->os);
+    if (!g->edfoundat || key!=g->edfoundkey || now-g->edfoundat>=5000000) {
+        Str exe = editorfound(g, a, prog);
+        if (!(exe == g->edfound)) {
+            g->edfound = clone(&g->perm, exe);  // only when it changes
+        }
+        g->edfoundkey = key;
+        g->edfoundat  = now;
+    }
+    return g->edfound;
+}
+
+// Why the editor's program, prog (named name), cannot run: not found,
+// or on Windows not by a full path cmd.exe can take.
+static Str editormissing(Arena *a, Str prog, Str name)
+{
+    b32 sep = find(prog, "/")>=0 || (HOST_WINDOWS && find(prog, "\\")>=0);
+    Buf b(a, 64 + prog.len + name.len);
+    print(&b, "Its editor, ");
+    print(&b, sep ? prog : name);
+    if (HOST_WINDOWS && (sep || find(prog, ":")>=0) && !pathroot(prog, 1)) {
+        print(&b, ", is not named by its full path");
+    } else {
+        print(&b, sep ? Str(", is not there") : Str(", is not on PATH"));
+    }
+    return finish(&b);
+}
+
+// The editor's line for cmd.exe with its program by the full path
+// editorexe found (cmdabs), else null and *why.
+static Str editorabs(Gui *g, Arena *a, Str line, Str prog, Str name, Str *why)
+{
+    Str exe = editorexe(g, a, prog);
+    Str r   = exe.len ? cmdabs(a, line, exe) : Str{};
+    if (!exe.len) {
+        *why = editormissing(a, prog, name);
+    } else if (!r.len) {
+        *why = "Its editor's path holds %, \", a control character or another character "
+               "cmd.exe cannot pass on";
+    }
+    return r;
+}
+
+// Run an editor's command line from dir, its output to log, to wait
+// for: sh -c, or on Windows cmd.exe, the line's program by its full
+// path already (editorabs). Null on failure, and *err why, in a.
+static Proc *editspawn(Gui *g, Arena *a, Str line, Str dir, Str log, Str *err)
 {
     Spawn sp = {};
     #ifdef _WIN32
-    Str comspec = os_getenv(g->os, &a, "COMSPEC");
+    Str comspec = os_getenv(g->os, a, "COMSPEC");
     comspec = comspec.len ? comspec : Str("cmd.exe");
-    Str line = editorline(&a, cmd, path, 1);
-    Buf c(&a, 64 + comspec.len + line.len);
-    putbyte(&c, '"');
-    print(&c, comspec);
-    print(&c, "\" /d /s /c \"");
-    print(&c, line);
-    putbyte(&c, '"');
-    sp.argv    = push(&a, sp.argv, comspec);
-    sp.cmdline = finish(&c);
+    sp.argv    = push(a, sp.argv, comspec);
+    sp.cmdline = cmdcline(a, comspec, line);
     #else
-    sp.argv = push(&a, sp.argv, Str("/bin/sh"));
-    sp.argv = push(&a, sp.argv, Str("-c"));
-    sp.argv = push(&a, sp.argv, editorline(&a, cmd, path, 0));
+    sp.argv = push(a, sp.argv, Str("/bin/sh"));
+    sp.argv = push(a, sp.argv, Str("-c"));
+    sp.argv = push(a, sp.argv, line);
     #endif
     sp.cwd      = dir;
-    sp.env      = guienv(g, &a);
+    sp.env      = guienv(g, a);
     sp.outpath  = log;
     sp.maxbytes = 1<<16;
     sp.mbox     = g->edbox;
     sp.id       = ++g->edid;
-    return os_spawn(g->os, &sp, a);
+    Proc *p = os_spawn(g->os, &sp, *a);
+    if (!p) {
+        *err = concat(a, "cannot start the editor: ", os_lasterr(g->os, a));
+    }
+    return p;
+}
+
+// Run the editor on a file, from dir, its output to log. Null on
+// failure, and *err why, in a. On Windows cmd.exe runs it by the full
+// path editorexe found (editorabs).
+static Proc *editrun(Gui *g, Arena *a, Str cmd, Str path, Str dir, Str log, Str *err)
+{
+    #ifdef _WIN32
+    Str rest = cmd;
+    Str prog = cmdword(&rest);
+    Str line = editorabs(g, a, editorline(a, cmd, path, 1), prog, editorname(cmd), err);
+    if (!line.len) {
+        return 0;
+    }
+    #else
+    Str line = editorline(a, cmd, path, 0);
+    #endif
+    return editspawn(g, a, line, dir, log, err);
 }
 
 // The draft of session s in the editor, a its scratch.
@@ -6564,7 +8275,7 @@ static void editstart(Gui *g, Arena a, GuiSession *s)
         setnote(g, s, why, 1);
         return;
     }
-    Str cmd  = editorcmd(g, &a);
+    Str cmd  = editordraft(g, &a);
     Str dir  = join(&a, g->statedir, "edit");
     Str base = concat(&a, "draft-", s->sid.len ? s->sid : Str("new"));
     Str path = join(&a, dir, concat(&a, base, ".md"));
@@ -6573,9 +8284,10 @@ static void editstart(Gui *g, Arena a, GuiSession *s)
         setnote(g, s, concat(&a, "cannot write the draft for the editor: ", os_lasterr(g->os, &a)), 1);
         return;
     }
-    Proc *p = editrun(g, a, cmd, path, dir, log);
+    Str   err = {};
+    Proc *p   = editrun(g, &a, cmd, path, dir, log, &err);
     if (!p) {
-        setnote(g, s, concat(&a, "cannot start the editor: ", os_lasterr(g->os, &a)), 1);
+        setnote(g, s, err, 1);
         os_remove(g->os, a, path);
         return;
     }
@@ -6605,30 +8317,66 @@ static i32 planask(View *v)
 }
 
 // Edit plan: the plan file at path, in the editor, in place, for the
-// plan's ask req, else with none waiting. Its scratch is a.
+// plan's ask req, else with none waiting; or, for an editor that runs
+// in a terminal (plantab), in a Terminal tab of the session's root,
+// Approve held while it runs. Its scratch is a.
+static Str planeditwhy(Gui *, GuiSession *, Str, Arena *);
+static EditJump planfar(Gui *, Arena *, GuiSession *, Str);
+static EditJump editorfind(Gui *, Arena *, EditJump);
+static b32 plantab(Gui *, Arena *, GuiSession *, Str);
+static TermTab *plantabof(Gui *, GuiSession *, Str);
+static Str plantabwhy(Gui *, Arena *, GuiSession *, Str);
+static void plantabrun(Gui *, Arena, GuiSession *, Str);
+static Str termeditname(TermTab *);
+
 static void planedit(Gui *g, Arena a, GuiSession *s, Str path, Str req)
 {
-    Str   why = editorwhy(g, s, &a);
+    if (path.len && plantab(g, &a, s, path)) {
+        Str why = planeditwhy(g, s, path, &a);
+        if (why.len) {
+            setnote(g, s, why, 1);
+        } else {
+            plantabrun(g, a, s, path);
+        }
+        return;
+    }
+    // An ssh remote's plan in the editor here that reaches it itself
+    // (planfar): its program looked for only now, as the button's why
+    // runs each frame and editorexe keeps one answer
+    b32      far = s->host->kind == GH_REMOTE;
+    Str      why = planeditwhy(g, s, path, &a);
+    EditJump j   = far && !why.len ? editorfind(g, &a, planfar(g, &a, s, path)) : EditJump{};
+    why = why.len ? why : j.why;
     if (why.len) {
         setnote(g, s, why, 1);
         return;
     }
-    Str cmd = editorcmd(g, &a);
+    Str cmd = editordraft(g, &a);
     Str dir = join(&a, g->statedir, "edit");
     Str log = join(&a, dir, concat(&a, concat(&a, "plan-", s->sid), ".log"));
-    Proc *p = os_mkdirs(g->os, a, dir) ? editrun(g, a, cmd, path, dir, log) : 0;
+    Str   err = {};
+    Proc *p   = 0;
+    if (!os_mkdirs(g->os, a, dir)) {
+        err = concat(&a, "cannot start the editor: ", os_lasterr(g->os, &a));
+    } else if (far) {
+        p = editspawn(g, &a, j.line, userhome(g->os, &a), log, &err);
+    } else {
+        p = editrun(g, &a, cmd, path, dir, log, &err);
+    }
     if (!p) {
-        setnote(g, s, concat(&a, "cannot start the editor: ", os_lasterr(g->os, &a)), 1);
+        setnote(g, s, err, 1);
         return;
     }
     g->edsess = s;
     g->edplan = 1;
+    g->edfar  = far;
     g->edproc = p;
     g->edpath = clone(&g->perm, path);
     g->edreq  = clone(&g->perm, req);
     g->edlog  = clone(&g->perm, log);
-    g->edname = clone(&g->perm, editorname(cmd));
-    guilog(g, concat(&a, "editing a plan: ", cmd));
+    g->edname = clone(&g->perm, far ? j.name : editorname(cmd));
+    guilog(g, far ? concat(&a, "editing a plan there: ", j.line)
+                  : concat(&a, "editing a plan: ", cmd));
     s->note = {};
     scheddirty(&g->sched);
 }
@@ -6640,15 +8388,17 @@ static void cfgeditrun(Gui *g, Arena a, Str path)
     Str   why = editorwhy(g, 0, &a);
     Str   err = {};
     Proc *p   = 0;
-    Str   cmd = editorcmd(g, &a);
+    Str   cmd = editordraft(g, &a);
     Str   dir = join(&a, g->statedir, "edit");
     Str   log = join(&a, dir, "config.log");
     if (why.len) {
         err = why;
     } else if (!path.len) {
         err = "no configuration file location";
-    } else if (!(p = os_mkdirs(g->os, a, dir) ? editrun(g, a, cmd, path, dir, log) : 0)) {
+    } else if (!os_mkdirs(g->os, a, dir)) {
         err = concat(&a, "cannot start the editor: ", os_lasterr(g->os, &a));
+    } else {
+        p = editrun(g, &a, cmd, path, dir, log, &err);
     }
     if (!p) {
         cfgsay(g, err, 0);
@@ -6682,9 +8432,9 @@ static void cfgedit(Gui *g, Arena a, Str path, b32 exists)
 // A file of this computer, selected in the system's file manager. The
 // checklist only notes it, so that it opens no windows, unless asked to
 // (PROSPERO_TEST_REVEAL).
-static void guishow(Gui *g, Str path)
+static void guishow(Gui *g, Arena scratch, Str path)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     g->revealed = clone(&g->perm, path);
     g->reveals++;
     if (!g->drive || g->realreveal) {
@@ -6693,19 +8443,172 @@ static void guishow(Gui *g, Str path)
     }
 }
 
+// An editor's command, its program looked for: on Windows the line
+// with it by the full path found (editorabs), elsewhere why not if it is
+// nowhere. A command with a why already is as it was.
+static EditJump editorfind(Gui *g, Arena *a, EditJump j)
+{
+    if (!j.why.len && HOST_WINDOWS) {
+        j.line = editorabs(g, a, j.line, j.prog, j.name, &j.why);
+    } else if (!j.why.len && !editorexe(g, a, j.prog).len) {
+        j.why = editormissing(a, j.prog, j.name);
+    }
+    return j;
+}
+
+// Open in editor for path, a file here, at line (1-based) and col (0
+// for none): the command, or why not. An editor that runs in a terminal
+// is refused: the window runs its line with no terminal.
+static EditJump editorjumpfor(Gui *g, Arena *a, Str path, i32 line, i32 col)
+{
+    Str cmd  = editorcmd(g, a);
+    Str tmpl = trim(g->edjumpfmt);
+    if (HOST_WINDOWS) {
+        tmpl = cmdhome(a, tmpl, userhome(g->os, a));
+    }
+    EditJump j = editorjump(a, cmd, tmpl, path, line>0 ? line : 1, col, HOST_WINDOWS);
+    return editorfind(g, a, editorwindow(a, j));
+}
+
+static Reach remotelink(Gui *, Str);
+
+// A host as an ssh remote whose files an editor here may reach by ssh
+// itself: its [remote NAME] ssh, split for an address (sshedithost),
+// else why not: a WSL distro, a command (exec) or a container, or a
+// destination ssh would take for an option.
+static EditHost farhost(Gui *g, Arena *a, GuiHost *h)
+{
+    EditHost r    = {};
+    Reach    link = h && h->kind==GH_REMOTE && !startswith(h->name, "ctr:")
+                  ? remotelink(g, h->name) : Reach{};
+    if (!trim(link.ssh).len) {
+        r.why = "Only an ssh remote's file opens in an editor here that reaches it itself";
+        return r;
+    }
+    Str bad = linkbad(*a, link);
+    if (bad.len) {
+        r.why = concat(a, "Its remote cannot be reached by an editor's ssh: ", bad);
+        return r;
+    }
+    r = sshedithost(a, link.ssh);
+    r.windows = hostwin(h);
+    return r;
+}
+
+// The command that opens path, a file of an ssh remote, here, at line
+// (1-based; 0 for none) and col (0 for none), from cmd (or its template,
+// tmpl): [ui] editor_remote's when set, else the address the preset's
+// editor takes in the path's place (editorjump), else noaddr and why.
+// Its program is not looked for (editorfind).
+static EditJump farjump(Gui *g, Arena *a, GuiHost *h, Str cmd, Str tmpl, Str path,
+                        i32 line, i32 col)
+{
+    EditHost eh = farhost(g, a, h);
+    Str      rt = trim(g->edremote);
+    EditJump j  = {};
+    if (eh.why.len && !(rt.len && eh.ssh.len)) {
+        // Not an ssh remote at all, or not one whose address can be built
+        // with no template to build it
+        j.noaddr = 1;
+        j.why    = eh.why;
+        return j;
+    }
+    if (rt.len) {
+        if (HOST_WINDOWS) {
+            rt = cmdhome(a, rt, userhome(g->os, a));
+        }
+        return editorremote(a, rt, eh.ssh, path, line, col, HOST_WINDOWS);
+    }
+    if (HOST_WINDOWS) {
+        tmpl = cmdhome(a, trim(tmpl), userhome(g->os, a));
+    }
+    return editorwindow(a, editorjump(a, cmd, tmpl, path, line, col, HOST_WINDOWS, &eh));
+}
+
+// Edit plan's command for path, session s's plan file on an ssh remote:
+// the editor it waits for (editordraft), with the address it takes, or
+// [ui] editor_remote's. Its program is not looked for (editorfind).
+static EditJump planfar(Gui *g, Arena *a, GuiSession *s, Str path)
+{
+    return farjump(g, a, s->host, editordraft(g, a), {}, path, 0, 0);
+}
+
+// Whether Edit plan opens session s's plan file at path in a Terminal
+// tab of its root, on the plan's host, as Files' Open in editor would
+// (fileedit), rather than in an editor with a window of its own, which
+// it waits for (editordraft). On this computer: when the editor set
+// ([ui] editor, $VISUAL, $EDITOR: editorset, so on macOS with no
+// fallback to TextEdit) runs in a terminal, or on Linux when none is
+// set at all, the login shell's then, else vi. On a remote: when no
+// editor here reaches the plan itself (planfar: not an ssh remote, or
+// no address form), and otherwise unless [ui] editor_remote is set,
+// which never falls back, when the editor is a terminal one or none.
+static b32 plantab(Gui *g, Arena *a, GuiSession *s, Str path)
+{
+    if (s->host->kind != GH_REMOTE) {
+        Str cmd  = trim(editorset(g, a));
+        b32 none = !cmd.len && !trim(g->edjumpfmt).len;
+        return (cmd.len && editorterm(cmd)) || (none && !g->mac && !HOST_WINDOWS);
+    }
+    if (planfar(g, a, s, path).noaddr) {
+        return 1;
+    } else if (trim(g->edremote).len) {
+        return 0;
+    }
+    Str cmd = trim(editordraft(g, a));
+    return !cmd.len || editorterm(cmd);
+}
+
+// Launch an editor's command (editorjumpfor's) from dir, left to run on
+// its own: in the checklist only noted (g->editjump), never run.
+static void editorjumprun(Gui *g, Arena a, EditJump j, Str dir)
+{
+    if (j.why.len) {
+        g->lasterr = clone(&g->perm, j.why);
+        return;
+    }
+    g->editjump = clone(&g->perm, j.line);
+    g->editjumps++;
+    guilog(g, concat(&a, "opening in the editor: ", j.line));
+    if (g->drive) {
+        return;
+    }
+    if (!dir.len || startswith(dir, "\\\\")) {
+        dir = userhome(g->os, &a);  // cmd.exe refuses a UNC folder
+    }
+    Slice<Str> argv = {};
+    Str        cmdline = {};
+    #ifdef _WIN32
+    Str comspec = os_getenv(g->os, &a, "COMSPEC");
+    comspec = comspec.len ? comspec : Str("cmd.exe");
+    argv    = push(&a, argv, comspec);
+    cmdline = cmdcline(&a, comspec, j.line);
+    #else
+    argv = push(&a, argv, Str("/bin/sh"));
+    argv = push(&a, argv, Str("-c"));
+    argv = push(&a, argv, j.line);
+    #endif
+    Slice<Str> env = guienv(g, &a);
+    if (!os_launch(g->os, a, argv, dir, env, cmdline, 0)) {
+        g->lasterr = clone(&g->perm, concat(&a, "cannot start the editor: ",
+                                            os_lasterr(g->os, &a)));
+    }
+}
+
 // The plan file as the editor left it, in its ask (or the plan's ask
 // that came while it was out), empty if it is gone or too long to put
-// to the user, and in the Plan window, fetched again.
-static void planedited(Gui *g, GuiSession *s)
+// to the user, and in the Plan window, fetched again. The file is at
+// path, here; the ask is req's, else the plan's waiting.
+static void planedited(Gui *g, Arena scratch, GuiSession *s, Str path, Str req)
 {
     View *v = s->view;
     if (!v) {
         return;
     }
-    Arena a = g->frame;
-    i32   i = g->edreq.len ? findask(v, g->edreq) : planask(v);
+    Arena a = scratch;
+    i32   i = req.len ? findask(v, req) : planask(v);
     if (i >= 0) {
-        Read rd = os_read(g->os, &a, g->edpath, (iz)64<<10);
+        Read rd = os_read(g->os, &a, path, (iz)64<<10);
         Str  t  = rd.err==READ_OK ? trimright(rd.data) : Str{};
         settext(v, &v->msgs[i], t, 1);
         g->planedits++;
@@ -6714,18 +8617,20 @@ static void planedited(Gui *g, GuiSession *s)
 }
 
 // The editor exited with a status, or was cancelled (status -1).
-static void editend(Gui *g, i32 status)
+static void editend(Gui *g, Arena scratch, i32 status)
 {
     GuiSession *s    = g->edsess;
-    Arena       a    = g->frame;
+    Arena       a    = scratch;
     Str         what = g->edcfg  ? Str("the configuration") :
                        g->edplan ? Str("the plan") : Str("the draft");
     if (g->edcfg) {
         // Read again, however it went: this answer is the one that counts
         g->cfgget = 0;
         guiconfigget(g);
+    } else if (g->edplan && g->edfar) {
+        planreadstart(g, s, g->edreq);  // read again there, through its engine
     } else if (g->edplan) {
-        planedited(g, s);
+        planedited(g, a, s, g->edpath, g->edreq);
     } else if (status == 0) {
         Read rd = os_read(g->os, &a, g->edpath, DRAFT_MAX+2);
         Str  t  = editortext(rd.data);
@@ -6779,17 +8684,18 @@ static void editend(Gui *g, i32 status)
     g->edsess = 0;
     g->edproc = 0;
     g->edplan = 0;
+    g->edfar  = 0;
     g->edcfg  = 0;
     scheddirty(&g->sched);
 }
 
 // Cancel the edit: the editor is killed, and its exit, when it comes,
 // is ignored.
-static void editcancel(Gui *g)
+static void editcancel(Gui *g, Arena scratch)
 {
     if (g->edproc) {
         os_kill(g->os, g->edproc, 1);
-        editend(g, -1);
+        editend(g, scratch, -1);
     }
 }
 
@@ -6805,7 +8711,7 @@ static b32 drainedit(Gui *g)
         if (r.type==PROC_EXIT && g->edproc && r.id==g->edid) {
             i32 code = get32(r.data);
             i32 sig  = get32(cuthead(r.data, 4));
-            editend(g, sig ? 128+sig : code<0 ? 255 : code);
+            editend(g, g->frame, sig ? 128+sig : code<0 ? 255 : code);
             any = 1;
         }
     }
@@ -6879,7 +8785,8 @@ static DirList *dirslot(Gui *g, GuiHost *h, Str dir, b32 files)
     return free;
 }
 
-// A folder's listing, from the GUI's own or a dir command's reply.
+// A folder's listing, from the window's file workers or a dir command's
+// reply, or why it is not.
 static void dirput(PathComp *pc, DirList *l, Slice<PathEntry> ents, b32 more, Str err)
 {
     l->ents = {};
@@ -6893,9 +8800,12 @@ static void dirput(PathComp *pc, DirList *l, Slice<PathEntry> ents, b32 more, St
     l->id   = 0;
 }
 
+static void dirlistlocal(Gui *, DirList *, Str, Arena);
+
 // The folders in a folder typed on a host, or with files its files too,
 // as listed so far, which is listed if it is not, or was a while ago:
-// here at once, or by the host's engine (dir), its answer later (ondir).
+// here by the window's file workers (dirlistlocal), there by the host's
+// engine (dir), its answer later either way (dirlocal, ondir).
 static DirList *dirget(Gui *g, Arena scratch, GuiHost *h, Str dir, b32 files = 0)
 {
     DirList *l = dirslot(g, h, dir, files);
@@ -6904,22 +8814,15 @@ static DirList *dirget(Gui *g, Arena scratch, GuiHost *h, Str dir, b32 files = 0
     }
     l->at = g->sched.now;
     if (h->kind != GH_REMOTE) {
-        Arena            a  = scratch;
         // The slot's own copy of the directory, not the caller's: the
-        // listing's arena starts where the caller's string may lie, so
-        // cstr's NUL-terminated copy of it would overwrite it as it is made
-        HomePath         hp = tildepath(&a, l->dir, h->home, HOST_WINDOWS);
-        Listing          ls = hp.err.len ? Listing{} :
-                              os_listall(g->os, &a, hp.path, !files,
-                                         files ? DIRLIST_FILES : DIRLIST_MAX);
-        Slice<PathEntry> e  = {};
-        for (Dirent *d = ls.head; d; d = d->next) {
-            e = push(&a, e, PathEntry{d->name, d->isdir});
+        // job's arena starts where the caller's string may lie
+        Arena    a  = scratch;
+        HomePath hp = tildepath(&a, l->dir, h->home, HOST_WINDOWS);
+        if (hp.err.len) {
+            dirput(&g->pc, l, {}, 0, hp.err);
+        } else {
+            dirlistlocal(g, l, hp.path, a);
         }
-        Str err = hp.err.len ? hp.err : ls.ok ? Str{} :
-                  os_stat(g->os, a, hp.path).type==STAT_MISSING ? Str("no such folder") :
-                  Str("cannot list this folder");
-        dirput(&g->pc, l, e, ls.more, err);
         return l;
     }
     Arena a = newarena(g->cmdr);
@@ -7053,6 +8956,12 @@ static b32 guirelayq(Gui *g, GuiHost *h, Str line)
         }
         h->rq = newarena(h->rqmem);
     }
+    // rqbytes counts the lines, but the slice moves as it grows, the
+    // lines between: what the arena has left decides too
+    iz grow = (h->rqueue.cap + 8) * 2 * (iz)sizeof(Str);
+    if (!fits(&h->rq, line.len + grow)) {
+        return 0;
+    }
     h->rqueue   = push(&h->rq, h->rqueue, clone(&h->rq, line));
     h->rqbytes += line.len;
     return 1;
@@ -7114,9 +9023,14 @@ static void guirelaylostall(Gui *g, Arena a, Str why)
 }
 
 // A host went down or away: the main engine stops its calls, and what
-// waited for it goes.
+// waited for it goes, a skill's fetch too, whose reply will not come.
 static void guirelaydrop(Gui *g, Arena a, GuiHost *h)
 {
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        if (s->host==h && s->fetchid) {
+            onskillfetch(g, s, 0, "fetching the skill stopped: the connection broke");
+        }
+    }
     b32 any = 0;
     for (i32 i = 0; i < GUI_RELAYS; i++) {
         any |= g->relays[i].host == h->uid;
@@ -7132,9 +9046,17 @@ static void guirelaydrop(Gui *g, Arena a, GuiHost *h)
     h->offered = 0;
 }
 
-// A thin host's relay record: part of a call, to the main engine.
+static b32 hostskills(GuiHost *);
+
+// A thin host's relay record: part of a call, to the main engine. A
+// skill's fetch (skill/NAME) from a host that may have none is refused;
+// one of the user's alone goes only while the user's own /NAME in that
+// session waits for it, as the window vouches (invoked).
 static void guirelayin(Gui *g, GuiHost *h, Arena a, Json *j)
 {
+    if (h==g->main && blrelayin(g, a, j)) {
+        return;  // for this window's own model
+    }
     i64 rid = jsonint(jsonget(j, "rid"), 0);
     if (h->kind!=GH_REMOTE || rid<=0) {
         return;
@@ -7144,7 +9066,17 @@ static void guirelayin(Gui *g, GuiHost *h, Arena a, Json *j)
         }
         return;
     }
-    i64 part = jsonint(jsonget(j, "part"), -1);
+    i64 part    = jsonint(jsonget(j, "part"), -1);
+    Str path    = jsonstr(jsonget(j, "path"));
+    b32 skill   = part==0 && startswith(path, "skill/");
+    b32 invoked = 0;
+    if (skill && !hostskills(h)) {
+        guirelaylost(g, a, h, rid, "this computer shares no skills with this container");
+        return;
+    } else if (skill) {
+        GuiSession *s = findsess(g, h, jsonstr(jsonget(j, "session")));
+        invoked = s && s->fetchid && s->fetchskill==cuthead(path, 6);
+    }
     if (part == 0) {
         GuiRelay *x = guirelayat(g, h->uid, rid);
         for (i32 i = 0; !x && i < GUI_RELAYS; i++) {
@@ -7158,20 +9090,9 @@ static void guirelayin(Gui *g, GuiHost *h, Arena a, Json *j)
     } else if (!guirelayat(g, h->uid, rid)) {
         return;  // ended already
     }
-    Buf     b(&a, 1024 + jsonstr(jsonget(j, "data")).len);
-    JsonOut w = {&b};
-    putobject(&w);
-    putstrkey(&w, "cmd", "relay.call");
-    putintkey(&w, "cid", rid);
-    putstrkey(&w, "origin", relayorigin(&a, h));
-    for (Json *m = j->child; m; m = m->next) {
-        if (!(m->key=="rid") && !(m->key=="peer") && !(m->key=="ts") && !(m->key=="ev")) {
-            putkey(&w, m->key);
-            putjson(&w, m);
-        }
-    }
-    putend(&w);
-    if (!guimainline(g, a, finish(&b))) {
+    // Only what a call is, never keys of the remote's choosing
+    Str line = relaycallline(&a, j, rid, relayorigin(&a, h), invoked);
+    if (!guimainline(g, a, line)) {
         guirelaylost(g, a, h, rid, "this computer's engine took no call");
     }
 }
@@ -7225,6 +9146,32 @@ static void guiofferask(Gui *g)
     cmdsend(g, &w, a);
 }
 
+// Whether a host may have the user's skills (guioffersend, guirelayin):
+// not the container of a subagent with no network, which runs unasked
+// as it can reach nothing but its own files and /out (hostlink.cpp).
+static b32 hostskills(GuiHost *h)
+{
+    b32 task = h->taskexec.len || startswith(h->name, "ctr:t-");
+    return !task || (h->taskctr && h->taskctr->network);
+}
+
+// An offer without its skills, for a host that may not have them.
+static Str offerunskilled(Arena *a, Str offer)
+{
+    JsonDoc d = jsonparse(a, offer);
+    Buf     b(a, offer.len);
+    JsonOut w = {&b};
+    putobject(&w);
+    for (Json *m = d.root->child; m; m = m->next) {
+        if (!(m->key == "skills")) {
+            putkey(&w, m->key);
+            putjson(&w, m);
+        }
+    }
+    putend(&w);
+    return finish(&b);
+}
+
 // The offer to each thin-capable host up that lacks it as it is now.
 static void guioffersend(Gui *g)
 {
@@ -7236,13 +9183,19 @@ static void guioffersend(Gui *g)
                 !hostcap(h, "relay")) {
             continue;
         }
-        Arena a = newarena(g->cmdr);
-        Buf   b(&a, 256 + g->offer.len);
+        Arena a     = newarena(g->cmdr);
+        Str   offer = hostskills(h) ? g->offer : offerunskilled(&a, g->offer);
+        Buf   b(&a, 256 + offer.len);
         EvOut w = cmdopen(g, &b, CMD_RELAYOFFER, 0, h);
         putkey(&w.json, "offer");
-        putraw(&w.json, g->offer);
+        putraw(&w.json, offer);
         cmdsend(g, &w, a);
         h->offered = 1;
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            if (s->host==h && s->view && !s->gone) {
+                guiskills(g, s);  // which the offer may change
+            }
+        }
     }
 }
 
@@ -7295,6 +9248,9 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         if (h==g->main && !h->listgot) {
             hostlist(g, h);  // for the new session dialog, and first runs
         }
+        if (h == g->main) {
+            blhello(g);
+        }
         return 1;
     case EV_SESSIONS:
         onsessions(g, h, r->root);
@@ -7328,6 +9284,15 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
     case EV_RELIST:
         h->relist = 1;  // as a subagent's container's sessions, kept
         return 1;
+    case EV_RELEASED: {
+        // The process holding a read-only session let go: the banner
+        // offers to take it over, and the list shows it unlocked
+        GuiSession *s = findsess(g, h, r->sid);
+        if (s && s->readonly) {
+            s->released = 1;
+            h->relist   = 1;
+        }
+    } return 1;
     case EV_TERM:
     case EV_TERMEND:
     case EV_TERMBUSY:
@@ -7355,6 +9320,9 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
         // beginning have been lost (it resyncs). Other records, as of a
         // command on a session not open here, are not shown: an open
         // makes its view before it asks for any.
+        if (s && s->gone) {
+            return 0;  // deleted: a straggler, its view let go (#124)
+        }
         GuiSession *p = s && s->parent.len ? findsess(g, h, s->parent) : 0;
         b32 first = r->ev==EV_SESSION && r->seq==1;
         if (!first && !(r->seq && p && p->view)) {
@@ -7403,6 +9371,10 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
             g->sess && g->sess->host==h) {
         gitstale(g, g->sess);  // any session's tools may change its files
     }
+    if (r->ev==EV_TOOLEND || r->ev==EV_JOBEND || r->ev==EV_TURNEND ||
+            r->ev==EV_REWIND || r->ev==EV_CUT || r->ev==EV_UNCUT) {
+        filesstale(g, fileuid(h), r->ts, 0);  // and the files shown from there
+    }
     if (r->ev == EV_JOBOUT) {
         // Applied, so that the Jobs window is current once shown, but
         // drawn only while it shows, and a few times a second at most:
@@ -7426,6 +9398,7 @@ static b32 guiapply(Gui *g, GuiHost *h, Arena a, EvRec *r, Str line)
 // parsed in the frame itself, so that copies of the frame taken while it
 // is applied start past the parse, which is given back after unless more
 // was put in the frame meanwhile.
+// arenalint: frame ok, as line is in a mailbox or held back
 static b32 guirecord(Gui *g, GuiHost *h, Str line)
 {
     byte *base = g->frame.beg;
@@ -7539,6 +9512,7 @@ static void resync(Gui *g, GuiSession *s)
     }
     v->loose = loose;
     v->lost  = 0;
+    regiondecommit(g->replayr, 0);  // as large as the log was (#124)
     if (!v->busy) {
         // A queue record, which no log keeps, may have been lost: an
         // idle session's engine waits with nothing queued
@@ -7550,6 +9524,22 @@ static void resync(Gui *g, GuiSession *s)
 // After lost records: the engine's commands whose replies may be gone,
 // sent again where that is harmless. The library never loses records
 // of the other hosts.
+// A command whose reply the engine lost, answered here as failed, as if
+// by its host, so that what waits on it lets go, as each command's own
+// reply does: its request back to be taken.
+static void lostreply(Gui *g, GuiHost *h, Request q)
+{
+    request(g, q.id, q.cmd, q.s, q.h);
+    alignas(16) byte mem[512];
+    Arena a = {mem, mem+sizeof(mem)};
+    Buf   b(&a, 256);
+    EvOut w = evbegin(&b, {}, 0, os_time(g->os), EV_REPLY);
+    putintkey(&w.json, "id", q.id);
+    putintkey(&w.json, "ok", 0);
+    putstrkey(&w.json, "err", "the engine lost its reply: try again");
+    guirecord(g, h, cuttail(evend(&w), 1));
+}
+
 static void reissue(Gui *g)
 {
     GuiHost *e = g->hosts;
@@ -7570,6 +9560,12 @@ static void reissue(Gui *g)
         case CMD_CONFIGGET: g->cfgget = 0; guiconfigget(g); break;
         case CMD_OPEN:      if (q.s && q.s->openid==q.id) guiopen(g, q.s); break;
         case CMD_NEW:       g->newid = 0; break;  // it shows in the list
+        case CMD_GRANTS:
+        case CMD_GRANT:
+            g->perms.id      = g->perms.id==q.id ? 0 : g->perms.id;
+            g->perms.sending = g->perms.sending==q.id ? 0 : g->perms.sending;
+            g->perms.stale   = 1;
+            break;
         case CMD_GIT:
             if (g->wtp.id == q.id) {
                 g->wtp.id  = 0;  // asked again when wanted
@@ -7605,7 +9601,30 @@ static void reissue(Gui *g)
                 g->out.id = 0;
             } else if (g->img.fetch.id == q.id) {
                 imgrequest(g);  // the same part again
+            } else {
+                lostreply(g, e, q);  // the plan's, an export's...
             }
+            break;
+        case CMD_PROMPT:
+        case CMD_STEER:
+            // It may well have gone: only its attachments let go, kept
+            if (q.s && q.s->att && q.s->att->state==ATT_SENDING &&
+                    q.s->att->id==q.id) {
+                q.s->att->state = ATT_IDLE;
+                q.s->att->id    = 0;
+            }
+            break;
+        case CMD_SKILLS:
+        case CMD_SKILLFETCH:
+        case CMD_UNQUEUE:
+        case CMD_UPLOAD:
+        case CMD_IMPORT:
+        case CMD_OFFER:
+        case CMD_MCP:
+        case CMD_APPROVE:
+            // Each holds an id that its reply clears, until which no
+            // other is asked for
+            lostreply(g, e, q);
             break;
         }
     }
@@ -7752,6 +9771,18 @@ static GuiCtr *ctrofhost(Gui *g, GuiHost *h)
     return h && h->kind==GH_REMOTE ? ctrof(g, h->name) : 0;
 }
 
+// Whether a host's name is that of a container a subagent runs in:
+// ctr:t- and 8 hex digits (hostlink.cpp).
+static b32 ctrtaskhost(Str hostname)
+{
+    Str name = startswith(hostname, "ctr:t-") ? cuthead(hostname, 4) : Str{};
+    b32 ok   = name.len == 10;
+    for (iz i = 2; ok && i < name.len; i++) {
+        ok = hexval(name[i]) >= 0;
+    }
+    return ok;
+}
+
 // The host of the container a subagent runs in, by its name ctr:t-NAME
 // (hostlink.cpp): made from the container.ini that the parent's engine
 // keeps in this state directory while the container is there, else null.
@@ -7759,12 +9790,9 @@ static GuiCtr *ctrofhost(Gui *g, GuiHost *h)
 // no GuiCtr: the parent's engine made it, and removes it.
 static GuiHost *ctrtask(Gui *g, Arena scratch, Str hostname)
 {
-    Str  name = startswith(hostname, "ctr:t-") ? cuthead(hostname, 4) : Str{};
-    b32  ok   = name.len == 10;
-    for (iz i = 2; ok && i < name.len; i++) {
-        ok = hexval(name[i]) >= 0;
-    }
-    GuiHost *h = ok ? findhost(g, GH_REMOTE, hostname) : 0;
+    b32      ok   = ctrtaskhost(hostname);
+    Str      name = ok ? cuthead(hostname, 4) : Str{};
+    GuiHost *h    = ok ? findhost(g, GH_REMOTE, hostname) : 0;
     if (!ok || (h && h->taskexec.len)) {
         return h;
     }
@@ -7910,8 +9938,12 @@ static i32 termos(Gui *g)
 // none is found (TERM_WIN: a console of its own).
 static Str termprog(Gui *g, Arena *a)
 {
-    if (trim(g->terminal).len || g->mac) {
-        return trim(g->terminal);
+    Str set = trim(g->terminal);
+    if (!g->mac && cfgtilde(set)) {
+        Str home = userhome(g->os, a);
+        return home.len ? concat(a, home, cuthead(set, 1)) : set;
+    } else if (set.len || g->mac) {
+        return set;  // on macOS, an application's name
     }
     Str   path = guipath(g, a);
     Arena tmp  = carve(a, 1<<20);
@@ -7974,6 +10006,10 @@ static TermPlan termplan(Gui *g, Arena *a, GuiSession *s, Str distro = {})
         Reach l = remotelink(g, h->name);
         if (l.ssh.len) {
             cmd = termssh(a, Str("ssh"), l.ssh, dir, hostwin(h));
+            if (!cmd.len) {
+                r.why = "Its folder has a % or \" that cmd.exe cannot take";
+                return r;
+            }
         } else if (l.wsl.len) {
             cmd = termwsl(a, Str("wsl.exe"), l.wsl, dir);
         } else if (l.exec.len) {
@@ -8037,7 +10073,8 @@ static void termlaunch(Gui *g, Arena a, GuiSession *s, Slice<Str> env, Str distr
     g->termenv = env.len > 0;
     if (!g->drive || g->realterm) {
         Str dir = p.dir.len ? p.dir : userhome(g->os, &a);
-        if (!os_launch(g->os, a, argv, dir, env.len ? env : guienv(g, &a))) {
+        Slice<Str> ev = env.len ? env : guienv(g, &a);  // before a is copied
+        if (!os_launch(g->os, a, argv, dir, ev)) {
             g->lasterr = clone(&g->perm, concat(&a, "cannot open a terminal: ",
                                                 os_lasterr(g->os, &a)));
         }
@@ -8109,12 +10146,13 @@ static void guifontsthread(void *arg)
     GuiFonts *f       = (GuiFonts *)arg;
     Os       *os      = f->os;
     Arena     perm    = newarena(f->perm);
-    Arena     scratch = newarena(f->scratch);
+    Arena     base    = newarena(f->scratch);
     Buf       b(&perm, 1<<12);
     u32       all  = (1u<<countof(fontcjk)) - 1;
     u32       have = 0;
     for (Str rest = f->setting; rest.len;) {
-        Cut c = cut(rest, ';');
+        Arena scratch = base;  // each entry's own: auto's carve is 4 MiB
+        Cut   c       = cut(rest, ';');
         rest  = c.tail;
         Str e = trim(c.head);
         if (!e.len || e=="none") {
@@ -8124,7 +10162,7 @@ static void guifontsthread(void *arg)
         Slice<FontFile> cands = {};
         if (!named) {
             // Its own scratch, apart from the list it makes in scratch:
-            // fc-match's mailbox and records live there
+            // fc-match's records live there
             Arena work = carve(&scratch, (iz)1<<22);
             cands = os_guifonts(os, &scratch, work, f->statedir);
         } else {
@@ -8373,7 +10411,7 @@ static void deployfailed(Gui *g, GuiHost *h, Str why)
 // hooks).
 // With deploy, an engine is deployed there if it has none or one of
 // another protocol, as [remote NAME] deploy = auto has it always.
-static b32 ctrready(Gui *, GuiCtr *);
+static b32 ctrready(Gui *, Arena, GuiCtr *);
 
 static GuiHost *remoteconnect(Gui *g, Arena scratch, Str name, b32 deploy = 0)
 {
@@ -8384,7 +10422,7 @@ static GuiHost *remoteconnect(Gui *g, Arena scratch, Str name, b32 deploy = 0)
         return h;
     }
     GuiCtr *c = ctrof(g, name);
-    if (c && !ctrready(g, c)) {
+    if (c && !ctrready(g, scratch, c)) {
         return h;  // starting it first, else not to be reached
     }
     Reach      l  = remotelink(g, name);
@@ -8553,6 +10591,7 @@ static void onremote(Gui *g, GuiHost *h, Arena a, EvRec *r)
         if (f->s && f->s->host==h && f->id) {
             imgrequest(g);  // its reply may have gone with the link
         }
+        filefetchagain(g, h);  // likewise
     }
     if (msg.len && h->state!=RS_UP) {
         Buf b(&a, 128 + msg.len);
@@ -8601,6 +10640,7 @@ static void onhostend(Gui *g, GuiHost *h)
             imgdrop(g, s);  // closed with its host
         }
     }
+    filehostend(g, h);  // likewise its file being read
     GuiCtr *c = ctrofhost(g, h);
     if (c && c->stopafter) {
         c->stopafter = 0;
@@ -8802,6 +10842,7 @@ static void guiarchive(Gui *g, GuiSession *s, b32 on)
     putkey(&w.json, "on");
     putint(&w.json, on ? 1 : 0);
     cmdsend(g, &w, a);
+    s->asideid  = g->nextid;
     s->archived = on;
     scheddirty(&g->sched);
 }
@@ -8832,19 +10873,20 @@ static void guigroup(Gui *g, GuiSession *s, Str name)
         putnull(&w.json);
     }
     cmdsend(g, &w, a);
+    s->asideid = g->nextid;
     s->group = name.len ? clone(&g->perm, name) : Str{};
     addgroup(g, name);
     scheddirty(&g->sched);
 }
 
 // A session and its subagents, for good.
-static void ctrforget(Gui *, GuiCtr *, GuiSession *);
+static void ctrforget(Gui *, Arena, GuiCtr *, GuiSession *);
 
-static void guidelete(Gui *g, GuiSession *s)
+static void guidelete(Gui *g, Arena scratch, GuiSession *s)
 {
     GuiCtr *c = ctrofhost(g, s->host);
     if (c && !s->host->up) {
-        ctrforget(g, c, s);  // stopped: it is gone here, and in its ini
+        ctrforget(g, scratch, c, s);  // stopped: it is gone here, and in its ini
         return;
     }
     Arena a = newarena(g->cmdr);
@@ -8867,15 +10909,15 @@ static b32 sesstrashed(Gui *g, GuiSession *s)
 
 static void sessclose(Gui *, GuiSession *);
 static b32  ctrlast(Gui *, GuiCtr *, GuiSession *);
-static void ctrtrash(Gui *, GuiCtr *);
-static void ctrrestore(Gui *, GuiCtr *, GuiSession *);
+static void ctrtrash(Gui *, Arena, GuiCtr *);
+static void ctrrestore(Gui *, Arena, GuiCtr *, GuiSession *);
 static void ctrdelete(Gui *, GuiCtr *);
-static void ctrforget(Gui *, GuiCtr *, GuiSession *);
+static void ctrforget(Gui *, Arena, GuiCtr *, GuiSession *);
 
 // A root and its subagents into the Trash (on), or back (off). Into it,
 // its views here close first, so its host may let it go; then it is
 // listed, not shown, until restored.
-static void guitrash(Gui *g, GuiSession *s, b32 on)
+static void guitrash(Gui *g, Arena scratch, GuiSession *s, b32 on)
 {
     if (on) {
         for (GuiSession *k = g->sessions; k; k = k->next) {
@@ -8896,12 +10938,13 @@ static void guitrash(Gui *g, GuiSession *s, b32 on)
         putkey(&w.json, "on");
         putint(&w.json, on ? 1 : 0);
         cmdsend(g, &w, a);
+        s->asideid = g->nextid;
     }
     s->trashed = on ? os_time(g->os) : 0;
     if (last) {
-        ctrtrash(g, c);  // its last session: the container stops
+        ctrtrash(g, scratch, c);  // its last session: the container stops
     } else if (c && !on && c->c.trashed) {
-        ctrrestore(g, c, s);
+        ctrrestore(g, scratch, c, s);
     }
     scheddirty(&g->sched);
 }
@@ -8933,8 +10976,8 @@ static i32 trashcount(Gui *g, GuiHost *h)
     return n;
 }
 
-// Roots just moved to the Trash, all of one host, told in the toast,
-// which a newer one replaces. It takes the caller's arena.
+// Roots just moved to the Trash, of one host or several, told in the
+// toast, which a newer one replaces. It takes the caller's arena.
 static void trashtold(Gui *g, Arena a, Slice<GuiSession *> roots)
 {
     TrashToast *t = &g->trashtoast;
@@ -8942,10 +10985,14 @@ static void trashtold(Gui *g, Arena a, Slice<GuiSession *> roots)
     if (!roots.len) {
         return;
     }
-    GuiHost *h = roots[0]->host;
-    t->sids = {};
+    GuiHost *h    = roots[0]->host;
+    b32      days = 1;  // every host keeps them as long
+    t->sids  = {};
+    t->hosts = {};
     for (iz i = 0; i < roots.len; i++) {
-        t->sids = push(&g->perm, t->sids, clone(&g->perm, roots[i]->sid));
+        t->sids  = push(&g->perm, t->sids, clone(&g->perm, roots[i]->sid));
+        t->hosts = push(&g->perm, t->hosts, roots[i]->host->uid);
+        days    &= roots[i]->host->trashdays == h->trashdays;
     }
     Buf b(&a, 256);
     print(&b, "Moved ");
@@ -8957,9 +11004,12 @@ static void trashtold(Gui *g, Arena a, Slice<GuiSession *> roots)
         print(&b, (i64)roots.len);
         print(&b, " sessions");
     }
-    print(&b, " to the Trash, kept ");
-    print(&b, (i64)h->trashdays);
-    print(&b, h->trashdays==1 ? Str(" day") : Str(" days"));
+    print(&b, " to the Trash");
+    if (days) {
+        print(&b, ", kept ");
+        print(&b, (i64)h->trashdays);
+        print(&b, h->trashdays==1 ? Str(" day") : Str(" days"));
+    }
     t->text  = clone(&g->perm, finish(&b));
     t->host  = h->uid;
     t->until = g->sched.now + TRASHTOAST_LIFE;
@@ -8970,8 +11020,8 @@ static void trashtold(Gui *g, Arena a, Slice<GuiSession *> roots)
 static b32 trashtoasted(Gui *g, GuiSession *s)
 {
     TrashToast *t = &g->trashtoast;
-    for (iz i = 0; t->host==s->host->uid && i < t->sids.len; i++) {
-        if (t->sids[i] == s->sid) {
+    for (iz i = 0; t->host && i < t->sids.len; i++) {
+        if (t->hosts[i]==s->host->uid && t->sids[i]==s->sid) {
             return 1;
         }
     }
@@ -8980,13 +11030,39 @@ static b32 trashtoasted(Gui *g, GuiSession *s)
 
 // A session is gone from its host: from the sidebar, the transcript
 // and whatever shows its files.
+// Let a session's view go: its regions are released, while the View
+// itself stays in perm, never reused, for those that hold it only by
+// identity (NavSpot, jobsview, copiedview, plan.v, ...).
+static void viewrelease(Gui *g, GuiSession *s)
+{
+    View *v = s->view;
+    if (!v) {
+        return;
+    }
+    s->view     = 0;
+    s->openid   = 0;
+    s->readonly = 0;
+    s->win      = 0;
+    os_release(g->os, v->text.region);
+    os_release(g->os, v->meta.region);
+    os_release(g->os, v->aux.region);
+}
+
 static void sessgone(Gui *g, GuiSession *s)
 {
     s->gone   = 1;
     s->listed = 0;
+    i64 *seen = seenslot(g, s, 0);
+    if (seen && *seen) {
+        *seen        = 0;  // deleted: kept no longer
+        g->sidedirty = 1;
+    }
     imgdrop(g, s);
     attachclear(g, s);
     mentionidxdrop(g, s);  // its 16 MiB of file list must not outlive it
+    if (g->linkmenu.s == s) {
+        g->linkmenu = {};  // a link of its: nowhere to open it now
+    }
     if (g->out.s == s) {
         g->out.s   = 0;
         g->outopen = 0;
@@ -8994,8 +11070,16 @@ static void sessgone(Gui *g, GuiSession *s)
     if (g->plan.s == s) {
         g->plan.s = 0;
     }
+    if (g->planread.s == s) {
+        g->planread.s  = 0;
+        g->planread.id = 0;
+    }
     if (g->changes.s == s) {
         g->changes.s = 0;
+    }
+    if (g->perms.s == s) {
+        g->perms.s    = 0;
+        g->perms.rows = {};
     }
     if (g->exp.s == s) {
         g->exp.s     = 0;
@@ -9007,6 +11091,7 @@ static void sessgone(Gui *g, GuiSession *s)
     if (g->menusess == s) {
         g->menusess = 0;
     }
+    viewrelease(g, s);  // deleted (#124)
     scheddirty(&g->sched);
 }
 
@@ -9064,10 +11149,10 @@ static void exportrequest(Gui *g);
 
 // What the export saves is ready: copied, or a place to save it asked
 // for. The checklist saves in its directory without asking.
-static void exportready(Gui *g)
+static void exportready(Gui *g, Arena scratch)
 {
     Export *x = &g->exp;
-    Arena   a = g->frame;
+    Arena   a = scratch;
     if (x->clip) {
         putbyte(&x->data, 0);  // for ImGui
         ImGui::SetClipboardText((char *)x->data.data);
@@ -9104,7 +11189,7 @@ static void exportbuild(Gui *g)
     x->data = Buf(&x->mem, 1<<16);
     if (x->kind == EXPORT_MD) {
         viewexport(&x->data, s->view, s->sid, x->think, x->tools, x->output);
-        exportready(g);
+        exportready(g, g->frame);
     } else if (s->host->kind != GH_REMOTE) {
         Arena a  = g->frame;
         Str   p  = join(&a, sessdir(g, &a, s->sid), "events.jsonl");
@@ -9119,7 +11204,7 @@ static void exportbuild(Gui *g)
         x->data.len  = rd.data.len;
         x->data.cap  = rd.data.len;
         x->data.a    = &x->mem;
-        exportready(g);
+        exportready(g, a);
     } else {
         x->state = EXP_FETCH;
         x->off   = 0;
@@ -9168,7 +11253,7 @@ static void onexportfile(Gui *g, Arena scratch, Json *j, b32 ok, Str err)
     if (jsonint(jsonget(j, "more"), 0) && u.data.len) {
         exportrequest(g);
     } else {
-        exportready(g);
+        exportready(g, scratch);
     }
 }
 
@@ -9253,7 +11338,7 @@ static void importfail(Gui *g, Str why)
 
 // Ask for a raw log to import to a host (the dialog's default if null).
 // The checklist imports its latest export without asking.
-static void importstart(Gui *g, GuiHost *h)
+static void importstart(Gui *g, Arena scratch, GuiHost *h)
 {
     Import *x = &g->imp;
     if (x->state != IMP_IDLE) {
@@ -9267,14 +11352,14 @@ static void importstart(Gui *g, GuiHost *h)
     if (g->drive) {
         mailpost(g->tasks, TASK_OPENED, x->ask, g->exp.saved, 1);
     } else if (!pathkeep(g, ASK_OPEN, title, "~/", TASK_OPENED, x->ask) &&
-               !os_guiopenfile(g->os, g->frame, title, OPEN_LOG,
+               !os_guiopenfile(g->os, scratch, title, OPEN_LOG,
                                g->tasks, TASK_OPENED, x->ask)) {
         pathfallback(g);
     }
 }
 
 // The log picked: read, whole, and the new session dialog opened for it.
-static void importread(Gui *g, Str path)
+static void importread(Gui *g, Arena scratch, Str path)
 {
     Import *x = &g->imp;
     x->state = IMP_IDLE;
@@ -9289,24 +11374,26 @@ static void importread(Gui *g, Str path)
     Read rd  = os_read(g->os, &x->mem, path, EXPORT_MAX);
     if (rd.err != READ_OK) {
         importfail(g, rd.err==READ_TOOBIG ? Str("the log is too big to import")
-                                          : concat(&g->frame, "cannot read ", path));
+                                          : concat(&scratch, "cannot read ", path));
         return;
     }
     x->data = rd.data;
     x->path = clone(&x->mem, path);
 
     // What its records say, of those the dialog shows
-    Arena a = g->frame;
+    Arena a = scratch;
     Cut   c = cut(x->data, '\n');
     EvRec e = evparse(&a, c.head);
     if (!c.ok || e.ev!=EV_SESSION) {
         importfail(g, "not a session's raw log: it must begin with its session record");
         return;
     }
-    x->cwd   = clone(&x->mem, jsonstr(jsonget(e.root, "cwd")));
-    x->model = clone(&x->mem, jsonstr(jsonget(e.root, "model")));
+    // Kept in the 1 MiB past the log in x->r: each cut short, and only
+    // the last title and model, not each one met
+    Str model = jsonstr(jsonget(e.root, "model"));
+    Str title = {}, modelline = {};
+    x->cwd   = clone(&x->mem, utf8head(jsonstr(jsonget(e.root, "cwd")), 64<<10));
     x->nofolder = jsonint(jsonget(e.root, "nofolder"), 0) == 1;
-    x->title = {};
     for (Str rest = c.tail; rest.len;) {
         Cut l = cut(rest, '\n');
         rest  = l.tail;
@@ -9316,11 +11403,22 @@ static void importread(Gui *g, Str path)
         Arena t = a;
         EvRec r = evparse(&t, l.head);
         if (r.ev == EV_TITLE) {
-            x->title = clone(&x->mem, jsonstr(jsonget(r.root, "text")));
+            title = l.head;
         } else if (r.ev == EV_MODEL) {
-            x->model = clone(&x->mem, jsonstr(jsonget(r.root, "model")));
+            modelline = l.head;
         }
     }
+    if (title.len) {
+        EvRec r  = evparse(&a, title);
+        x->title = clone(&x->mem, utf8head(jsonstr(jsonget(r.root, "text")), 64<<10));
+    } else {
+        x->title = {};
+    }
+    if (modelline.len) {
+        EvRec r = evparse(&a, modelline);
+        model   = jsonstr(jsonget(r.root, "model"));
+    }
+    x->model = clone(&x->mem, utf8head(model, 64<<10));
     x->state   = IMP_DIALOG;
     x->filled  = 0;
     g->newerr  = {};
@@ -9426,6 +11524,7 @@ static void onimport(Gui *g, GuiHost *h, Arena scratch, Request *q, EvRec *r)
     }
     GuiSession *s = findsess(g, h, r->sid);
     s = s ? s : addsess(g, h, r->sid);
+    navjump(g);
     guiselect(g, s);
     setnote(g, s, concat(&scratch, "imported from ", x->path), 0);
     guilist(g, h);
@@ -9487,7 +11586,7 @@ static void updatestatus(Gui *g, GuiHost *h, b32 idle)
 
 static void fieldput(char *, Str);
 
-static void toastbg(Gui *, Str);
+static void toastbg(Gui *, Arena, Str);
 
 // What another thread finished: a save or open dialog answered, a
 // deployment's progress and outcome, a launch that handed off to this
@@ -9532,7 +11631,7 @@ static void ontask(Gui *g, Record r)
     case TASK_OPENED:
         if (g->imp.state==IMP_ASKING && r.id==g->imp.ask) {
             if (r.data.len) {
-                importread(g, r.data);
+                importread(g, g->frame, r.data);
             } else {
                 g->imp.state = IMP_IDLE;  // cancelled
             }
@@ -9541,7 +11640,7 @@ static void ontask(Gui *g, Record r)
     case TASK_ATTACH:
         g->attpend &= r.id != g->attask;  // answered, or cancelled
         if (r.id==g->attask && g->attsess && r.data.len) {
-            Str err = attachfile(g, g->attsess, r.data);
+            Str err = attachfile(g, &g->frame, g->attsess, r.data);
             if (err.len) {
                 setnote(g, g->attsess, concat(&g->frame, "not attached: ", err), 1);
             }
@@ -9575,7 +11674,13 @@ static void ontask(Gui *g, Record r)
         mcpback(g, r);
         return;
     case TASK_TOAST:
-        toastbg(g, r.data);
+        toastbg(g, g->frame, r.data);
+        return;
+    case TASK_OPENFILE:
+        if (r.id == g->fask.p.id) {
+            g->fask.opening = 0;
+            fileanswer(g, r.data);
+        }
         return;
     case HTTP_HEAD:
     case HTTP_BODY:
@@ -9699,15 +11804,15 @@ static void guideploy(Gui *g, Str name)
 // Why Deploy engine or Update engine cannot run for a remote, or null:
 // one under way, or a path in its section naming the engine there,
 // which connecting uses instead of a deployed one.
-static Str deploywhy(Gui *g, GuiHost *h, Str name)
+static Str deploywhy(Gui *g, Arena scratch, GuiHost *h, Str name)
 {
     Reach l = remotelink(g, name);
     if (h && updating(h)) {
         return "Deploying already";
     } else if (!l.ssh.len && !l.wsl.len && !l.exec.len) {
         return "Its section has no ssh destination (or wsl, or exec)";
-    } else if (linkbad(g->frame, l).len) {
-        return linkbad(g->frame, l);
+    } else if (linkbad(scratch, l).len) {
+        return linkbad(scratch, l);
     } else if (remoteset(g, name, "path").len) {
         return "Its section's path names the engine there, which connecting runs instead";
     }
@@ -9894,10 +11999,10 @@ static b32 ctrlisted(Gui *g)
 static void ctrsessions(Gui *g, GuiCtr *c);
 
 // A container's host, made if missing, keeping the main host's Trash.
-static GuiHost *ctrhost(Gui *g, GuiCtr *c)
+static GuiHost *ctrhost(Gui *g, Arena scratch, GuiCtr *c)
 {
     if (!c->h) {
-        Arena a = g->frame;
+        Arena a = scratch;
         Str   n = concat(&a, "ctr:", c->c.name);
         c->h = findhost(g, GH_REMOTE, n);
         c->h = c->h ? c->h : addhost(g, GH_REMOTE, n);
@@ -9922,7 +12027,7 @@ static void ctrload(Gui *g)
         c->made = 1;
         c->next = g->ctrs;
         g->ctrs = c;
-        ctrhost(g, c);
+        ctrhost(g, a, c);
         ctrsessions(g, c);
     }
 }
@@ -9945,31 +12050,40 @@ static void ctrsessions(Gui *g, GuiCtr *c)
 }
 
 // Keep the sessions a container holds now in its container.ini.
-static void ctrkeep(Gui *g, GuiCtr *c)
+static void ctrkeep(Gui *g, Arena scratch, GuiCtr *c)
 {
     Slice<CtrSess> l = {};
     for (GuiSession *s = g->sessions; s; s = s->next) {
         if (s->host==c->h && !s->gone && s->listed && !s->parent.len) {
+            // Its own copy of the title, which lives in the view's
+            // arena, released when the session closes: the last one
+            // kept if it is the same
             CtrSess k = {s->sid, sesstitle(s)};
+            Str     t = {};
+            for (iz i = 0; i < c->c.sessions.len; i++) {
+                CtrSess o = c->c.sessions[i];
+                t = o.sid==k.sid && o.title==k.title ? o.title : t;
+            }
+            k.title = t.len ? t : clone(&g->perm, k.title);
             l = push(&g->perm, l, k);
         }
     }
     c->c.sessions = l;
     if (c->made) {
-        ctrsave(g->os, g->frame, g->statedir, &c->c);
+        ctrsave(g->os, scratch, g->statedir, &c->c);
     }
 }
 
 // Whether a container is running to be connected to; if not, starting
 // it, to connect once it has, unless it is in the Trash.
-static b32 ctrready(Gui *g, GuiCtr *c)
+static b32 ctrready(Gui *g, Arena scratch, GuiCtr *c)
 {
-    GuiHost *h = ctrhost(g, c);
+    GuiHost *h = ctrhost(g, scratch, c);
     if (c->c.trashed) {
         // Asked to connect, so out of the Trash, its sessions left there
         c->c.trashed = 0;
         c->stopafter = 0;
-        ctrsave(g->os, g->frame, g->statedir, &c->c);
+        ctrsave(g->os, scratch, g->statedir, &c->c);
     }
     if (c->state == "running") {
         return 1;
@@ -9999,24 +12113,26 @@ static b32 ctrstartable(Gui *g, GuiCtr *c)
 }
 
 // New session on a container once it is up, starting it first.
-static void ctrnewafter(Gui *g, GuiCtr *c)
+static void ctrnewafter(Gui *g, Arena scratch, GuiCtr *c)
 {
     c->newafter = 1;
-    remoteconnect(g, g->frame, ctrhost(g, c)->name);
+    remoteconnect(g, scratch, ctrhost(g, scratch, c)->name);
 }
 
 // Make a container for a new session, from image, with folder copied
 // in, mounted, or neither (ws, CTR_*), and connect to it once made, its
 // session then started as the rest says (guinew). Returns why it cannot
-// start, else null.
-static Str ctrnew(Gui *g, Str image, i32 ws, Str folder, b32 net, Str ep, Str model,
-                  Str role, b32 plan)
+// start, in a, else null.
+static Str ctrnew(Gui *g, Arena *a, Str image, i32 ws, Str folder, b32 net, Str ep,
+                  Str model, Str role, b32 plan)
 {
     image  = trim(image);
     folder = trim(folder);
     HomePath hp = ws==CTR_EMPTY ? HomePath{} :
-                  tildepath(&g->frame, folder, g->main->home, HOST_WINDOWS);
+                  tildepath(a, folder, g->main->home, HOST_WINDOWS);
     folder = hp.path;
+    // In a, past folder, not a copy of it, which is gone on return
+    Arena scratch = carve(a, 1<<16);
     if (!g->ctrrt.up) {
         return g->ctrrt.why.len ? g->ctrrt.why : Str("no container runtime answers");
     } else if (!image.len) {
@@ -10027,14 +12143,12 @@ static Str ctrnew(Gui *g, Str image, i32 ws, Str folder, b32 net, Str ep, Str mo
         return "Choose a folder";
     } else if (hp.err.len) {
         return hp.err;
-    } else if (ws != CTR_EMPTY && os_stat(g->os, g->frame, folder).type != STAT_DIR) {
+    } else if (ws != CTR_EMPTY && os_stat(g->os, scratch, folder).type != STAT_DIR) {
         return "No such folder here";
     }
-    // In the frame itself, not a copy of it, which is gone on return
-    Arena scratch = carve(&g->frame, 1<<16);
-    Str   noeng   = ctrnoengine(g->os, &g->frame, scratch);
+    Str noeng = ctrnoengine(g->os, a, scratch);
     if (noeng.len) {
-        noeng = clone(&g->frame, noeng);  // as a sentence, for the dialog
+        noeng = clone(a, noeng);  // as a sentence, for the dialog
         noeng.data[0] = noeng[0]>='a' && noeng[0]<='z' ? (u8)(noeng[0]-32) : noeng[0];
         return noeng;
     }
@@ -10055,19 +12169,19 @@ static Str ctrnew(Gui *g, Str image, i32 ws, Str folder, b32 net, Str ep, Str mo
     c->plan        = plan;
     c->next = g->ctrs;
     g->ctrs = c;
-    GuiHost *h = ctrhost(g, c);
+    GuiHost *h = ctrhost(g, scratch, c);
     h->state = RS_CONNECTING;
     h->msg   = "making the container";
     if (!ctrjob(g, CJOB_CREATE, c)) {
         c->removed = 1;
         return c->err;
     }
-    guilog(g, concat(&g->frame, concat(&g->frame, "container ", c->c.name),
-                     concat(&g->frame, ": making it from ", image)));
+    guilog(g, concat(a, concat(a, "container ", c->c.name),
+                     concat(a, ": making it from ", image)));
     return {};
 }
 
-static void newsession(Gui *);
+static void newsession(Gui *, Str group = {});
 
 // A container's host changed, as onremote heard: its new session, once
 // up, and one that stopped meanwhile.
@@ -10089,7 +12203,7 @@ static void ctrremote(Gui *g, GuiHost *h, i32 was)
         GuiSession *s = findsess(g, h, c->restore);
         c->restore = {};
         if (s) {
-            guitrash(g, s, 0);
+            guitrash(g, g->frame, s, 0);
         }
     } else if (h->state==RS_FAILED && find(h->msg, "is not running")>=0) {
         c->state = "exited";  // so that connecting starts it
@@ -10116,7 +12230,7 @@ static void ctrgone(Gui *g, GuiCtr *c)
 static void ctrdelete(Gui *g, GuiCtr *c)
 {
     ctrgone(g, c);
-    if (c->made) {
+    if (c->made) {  // else once made, if being made (ctrdone)
         ctrjob(g, CJOB_REMOVE, c);
     }
 }
@@ -10137,12 +12251,12 @@ static void ctrstop(Gui *g, GuiCtr *c)
 
 // Its last session into the Trash: the container stops, and the window
 // keeps its sessions, as in the Trash.
-static void ctrtrash(Gui *g, GuiCtr *c)
+static void ctrtrash(Gui *g, Arena scratch, GuiCtr *c)
 {
     i64 now = os_time(g->os);
-    ctrkeep(g, c);
+    ctrkeep(g, scratch, c);
     c->c.trashed = now;
-    ctrsave(g->os, g->frame, g->statedir, &c->c);
+    ctrsave(g->os, scratch, g->statedir, &c->c);
     for (GuiSession *s = g->sessions; s; s = s->next) {
         if (s->host==c->h && !s->gone) {
             s->trashed = now;
@@ -10153,19 +12267,19 @@ static void ctrtrash(Gui *g, GuiCtr *c)
 
 // And back, with root s: connecting starts it again, and then s leaves
 // its Trash there too (ctrremote).
-static void ctrrestore(Gui *g, GuiCtr *c, GuiSession *s)
+static void ctrrestore(Gui *g, Arena scratch, GuiCtr *c, GuiSession *s)
 {
     c->c.trashed = 0;
     c->restore   = clone(&g->perm, s->sid);
     c->stopafter = 0;
-    ctrsave(g->os, g->frame, g->statedir, &c->c);
-    remoteconnect(g, g->frame, c->h->name);
+    ctrsave(g->os, scratch, g->statedir, &c->c);
+    remoteconnect(g, scratch, c->h->name);
     scheddirty(&g->sched);
 }
 
 // Delete s while its container is stopped: it goes here and from the
 // container's ini, and the container with the last.
-static void ctrforget(Gui *g, GuiCtr *c, GuiSession *s)
+static void ctrforget(Gui *g, Arena scratch, GuiCtr *c, GuiSession *s)
 {
     for (GuiSession *k = g->sessions; k; k = k->next) {
         if (k!=s && k->host==c->h && !k->gone && sessroot(g, k)==s) {
@@ -10173,7 +12287,7 @@ static void ctrforget(Gui *g, GuiCtr *c, GuiSession *s)
         }
     }
     sessgone(g, s);
-    ctrkeep(g, c);
+    ctrkeep(g, scratch, c);
     for (GuiSession *k = g->sessions; k; k = k->next) {
         if (k->host==c->h && !k->gone && k->listed) {
             return;
@@ -10271,7 +12385,7 @@ static void ctrdone(Gui *g, Record r)
             }
             Str st = ctrstateof(out, k->c.name);
             k->state = clone(&g->perm, st.len ? st : Str("gone"));
-            GuiHost *h = ctrhost(g, k);
+            GuiHost *h = ctrhost(g, a, k);
             if (k->state=="running" && !k->c.trashed && !h->r && !h->userclosed) {
                 remoteconnect(g, a, h->name);
             } else if (k->state == "gone") {
@@ -10291,7 +12405,11 @@ static void ctrdone(Gui *g, Record r)
                              concat(&a, ": not made: ", c->err)));
             break;
         }
-        c->made  = 1;
+        c->made = 1;
+        if (c->removed) {
+            ctrjob(g, CJOB_REMOVE, c);  // deleted while it was being made
+            break;
+        }
         c->state = "running";
         remoteconnect(g, a, c->h->name);
         break;
@@ -10361,7 +12479,7 @@ static void ctrnoted(Gui *g, Record r)
 // that closing it leaves the host as it was.
 
 static void saveini(Gui *, b32 last);
-static void gui_close(Gui *);
+static void gui_close(Gui *, Arena);
 
 static Str hostlockpath(Arena *a, Str statedir)
 {
@@ -10413,7 +12531,7 @@ enum {
     TOAST_DONE,
 };
 
-static void gui_tray(Gui *, i32);
+static void gui_tray(Gui *, Arena, i32);
 
 // Whether a record of s, by its seq and epoch ms ts, was history as s
 // was opened: the replay before an open's reply, else what the reply
@@ -10480,24 +12598,26 @@ static i32 toastasks(Gui *g, GuiSession *root, i64 now, GuiSession **who, ViewTo
     return n;
 }
 
-// A refusal: said once in the log for each cause.
+// A refusal: said once in the log for each cause, the line made in perm
+// with the cause, as it is kept anyway, so that it needs no scratch.
 static void toastrefused(Gui *g, Str why)
 {
     if (why != g->toastwhy) {
-        g->toastwhy = clone(&g->perm, why);
-        guilog(g, concat(&g->frame, "desktop notifications: ", g->toastwhy));
+        Str head = "desktop notifications: ";
+        Str line = concat(&g->perm, head, why);
+        g->toastwhy = cuthead(line, head.len);
+        guilog(g, line);
     }
 }
 
 // Make the platform ready for toasts, once they are wanted.
-static void toastready(Gui *g)
+static void toastready(Gui *g, Arena scratch)
 {
     if (g->toastprep || !g->notify || (g->drive && !g->realtoast)) {
         return;
     }
     g->toastprep = 1;
-    Arena a   = g->frame;
-    Str   why = os_guitoastprep(g->os, &a);
+    Str why = os_guitoastprep(g->os, &scratch);
     if (why.len) {
         toastrefused(g, why);
     }
@@ -10633,6 +12753,62 @@ static void toastlook(Gui *g)
     }
 }
 
+// Whether a session works unattended, which [ui] keep_awake holds the
+// system awake for: open here, its host there, its turn running, but
+// not paused (once the pause begins, at its next request), nor waiting
+// for the user's answer, which may be a long wait, nor for subagents,
+// which count for themselves, so that one's ask counts for neither. A
+// session not open here is left out: its listed state is not kept up.
+static b32 sessworking(Gui *g, GuiSession *s)
+{
+    View    *v    = s->view;
+    GuiHost *h    = s->host;
+    b32      live = h->kind==GH_ENGINE ? !g->enginegone : h->up && !h->closing;
+    return v && live && !s->gone && !s->readonly && v->busy && !v->asks &&
+           v->state!=LIVE_PAUSED && v->state!=LIVE_TASK;
+}
+
+// The platform could not hold the system awake, why a literal: said in
+// the log, once for each reason.
+static void gui_awakefail(Gui *g, Str why)
+{
+    if (why != g->awakewhy) {
+        Str head = "keep_awake: ";
+        Str line = concat(&g->perm, head, why);
+        g->awakewhy = cuthead(line, head.len);
+        guilog(g, line);
+    }
+}
+
+// Hold the system awake, or let go, if not already.
+static void awakeset(Gui *g, b32 on)
+{
+    if (on != g->awake) {
+        g->awake = on;
+        Str why = os_guiawake(g->os, on);
+        if (why.len) {
+            gui_awakefail(g, why);
+        }
+    }
+}
+
+// After the mail, and after a frame applies records held back for it:
+// the system held awake while a session works, if [ui] keep_awake,
+// else let go. In the background, never: its views stand still. The
+// shown session's latest state may be among those held back, as a
+// pause begun, which a minimized window draws no frame to apply.
+static void awakepass(Gui *g)
+{
+    if (g->keepawake && !g->bg && g->sched.minimized && g->pending.len) {
+        flushdeltas(g);
+    }
+    b32 want = 0;
+    for (GuiSession *s = g->sessions; g->keepawake && !g->bg && s && !want; s = s->next) {
+        want = sessworking(g, s);
+    }
+    awakeset(g, want);
+}
+
 // Each frame, after drawing: the shown session's branch, or its changes
 // too while the Changes pane shows, asked for as gitnext says once they
 // may have changed (gitstale), else a frame wanted when it allows.
@@ -10643,6 +12819,9 @@ static void guigit(Gui *g)
     b32         pane    = g->changesshown;
     if (s && ((focused && !g->gitfocused) || (pane && !g->gitpane))) {
         s->git.stale = 1;
+    }
+    if (focused && !g->gitfocused) {
+        guiofferask(g);  // the user's skills may have changed meanwhile
     }
     g->gitfocused = focused;
     g->gitpane    = pane;
@@ -10694,8 +12873,9 @@ static void gui_toasted(Gui *g, i32 id)
     toastgone(g, root);
     g->toastclicks++;
     guilog(g, "a toast was clicked: to its session");
-    gui_tray(g, TRAY_OPEN);  // back from the background, or raised
+    gui_tray(g, g->frame, TRAY_OPEN);  // back from the background, or raised
     if (!sel->gone) {
+        navjump(g);
         guiselect(g, sel);
     }
     scheddirty(&g->sched);
@@ -10718,7 +12898,7 @@ static void gui_toastfail(Gui *g, i32 id, Str why)
 // stopped by itself ("SID\nWHY\nSEQ\nTEXT"): a toast, whose click brings
 // the window back on it. The turn's end is marked as told of, so that
 // the window, back, does not tell of it again.
-static void toastbg(Gui *g, Str msg)
+static void toastbg(Gui *g, Arena scratch, Str msg)
 {
     Cut sid  = cut(msg, '\n');
     Cut why  = cut(sid.tail, '\n');
@@ -10733,7 +12913,7 @@ static void toastbg(Gui *g, Str msg)
     }
     Int n = parseint(seq.head);
     s->endmark = n.ok && n.val>s->endmark ? n.val : s->endmark;
-    Arena a  = g->frame;
+    Arena a  = scratch;
     Str   ti = s->view ? toasttitle(&a, s->view, s->title)
                        : s->title.len ? s->title : Str("Prospero");
     Str   bo = why.head=="budget" ? Str("Stopped at the step budget") :
@@ -10744,10 +12924,10 @@ static void toastbg(Gui *g, Str msg)
 }
 
 // [ui] notify, as read or set
-static void setnotify(Gui *g, u32 notify)
+static void setnotify(Gui *g, Arena scratch, u32 notify)
 {
     g->notify = notify;
-    toastready(g);
+    toastready(g, scratch);
 }
 
 // The window goes, and the tray icon stays, if there is one. Never from
@@ -10760,6 +12940,7 @@ static void shed(Gui *g)
     saveini(g, 0);
     flushdeltas(g);
     toastclear(g);  // its asks are denied now, unattended
+    awakeset(g, 0);  // no mail here to say when to let go: the host's now
     g->bg     = 1;
     g->shedat = g->total.frames;
     schedminimize(&g->sched, 1);  // no frames, whatever is owed or busy
@@ -10768,7 +12949,12 @@ static void shed(Gui *g)
     if (!g->trayup) {
         g->trayup = os_trayopen(g->os, "Prospero: sessions running in the background");
     }
+    g->drag = {};  // its platform's word of leaving goes with the window
     os_guished(g->os);
+    // The renderer is gone, and with it every texture it had (its
+    // Shutdown destroys them): the dying ones' pixels go now, as no
+    // frame runs to reap them until the window is back
+    imgreap(g);
     guilog(g, g->trayup ? Str("the window is gone; the tray icon brings it back")
                         : Str("the window is gone; there is no tray here to bring it back"));
 }
@@ -10796,7 +12982,9 @@ static b32 gobackground(Gui *g)
         // calls it makes for thin hosts end here. The terminals hang up,
         // having no window to show them.
         guirelaylostall(g, newarena(g->cmdr), "this computer's window closed");
+        blgone(g);
         termcloseall(g);
+        filesrelease(g);     // the files, read again when shown
         termcloseengine(g);  // and those whose term.open is still in flight
         Arena hp = newarena(os_reserve(g->os, (iz)1<<30));
         g->host  = hp.beg ? newhost(g->os, &hp, g->frame, &hc, &why) : 0;
@@ -10824,13 +13012,15 @@ static b32 gobackground(Gui *g)
         return 0;
     }
     closehosts(g);  // the others forget this window
-    Arena a = g->frame;
-    Buf   b(&a, 128);
-    print(&b, "running in the background as host ");
-    print(&b, (i64)os_pid(g->os));
-    print(&b, ", at ");
-    print(&b, h->endpoint);
-    guilog(g, finish(&b));
+    {
+        Arena a = g->frame;  // done with before shed saves the layout
+        Buf   b(&a, 128);
+        print(&b, "running in the background as host ");
+        print(&b, (i64)os_pid(g->os));
+        print(&b, ", at ");
+        print(&b, h->endpoint);
+        guilog(g, finish(&b));
+    }
     shed(g);
     return 1;
 }
@@ -10838,14 +13028,14 @@ static b32 gobackground(Gui *g)
 // Bring the window back, in a process that hosts: a client of its own
 // host, as another process's window would be, its views taking up from
 // where they were.
-static void reopen(Gui *g)
+static void reopen(Gui *g, Arena scratch)
 {
     if (!g->bg) {
         os_guiraise(g->os);
         return;
     }
     i64 frames = g->total.frames;  // before the opening draws any
-    if (!os_guiopen(g->os, g, PROSPERO_TITLE)) {
+    if (!os_guiopen(g->os, g, scratch, PROSPERO_TITLE)) {
         guilog(g, "cannot open a window");
         return;
     }
@@ -10855,7 +13045,7 @@ static void reopen(Gui *g)
     schedminimize(&g->sched, 0);
     schedforce(&g->sched);
 
-    Arena    a   = g->frame;
+    Arena    a   = scratch;
     Buf      b(&a, 32);
     print(&b, (i64)os_pid(g->os));
     GuiHost *own = findhost(g, GH_LOCAL, finish(&b));
@@ -10907,24 +13097,29 @@ static void shednow(Gui *g)
 // the Session menu's Settings..., macOS's application menu's.
 static void opensettings(Gui *g)
 {
+    navjump(g);
     setpane(g, PANE_SETTINGS, 1);
     g->cfgfindkey = 1;
     scheddirty(&g->sched);  // shown already, for a pick that brings no input
 }
 
 // A pick from the tray icon's menu (or the checklist's, as if).
-static void gui_tray(Gui *g, i32 item)
+static void gui_tray(Gui *g, Arena scratch, i32 item)
 {
     switch (item) {
     case TRAY_OPEN:
         if (g->host) {
-            reopen(g);
+            reopen(g, scratch);
         } else {
             os_guiraise(g->os);
         }
         break;
     case TRAY_SETTINGS:
         opensettings(g);
+        break;
+    case TRAY_CLOSEKEY:
+        g->closekey = 1;
+        scheddirty(&g->sched);
         break;
     case TRAY_STOPALL:
         if (g->host) {
@@ -10942,7 +13137,7 @@ static void gui_tray(Gui *g, i32 item)
             hoststop(g->host, 1);
             closehosts(g);
         } else if (!g->host) {
-            gui_close(g);
+            gui_close(g, scratch);
         }
         break;
     }
@@ -10963,9 +13158,9 @@ static void raisenow(Gui *g)
     if (g->bg) {
         os_guitoken(g->os, g->raisetoken);
     }
-    gui_tray(g, TRAY_OPEN);
+    gui_tray(g, g->frame, TRAY_OPEN);
     for (iz i = 0; i < g->raisedirs.len; i++) {
-        opendirnew(g, g->raisedirs[i], "another launch asked");
+        opendirnew(g, g->frame, g->raisedirs[i], "another launch asked");
     }
     g->raisedirs = {};
 }
@@ -10976,10 +13171,10 @@ static void raisenow(Gui *g)
 // its door opens with its window), and exit. Returns the exit status.
 // The session starts in the window's process, so it has that one's
 // environment, not this one's.
-static i32 handoff(Gui *g)
+static i32 handoff(Gui *g, Arena scratch)
 {
     Os   *os    = g->os;
-    Arena a     = g->frame;
+    Arena a     = scratch;
     Str   token = os_getenv(os, &a, "XDG_ACTIVATION_TOKEN");
     Knock k     = knock(os, &g->perm, a, g->statedir, token, g->opendir, DOOR_FIND,
                         os_guiletfront);
@@ -11008,13 +13203,18 @@ static i32 handoff(Gui *g)
     return 1;
 }
 
-static void gui_close(Gui *);
+static void gui_close(Gui *, Arena);
 static void setzoom(Gui *, f32);
 static void zoomby(Gui *, i32);
 static void setpane(Gui *, i32, b32);
 
+#include "ime.cpp"
 #include "ui.cpp"
 #include "term.cpp"
+#include "files.cpp"
+#include "navgui.cpp"  // after files.cpp and term.cpp: FileTab, TermTab
+#include "a11y_imgui.cpp"
+#include "builtin.cpp"
 
 
 // The fake agent
@@ -11466,6 +13666,101 @@ static void gui_input(Gui *g, i32 kind)
         g->lastkey = os_ticks(g->os);
         ImGui::GetIO().ConfigInputTextCursorBlink = 1;
     }
+    if (g->drag.on && (kind==INPUT_MOVE || kind==INPUT_BUTTON)) {
+        // No platform moves or clicks a window's pointer while a drag is
+        // over it: the drag ended unsaid (X11's refused drop; macOS's
+        // failed ones end through draggingEnded:). Not a wheel, which
+        // macOS passes on mid-drag, nor keys and focus, which reach a
+        // window a drag hovers
+        g->drag.on = 0;
+        guilog(g, "drag ended by input");
+    }
+}
+
+// Whether a drop of l at x, y (if at) would be refused there, between
+// frames by what the last one left (dropfacts), as nothing moves while
+// a drag goes on; inside one (a COM call's reentry), its verdict.
+static b32 gui_dragrefuse(Gui *g, f32 x, f32 y, b32 at, DropLoad l)
+{
+    if (g->sched.inframe) {
+        return g->drag.refused;
+    }
+    Arena scratch = g->frame;
+    return dropwhere(&scratch, dropfacts(g, x, y, at), l).refuse;
+}
+
+// Files dragged over the window (DRAG_OVER), at x, y in ImGui's units
+// if at, else over its title bar, holding n items of kind (DRAGLOAD_*),
+// dirs of them folders, as far as the platform knows; or gone
+// (DRAG_LEAVE). Returns whether a drop there would be refused, for the
+// platform to say so. A frame follows a change alone: the platforms
+// repeat themselves as a drag rests. Leaving applies at once, inside a
+// frame too, being said only once; an OVER inside a frame changes
+// nothing, the next one coming soon enough.
+static b32 gui_dragover(Gui *g, i32 how, f32 x, f32 y, b32 at, i32 kind, i32 n, i32 dirs)
+{
+    DragOver *d = &g->drag;
+    g->woke |= WOKE_OTHER;
+    if (how == DRAG_LEAVE) {
+        if (d->on) {
+            d->on = 0;
+            scheddirty(&g->sched);
+            guilog(g, "drag left");
+        }
+        return 0;
+    } else if (g->sched.inframe) {
+        return d->refused;
+    }
+    DropLoad l = {kind, n, dirs};
+    d->refused = gui_dragrefuse(g, x, y, at, l);
+    if (d->on && d->x==x && d->y==y && d->at==at &&
+            d->load.kind==kind && d->load.n==n && d->load.dirs==dirs) {
+        return d->refused;
+    }
+    if (!d->on) {
+        Arena a = g->frame;
+        Buf   b(&a, 128);
+        print(&b, "drag over the window: ");
+        print(&b, kind==DRAGLOAD_FILES ? Str("files") : kind==DRAGLOAD_TEXT ? Str("text") :
+                  kind==DRAGLOAD_OTHER ? Str("other") : Str("not known"));
+        if (kind == DRAGLOAD_FILES) {
+            print(&b, ", ");
+            print(&b, (i64)n);
+            print(&b, " items, ");
+            print(&b, (i64)dirs);
+            print(&b, " folders");
+        }
+        print(&b, at ? Str("") : Str(", over the title bar"));
+        guilog(g, finish(&b));
+    }
+    d->on   = 1;
+    d->x    = x;
+    d->y    = y;
+    d->at   = at;
+    d->load = l;
+    scheddirty(&g->sched);
+    return d->refused;
+}
+
+// Where a drop of the files dragged over the window would go, for the
+// frame to outline and say (drawdragover): after ImGui's NewFrame, which
+// knows what was where, and before the places are drawn (dragplace).
+static void dragwhere(Gui *g)
+{
+    DragOver *d = &g->drag;
+    d->shown = 0;
+    for (i32 i = 0; i < DROPTO_COUNT; i++) {
+        d->place[i] = {};
+    }
+    if (!d->on) {
+        return;
+    }
+    DropWhere w = dropwhere(&g->frame, dropfacts(g, d->x, d->y, d->at), d->load);
+    d->to      = w.to;
+    d->amber   = w.amber;
+    d->refused = w.refuse;
+    fieldput(d->label, w.label);
+    fieldput(d->detail, w.detail);
 }
 
 static b32 drivewaitdone(Gui *g);
@@ -11521,6 +13816,7 @@ static void drainmail(Gui *g, i64 now)
     }
 
     other |= drainedit(g);
+    blflush(g);
 
     // The other hosts': let go while closing, or in the background
     for (GuiHost *h = g->hosts, *next; h; h = next) {
@@ -11544,10 +13840,17 @@ static void drainmail(Gui *g, i64 now)
         }
     }
 
-    // Other threads' outcomes, while hosting too
+    // Other threads' outcomes, while hosting too. A file worker's makes
+    // no frame of its own: what it changes asks for one (guifsdone)
     {
         Mail m = mailtake(g->tasks);
         for (Record r = mailnext(&m); r.ok; r = mailnext(&m)) {
+            if (r.type == TASK_FS) {
+                if (g->fs) {
+                    fsdone(g->fs, r, g->fsmem);
+                }
+                continue;
+            }
             ontask(g, r);
             other = 1;
         }
@@ -11591,6 +13894,7 @@ static void drainmail(Gui *g, i64 now)
     }
     kidsweep(g);  // subagents on other hosts, as the records name them
     toastpass(g);
+    awakepass(g);
     if (g->drive && g->drivewait && drivewaitdone(g)) {
         other = 1;
     }
@@ -11612,6 +13916,8 @@ static void drainmail(Gui *g, i64 now)
             schedat(s, g->lastjobs+JOBS_PERIOD, DUE_STREAM);
         }
     }
+    planreadgo(g);  // an ssh remote's plan, once its host is up
+    guifstick(g);   // the file workers' next deadline, if any
 }
 
 // The wake flag was cleared: drain the mail, timed, since its work
@@ -11631,6 +13937,34 @@ static void gui_wake(Gui *g)
     }
 }
 
+static void gui_drop(Gui *, Str, b32, f32, f32, b32);
+
+// Hold what a platform hook delivered inside a frame (GuiLater).
+static void guihold(Gui *g, GuiLater l)
+{
+    g->later = push(&g->perm, g->later, l);
+    scheddirty(&g->sched);  // a frame, after which they go
+}
+
+// What came inside the frame just ended, in order: the wake first.
+static void guilater(Gui *g)
+{
+    if (g->wakelater) {
+        g->wakelater = 0;
+        gui_wake(g);
+    }
+    for (iz i = 0; i < g->later.len; i++) {
+        GuiLater *l = &g->later[i];
+        switch (l->kind) {
+        case LATER_TRAY:      gui_tray(g, g->frame, l->item);          break;
+        case LATER_TOAST:     gui_toasted(g, l->item);                 break;
+        case LATER_TOASTFAIL: gui_toastfail(g, l->item, "refused");    break;
+        case LATER_DROP:      gui_drop(g, l->path, 0, l->x, l->y, l->at); break;
+        }
+    }
+    g->later.len = 0;
+}
+
 // The user asked to close the window, or to quit: at once with nothing
 // running, which needs no frame (the window may be minimized, or quit
 // from the Dock while covered). Otherwise the UI asks first (ui.cpp),
@@ -11640,17 +13974,17 @@ static void gui_wake(Gui *g)
 // with no window, as from a signal or a logout, everything stops as the
 // tray's Quit stops it. Sessions at work on other hosts (remote, or in
 // the background) run on whatever happens, and the dialog says so.
-static void gui_close(Gui *g)
+static void gui_close(Gui *g, Arena scratch)
 {
     if (g->bg) {
-        gui_tray(g, TRAY_QUIT);
+        gui_tray(g, scratch, TRAY_QUIT);
         return;
     } else if (g->host) {
         shedlater(g, 0);
         return;
     }
-    if (!g->quitting && !running(g) && !elsewhere(g) && !termbusy(g)) {
-        startquit(g);
+    if (!g->quitting && !running(g) && !jobbing(g) && !elsewhere(g) && !termbusy(g)) {
+        startquit(g, scratch);
         return;
     }
     g->closereq = 1;
@@ -11689,22 +14023,69 @@ static void gui_modal(Gui *g, b32 inmodal)
 
 static void addsysfonts(Gui *);
 
+// Before a new text size: what is at the top edge of a session's
+// transcript, found in the old size's layouts, for drawtranscript to put
+// back in the new ones, as a new width does. Not if it follows its end,
+// nor if it was never drawn. A place still waiting from an earlier size
+// stays, as no layout of its scroll's size is left.
+static void sizekeep(Gui *g, GuiSession *gs, f32 charw, f32 lineh)
+{
+    View        *v = gs->view;
+    ImGuiWindow *w = gs->win;
+    if (gs->sizeview || !v || !w || gs->stick || v->lastw<=0) {
+        return;
+    }
+    f32 y = w->Scroll.y;
+    if (w->ScrollTarget.y < FLT_MAX) {
+        y = w->ScrollTarget.y;
+    }
+    y = y<0 ? 0 : y>w->ScrollMax.y ? w->ScrollMax.y : y;
+    viewtops(v, v->lastw, charw, lineh);
+    Anchor an = viewanchor(v, &g->measure, v->lastw, g->scale, v->head, y);
+    if (an.msg >= 0) {
+        gs->sizeview = v;
+        gs->sizeat   = an;
+    }
+}
+
 // Text at its size: [ui] font_size, zoomed, at the display's scale, in
 // ImGui's widgets and the transcript alike, whose layouts for the old
-// size go. Never inside a frame, which would mix sizes (setzoom).
+// size go, each transcript keeping its place (sizekeep). Never inside a
+// frame, which would mix sizes (setzoom).
 static void fontsize(Gui *g)
 {
+    // Only for a new size: fonts merely added (addsysfonts) leave the
+    // place be, and are not to be measured until a frame begins. Nor is
+    // the first size, as the window opens (gui_scale): no frame has
+    // begun (fonts.gen), so stylebaked's slots hold nothing yet, and no
+    // transcript has been drawn to keep a place in (#74).
+    f32 was = g->fonts.size;
+    if (was>0 && g->fonts.gen && was!=g->fontbase*g->zoom*g->scale) {
+        FontMetrics fm    = fontmetrics(&g->fonts, 0);
+        f32         charw = fontadvance(&g->fonts, 0, 'n');
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            sizekeep(g, s, charw, fm.lineh);
+        }
+        sizekeep(g, &g->nosession, charw, fm.lineh);
+    }
+
     ImGuiStyle &st = ImGui::GetStyle();
     st.FontSizeBase  = g->fontbase;
     st.FontScaleMain = g->zoom;
     st.FontScaleDpi  = g->scale;
     g->fonts.size    = g->fontbase * g->zoom * g->scale;
+    g->fonts.gen++;  // sizekeep's bakes, of the old size (stylebaked)
     g->fontdirty     = 0;
+    // How far into its line the top edge is grows with the text
+    f64 ratio = was>0 ? g->fonts.size/was : 1;
     for (GuiSession *s = g->sessions; s; s = s->next) {
+        s->sizeat.dy *= ratio;
         if (s->view) s->view->topsdirty = 1;
     }
+    g->nosession.sizeat.dy *= ratio;
     g->nosession.view->topsdirty = 1;
     cachereset(g->vcache, 1);  // layouts for the old font size
+    filesfont(g);
     schedforce(&g->sched);
 }
 
@@ -11729,6 +14110,7 @@ static void setzoom(Gui *g, f32 zoom)
     zoom = zoom<lo ? lo : zoom>hi ? hi : zoom;
     if (zoom != g->zoom) {
         g->zoom      = zoom;
+        g->zoomat    = g->sched.now;
         g->fontdirty = 1;
         scheddirty(&g->sched);
     }
@@ -11808,14 +14190,29 @@ static void savermain(void *arg)
     for (;;) {
         mailwait(s->in, -1);
         Mail   m    = mailtake(s->in);
-        Record save = {};
-        b32    last = 0;
+        Record  save = {};
+        SaveBig big  = {};  // save's, if it is one
+        b32     last = 0;
         for (Record r = mailnext(&m); r.ok; r = mailnext(&m)) {
-            save  = r;
             last |= r.type == SAVE_LAST;
+            if (r.type==SAVE_LAST && !r.data.len) {
+                continue;  // the last, its layout posted before it
+            }
+            if (big.r) {
+                os_release(s->os, big.r);  // a newer one replaces it
+                big = {};
+            }
+            if (r.type==SAVE_BIG && r.data.len==(iz)sizeof(big)) {
+                copybytes(&big, r.data.data, sizeof(big));
+            }
+            save = r;
         }
-        if (save.ok && !os_write(s->os, s->scratch, s->path, save.data)) {
+        Str data = big.r ? big.data : save.data;
+        if (save.ok && !os_write(s->os, s->scratch, s->path, data)) {
             os_print(s->os, 2, "prospero: could not save the layout\n");
+        }
+        if (big.r) {
+            os_release(s->os, big.r);
         }
         if (last) {
             os_signal(&s->done);
@@ -11851,7 +14248,24 @@ static void saveini(Gui *g, b32 last)
     char const *ini = ImGui::SaveIniSettingsToMemory(&len);
     Str  data = {(u8 *)ini, (iz)len};
     Saver *s  = g->saver;
-    if (s && mailpost(s->in, last ? SAVE_LAST : SAVE_LAYOUT, 0, data, 1)) {
+    b32    ok = 0;
+    if (s && data.len > mailmax(s->in)) {
+        // Too big to post: by reference, still through the saver, which
+        // may be writing an older one that would otherwise land last
+        Region *r = os_reserve(g->os, data.len + 64);
+        if (r) {
+            Arena   a   = newarena(r);
+            SaveBig big = {r, clone(&a, data)};
+            ok = mailpost(s->in, SAVE_BIG, 0, {(u8 *)&big, (iz)sizeof(big)}, 1);
+            ok = ok && (!last || mailpost(s->in, SAVE_LAST, 0, {}, 1));
+            if (!ok) {
+                os_release(g->os, r);
+            }
+        }
+    } else if (s) {
+        ok = mailpost(s->in, last ? SAVE_LAST : SAVE_LAYOUT, 0, data, 1);
+    }
+    if (ok) {
         if (last && !os_wait(&s->done, 5000)) {
             guilog(g, "the layout is not saved yet");
         }
@@ -11884,11 +14298,25 @@ static void saveini(Gui *g, b32 last)
 //   Fullscreen=0
 //   [Prospero][Sidebar]
 //   Sort=created
+//   View=folders
 //   Group=Work
 //   Folded=g:Work
 //   Opened=a
+//   Seen=1763100000000,20261114-101500-ab12
+//   Seen=1763100000000,20261114-102000-cd34:box
 //   [Prospero][Help]
 //   Page=plan
+//   [Prospero][Models]
+//   Recent=fake/fake:gui_b
+//   Host=box
+//   Recent=anthropic/claude-sonnet-5-5
+//   [Prospero][Files]
+//   Wrap=0
+//   Root=here,u1763100000000,s20261114-101500-ab12
+//   Tab=m,o0,t202,y0.51,p/home/me/src/notes.md
+//   Tab=*,u,o1,t1499,b1500-1504,p/home/me/src/main.c
+//   Root=remote,u1763100000000,s20261114-102000-cd34,hbox
+//   Tab=*,r,o0,p/srv/app/README
 //   [Prospero][Layout Review]
 //   Shown=Sessions,Transcript,Prompt
 //   Split=X,0.22
@@ -11901,8 +14329,18 @@ static void saveini(Gui *g, b32 last)
 // window's place is fitted to the displays as they are (place.cpp). The
 // sidebar keeps its groups' order, empty ones included, and each fold
 // the user chose by its key (sidebar.cpp), folded or opened, and its
-// order, written only when not the default, recent activity. Help keeps
-// its topic by name (help.cpp), an unknown one the first. Each layout
+// order, written only when not the default, recent activity, and for
+// each root its latest activity as of when its Transcript was last in
+// front (sessunread), by sid and a remote's host, for 90 days. Help keeps
+// its topic by name (help.cpp), an unknown one the first. Models keeps
+// the models used last on each host, newest first, for the model
+// pickers' Recent (modelpick.cpp). Files keeps
+// each root's tabs (fileset.cpp's filekeepline): a Root line, the
+// window's own (none), a session's here, or a remote's by sid and its
+// host's name, when last known alive, then its tabs in the bar's order,
+// each its flags, opened rank, place (in ems) and band, its path last,
+// %-escaped; a line that cannot be read is dropped and counted, the
+// rest kept, and Wrap is Wrap's last choice when off. Each layout
 // the user saved has a section, in the order saved (dock.cpp); one
 // that cannot be read, or named as one before it, is dropped (iniapply).
 
@@ -11921,6 +14359,12 @@ static void *iniopen(ImGuiContext *, ImGuiSettingsHandler *h, char const *name)
         g->layouts    = push(&g->perm, g->layouts, l);
         g->readlayout = &g->layouts[g->layouts.len-1];  // until the next push
         return (void *)5;
+    } else if (n == "Files") {
+        g->fkeep.at = 0;  // its lines to no record yet
+        return (void *)6;
+    } else if (n == "Models") {
+        g->recent.readhost = {};  // this computer's, until a Host line
+        return (void *)7;
     }
     return n=="Panes"   ? (void *)1 : n=="Window" ? (void *)2 :
            n=="Sidebar" ? (void *)3 : n=="Help"   ? (void *)4 : 0;
@@ -11935,6 +14379,14 @@ static void iniline(ImGuiContext *, ImGuiSettingsHandler *h, void *entry, char c
     } else if (entry == (void *)5) {
         dockline(g->readlayout, kv.head, kv.tail);
         return;
+    } else if (entry == (void *)6) {
+        if (!filekeepline(&g->fkeep, &g->perm, kv.head, kv.tail)) {
+            g->fkeep.bad++;
+        }
+        return;
+    } else if (entry == (void *)7) {
+        recentline(&g->recent, &g->perm, kv.head, kv.tail);
+        return;
     }
     Int v = parseint(kv.tail);
     if (entry == (void *)4) {
@@ -11946,11 +14398,19 @@ static void iniline(ImGuiContext *, ImGuiSettingsHandler *h, void *entry, char c
     } else if (entry == (void *)3) {
         if (kv.head == "Sort") {
             g->sidesort = kv.tail=="created" ? SIDESORT_CREATED : SIDESORT_ACTIVITY;
+        } else if (kv.head == "View") {
+            g->sideview = kv.tail=="folders" ? SIDEVIEW_FOLDERS : SIDEVIEW_GROUPS;
         } else if (kv.head=="Group" && kv.tail.len) {
             addgroup(g, kv.tail);
             g->sidedirty = 0;  // as the file has it
         } else if ((kv.head=="Folded" || kv.head=="Opened") && kv.tail.len) {
             *upsert(&g->folds, clone(&g->perm, kv.tail), &g->perm) = kv.head == "Folded";
+        } else if (kv.head == "Seen") {
+            Cut ms = cut(kv.tail, ',');
+            Int at = parseint(ms.head);
+            if (ms.ok && at.ok && at.val>0 && ms.tail.len) {
+                *upsert(&g->seenacts, clone(&g->perm, ms.tail), &g->perm) = at.val;
+            }
         }
         return;
     } else if (entry == (void *)1) {
@@ -11994,6 +14454,24 @@ static void inifolds(ImGuiTextBuffer *out, Map<b32> *m)
     }
 }
 
+// Seen lines, of the entries less than SEEN_KEEP old: an older one's
+// session is read once it is known again, or gone.
+enum : i64 { SEEN_KEEP = 90LL*24*60*60*1000 };  // ms
+static void iniseen(ImGuiTextBuffer *out, Map<i64> *m, i64 since)
+{
+    if (!m) {
+        return;
+    }
+    if (m->val > since) {
+        out->appendf("Seen=%lld,", (long long)m->val);
+        out->append((char *)m->key.data, (char *)m->key.data + m->key.len);
+        out->append("\n");
+    }
+    for (i32 i = 0; i < 4; i++) {
+        iniseen(out, m->child[i], since);
+    }
+}
+
 static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *out)
 {
     Gui *g = (Gui *)h->UserData;
@@ -12010,10 +14488,13 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
         out->appendf("Maximized=%d\n", w->max ? 1 : 0);
         out->appendf("Fullscreen=%d\n\n", w->full ? 1 : 0);
     }
-    if (g->groups.len || g->folds || g->sidesort) {
+    if (g->groups.len || g->folds || g->seenacts || g->sidesort || g->sideview) {
         out->append("[Prospero][Sidebar]\n");
         if (g->sidesort == SIDESORT_CREATED) {
             out->append("Sort=created\n");
+        }
+        if (g->sideview == SIDEVIEW_FOLDERS) {
+            out->append("View=folders\n");
         }
         for (iz i = 0; i < g->groups.len; i++) {
             Str n = g->groups[i];
@@ -12022,13 +14503,22 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
             out->append("\n");
         }
         inifolds(out, g->folds);
+        iniseen(out, g->seenacts, os_time(g->os) - SEEN_KEEP);
         out->append("\n");
     }
     if (g->helppage) {
         Str page = helpnames[g->helppage];
         out->appendf("[Prospero][Help]\nPage=%.*s\n\n", (int)page.len, page.cdata);
     }
-    Arena a = g->frame;
+    Arena a  = g->frame;
+    Str   rm = recentsection(&a, &g->recent);
+    if (rm.len) {
+        out->append((char *)rm.data, (char *)rm.data + rm.len);
+    }
+    Str   fk = filekeepsection(g, &a);
+    if (fk.len) {  // a null end would be taken for a C string's
+        out->append((char *)fk.data, (char *)fk.data + fk.len);
+    }
     for (iz i = 0; i < g->layouts.len; i++) {
         DockLayout *l = &g->layouts[i];
         Buf         b(&a, 1024);
@@ -12042,7 +14532,7 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
 }
 
 // After the layout file is read: the saved layouts that can be had, the
-// first of each name.
+// first of each name, and the Files tabs kept.
 static void iniapply(ImGuiContext *, ImGuiSettingsHandler *h)
 {
     Gui *g = (Gui *)h->UserData;
@@ -12070,6 +14560,21 @@ static void iniapply(ImGuiContext *, ImGuiSettingsHandler *h)
     }
     g->layouts.len = n;
     g->readlayout  = 0;
+
+    // The Files tabs kept, each record waiting for its root
+    filekeepdone(&g->fkeep);
+    if (g->fkeep.nowrap) {
+        g->filewrap = 0;
+    }
+    if (g->fkeep.bad) {
+        Arena a = g->frame;
+        Buf   b(&a, 128);
+        print(&b, "the layout file's Files lines: ");
+        print(&b, (i64)g->fkeep.bad);
+        print(&b, g->fkeep.bad==1 ? Str(" could not be read, and is dropped")
+                                  : Str(" could not be read, and are dropped"));
+        guilog(g, finish(&b));
+    }
 }
 
 // Read and write the window's settings with the layout file's.
@@ -12086,10 +14591,17 @@ static void addinihandler(Gui *g)
     ImGui::AddSettingsHandler(&h);
 }
 
+static b32 nosetup(Gui *);
+
 // Show or hide a pane, kept with the layout. One shown is brought to
-// the front, its tab selected.
+// the front, its tab selected. Settings, shown while nothing is set up,
+// floats wide if its place would cramp it: a newcomer sees it whole,
+// however it was asked for (#67).
 static void setpane(Gui *g, i32 pane, b32 show)
 {
+    if (show && pane==PANE_SETTINGS && nosetup(g)) {
+        g->settingswide = 1;
+    }
     show = show && paneoffered(pane);
     if (g->panes[pane] != show) {
         g->panes[pane] = show;
@@ -12097,7 +14609,11 @@ static void setpane(Gui *g, i32 pane, b32 show)
         scheddirty(&g->sched);
     }
     if (show) {
-        g->panefocus = pane + 1;
+        // Asked for, as a file opened shows Files: a layout's refocus
+        // (layoutrefocus), counted in frames, which may yet be running,
+        // must not hand its focus back to its leaf's front
+        g->panefocus   = pane + 1;
+        g->layoutfocus = 0;
     }
 }
 
@@ -12122,6 +14638,65 @@ static void snapshot(Gui *g)
     m->changing   = s->changing;
     m->busy       = s->busy;
     m->at         = s->now;
+}
+
+static void *imheapalloc(uz size, void *ud)
+{
+    ImHeap *h = (ImHeap *)ud;
+    byte   *p = (byte *)h->alloc(size+16, h->ud);
+    if (!p) {
+        return 0;
+    }
+    *(uz *)p = size;
+    __atomic_add_fetch(&h->bytes, (i64)size, __ATOMIC_RELAXED);
+    return p + 16;
+}
+
+static void imheapfree(void *ptr, void *ud)
+{
+    if (ptr) {
+        ImHeap *h = (ImHeap *)ud;
+        byte   *p = (byte *)ptr - 16;
+        __atomic_sub_fetch(&h->bytes, (i64)*(uz *)p, __ATOMIC_RELAXED);
+        h->free(p, h->ud);
+    }
+}
+
+// The memory report's gauges, what its regions alone don't say, as
+// MEMGAUGES names and values.
+static void memgauges(Gui *g, Str *names, i64 *vals)
+{
+    i64 sessions = 0;
+    i64 views    = 0;
+    for (GuiSession *s = g->sessions; s; s = s->next) {
+        sessions++;
+        views += s->view != 0;
+    }
+    ViewCache *c = g->vcache;
+    names[0] = "imheap";    vals[0] = __atomic_load_n(&g->imheap.bytes, __ATOMIC_RELAXED);
+    names[1] = "vcache";    vals[1] = c->arena.beg - c->base;
+    names[2] = "vresets";   vals[2] = c->gen;
+    names[3] = "views";     vals[3] = views;
+    names[4] = "sessions";  vals[4] = sessions;
+}
+
+// PROSPERO_MEMLOG: a line every MEMLOG_PERIOD while running, and one at
+// exit. Called from the main loop, outside frames.
+enum : i64 { MEMLOG_PERIOD = 10000000 };
+static void memlog(Gui *g)
+{
+    i64 now = os_ticks(g->os);
+    if (g->memlogfd<0 || now<g->memlogat) {
+        return;
+    }
+    g->memlogat = now + MEMLOG_PERIOD;
+    Arena     a = g->frame;
+    Str       names[MEMGAUGES];
+    i64       vals[MEMGAUGES];
+    MemReport m = memreport(g->os, &a);
+    memgauges(g, names, vals);
+    os_logwrite(g->os, g->memlogfd,
+                memline(&a, &m, os_time(g->os), names, vals, MEMGAUGES));
 }
 
 // Roll the per-second counters forward to now.
@@ -12297,13 +14872,34 @@ static void gui_frame(Gui *g)
     if (g->fontdirty) {
         fontsize(g);  // zoomed, [ui] font_size changed, or fonts added
     }
-    cachereset(g->vcache, 0);
+    if (cachereset(g->vcache, 0)) {
+        // Past its budget, as a day of long transcripts at several widths
+        // may bring it: keep an eighth (64 MiB) for the next frames to
+        // fill again (#124). Only here, at the frame's start, where nothing holds a
+        // copy of its arena; not for the forced resets of fontsize.
+        Region *r   = g->vcache->arena.region;
+        iz      was = r->committed;
+        arenadecommit(&g->vcache->arena, g->vcache->max/8, g->vcachemin);
+        if (r->committed < was) {
+            // Straight to stderr: guilog would ask for another frame, and
+            // keep the line in perm, every reset
+            Arena a = g->frame;
+            Buf   b(&a, 64);
+            print(&b, "prospero: view cache: gave back ");
+            print(&b, (i64)((was - r->committed) >> 10));
+            print(&b, " KiB\n");
+            os_print(g->os, 2, finish(&b));
+        }
+    }
+    filesframe(g);
+    guifstick(g);  // its deadline consumed by schedbegin
     if (g->held && s->now>=g->holduntil) {
         gui_wake(g);  // the hold is over: take what piled up
     }
     if (g->pending.len && s->now-g->lastcontent>=STREAM_PERIOD) {
         flushdeltas(g);
         g->lastcontent = s->now;
+        awakepass(g);  // a pause begun, say
     }
     // Not every frame with job output waiting: one a settling frame came
     // late for (App Nap), if it showed it, would owe another, and so on
@@ -12333,17 +14929,33 @@ static void gui_frame(Gui *g)
 
     imgreap(g);  // before this frame lists the textures
     os_guinewframe(g->os);
+    // A held key that types nothing (Backspace, the arrows) repeats on
+    // ImGui's timer, typed text on the OS's: the same timing for both
+    os_guikeyrepeat(g->os, &io.KeyRepeatDelay, &io.KeyRepeatRate);
     if (g->drive && g->drivemoved) {
         // The backend reads the real mouse when the window has focus and
         // the mouse is elsewhere: the script's mouse is the one
         io.AddMousePosEvent(g->drivex, g->drivey);
+    } else if (g->drag.on && !g->drive) {
+        // The backend reads the real mouse, as SDL's does when the window
+        // is key and its own pointer is elsewhere (a drag from a window
+        // behind): nothing is hovered under the drag, and no tooltip
+        // waits out its delay there
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
     }
     uishiftpaste(g);
     ImGui::NewFrame();
+    g->cmenushown = 0;
+    droproute(g);  // what was where, as NewFrame knows, before any is drawn
+    dragwhere(g);  // likewise, where a drag would go
     i64 t1 = os_ticks(g->os);
     dockwindows(g);
+    drawdragover(g);  // over all of it, its places drawn now (dragplace)
+    codelinksflush(g);  // what inline code drawn asks, here and of other hosts
+    guifstick(g);       // and the deadlines of jobs put while drawing
     i64 t2 = os_ticks(g->os);
     ImGui::Render();
+    imeendframe(g);
     i64 t3 = os_ticks(g->os);
     g->benchseg[0]  = t1 - t0;
     g->benchseg[1]  = t2 - t1;
@@ -12367,10 +14979,11 @@ static void gui_frame(Gui *g)
     }
     draftpoll(g, s);
     guigit(g);
+    guiperms(g);
     if (g->ctrs) {
         ctrpurge(g, os_time(g->os));
     }
-    if (guirelayflush(g)) {
+    if (guirelayflush(g) | blflush(g)) {
         schedat(s, s->now + 5000, DUE_APP);  // retried until there is room
     }
     if (g->quitat) {
@@ -12419,6 +15032,9 @@ static void gui_frame(Gui *g)
     rollsecond(g, s->now);
     g->total.frames++;
     g->cur.frames++;
+    for (i32 i = 0; i < BUSY_COUNT; i++) {
+        g->markbusy[i] += (busy>>i) & 1;
+    }
     g->modalframes += g->inmodal;
     g->total.presents += f.present;
     g->cur.presents   += f.present;
@@ -12499,13 +15115,22 @@ static void gui_frame(Gui *g)
     if (g->quitting && s->now>=g->quitby) {
         g->quit = 1;  // the engine did not stop in time
     }
-    while (g->drive && !g->quit &&
+    // Not from a frame a step draws before it returns (SDL's exposes, as
+    // macOS's live-resize loop sends them; Win32's WM_SIZE): a step due
+    // by then would run inside that one, ahead of what the main loop has
+    // yet to dispatch. The a11y checklist's live resize on the Mac, its
+    // frames 190 ms apart in some runs, ran on past its step's 500 ms,
+    // and the text typed after it was checked for before it ever was.
+    while (g->drive && !g->quit && !g->instep &&
            (s->now>=g->driveat || (g->drivewait && drivewaitdone(g)))) {
+        g->instep = 1;
         drivestep(g);
+        g->instep = 0;
     }
     if (g->drive && g->driveat!=I64MAX) {
         schedat(s, g->driveat, DUE_APP);
     }
+    guilater(g);
 }
 
 // With no window: wait for the tray, a wake, or the checklist's next
@@ -12525,6 +15150,11 @@ static void bgwait(Gui *g)
         i64 left = g->quitby>s->now ? g->quitby-s->now : 0;
         t = t<0 || t>left ? left : t;
     }
+    memlog(g);
+    if (g->memlogfd >= 0) {
+        i64 left = g->memlogat>s->now ? g->memlogat-s->now : 0;
+        t = t<0 || t>left ? left : t;
+    }
     if (!os_guiwait(g->os, t)) {
         g->quit = 1;
         return;
@@ -12534,9 +15164,11 @@ static void bgwait(Gui *g)
         g->quit = 1;  // the host did not stop in time
         return;
     }
-    while (g->bg && g->drive && !g->quit &&
+    while (g->bg && g->drive && !g->quit && !g->instep &&
            (s->now>=g->driveat || (g->drivewait && drivewaitdone(g)))) {
+        g->instep = 1;
         drivestep(g);
+        g->instep = 0;
     }
 }
 
@@ -12560,6 +15192,12 @@ static void gui_run(Gui *g)
         }
         s->now  = os_ticks(g->os);
         i64 t   = schedtimeout(s);
+        memlog(g);
+        if (g->memlogfd >= 0) {
+            i64 left = g->memlogat - s->now;
+            left = left>0 ? left : 0;
+            t    = t<0 || t>left ? left : t;
+        }
         if (g->quitting) {
             // Frames may not come (minimized), but the grace still ends
             i64 left = g->quitby - s->now;
@@ -12596,6 +15234,7 @@ static void gui_run(Gui *g)
         rollsecond(g, s->now);
         g->total.wakes[why]++;
         g->cur.wakes[why]++;
+        g->markdue[s->duewhy] += why==WAKE_DEADLINE;
         if (scheddue(s)) {
             gui_frame(g);
         }
@@ -12610,9 +15249,9 @@ static b32 lessi64(i64 *a, i64 *b)
     return *a < *b;
 }
 
-static void benchreport(Gui *g, Str what)
+static void benchreport(Gui *g, Arena scratch, Str what)
 {
-    Arena a = g->frame;
+    Arena a = scratch;
     i64  *t = alloc<i64>(&a, g->benchn+1);
     for (i32 i = 0; i < g->benchn; i++) {
         t[i] = g->benchtimes[i];
@@ -12714,7 +15353,7 @@ static void benchframe(Gui *g, i64 cpu)
         f64  total = last->top + last->h;
         f64  y     = (f64)g->benchstep * 400 * g->scale;
         if (y > total || g->benchstep > 3000) {
-            benchreport(g, "scroll");
+            benchreport(g, g->frame, "scroll");
             g->bench     = 3;
             g->benchstep = 0;
         } else {
@@ -12726,7 +15365,7 @@ static void benchframe(Gui *g, i64 cpu)
             benchsample(g, cpu);
         }
         if (g->benchstep > 30) {
-            benchreport(g, "resize relayout");
+            benchreport(g, g->frame, "resize relayout");
             g->bench = 0;
             g->quit  = 1;
         } else {
@@ -12836,11 +15475,15 @@ enum : i32 {
     OP_KEYDOWN,   // key in dx, modifiers (KEY_*) in dy
     OP_KEYUP,
     OP_TEXT,
+    OP_EDITING,   // an input method's composition is text, its clause code
+                  // points [dx, dx+dy) (GEV_EDITING); "" ends it. SDL only
     OP_RESIZE,    // to dx by dy, or 0 by 0: the first size (firstgeom)
     OP_CHECK,     // target is a CHK_*
     OP_IDLE,      // log frames since the last OP_MARK
     OP_MARK,
     OP_SELCODE,   // select the first code block in the transcript
+    OP_SELRUN,    // aim at the latest message's first block the Run
+                  // button runs (coderun), without selecting it
     OP_MODALSIZE, // Win32: a modal resize loop, dx steps wider
     OP_DPI,       // Win32: a DPI change to dx
     OP_STREAM,    // the fake agent streams continuously at dx tok/s
@@ -12864,6 +15507,9 @@ enum : i32 {
     OP_KILLENGINE,// the engine process dies (--engine=subprocess)
     OP_REVEAL,    // scroll the settings window to the RECT_* target
     OP_TOUCH,     // write over a file in --cwd, as something else would
+    OP_RMMODEL,   // remove the built-in model's file (builtin.cpp)
+    OP_CFGSET,    // text "KIND NAME KEY VAR": set KEY as Settings would, to
+                  // the environment's VAR (gui.py's), then wait W_CONFIGSET
     OP_TRAY,      // pick the tray icon's menu item dx (TRAY_*)
     OP_DROPLINK,  // break the shown session's host's stream (remotedrop)
     OP_TEXTRCWD,  // type the --rcwd directory, the remote one
@@ -12884,32 +15530,87 @@ enum : i32 {
     OP_IFWSL,     // unless wsl.exe has a stand-in (PROSPERO_TEST_WSL), skip
                   // dx ops
     OP_IFSCP,     // unless scp has a stand-in (PROSPERO_TEST_SCP), skip dx ops
+    OP_IFENV,     // unless the environment has text, skip dx ops
     OP_MAXIMIZE,  // maximize the window (macOS: zoom), as its button would;
                   // dx 1: fill the primary display unmaximized (macOS's
                   // Fill), else skip the next op where that is no maximum
     OP_DROP,      // write a dx by dy PNG (or dy lines, .txt; dy pages, .pdf) to
-                  // --cwd as text, drop it
-                  // (a flat gray JPEG if text ends in .jpg)
+                  // --cwd as text, drop it on the target, or at no point
+                  // with T_NONE (a flat gray JPEG if text ends in .jpg);
+                  // text may name several, comma-separated, one drop
     OP_CLIPPNG,   // the clipboard's text kept, a dx by dy PNG put there
     OP_CLIPBACK,  // the clipboard's text put back
+    OP_CLIPTEXT,  // the clipboard's text kept, text put there
     OP_CLIPRACE,  // macOS: the window becomes key while another process
                   // changes the pasteboard (GEV_CLIPRACE), and lives
     OP_FLAGPASTE, // macOS: Cmd+V as dictation apps post it (GEV_FLAGPASTE),
                   // checked to press Cmd for V and let it go after
+    OP_CLIPOWN,   // macOS, hands off: at least dx copies so far reached the
+                  // checklist's own pasteboard, and none the real one
+                  // (clipownafter); elsewhere a skip line
     OP_OPENDIR,   // an open event (macOS: open -a) for the directory text
                   // in --cwd, or the launch's (prospero DIR) if empty
     OP_CLOSEMAIN, // close the session the checklist made, as Close does
     OP_FLOAT,     // float the pane named text, dx by dy, centered; dx 0
                   // docks it back where it was before it first floated
+    OP_DOCKWITH,  // dock the pane named text's first, "A,B", as a tab beside
+                  // B, as a drag of its tab there would
     OP_FOCUS,     // the window has the focus as dx says: 1 it does, 2 not
     OP_NOTIFY,    // [ui] notify is dx (NOTIFY_*), as a setting would
+    OP_KEEPAWAKE, // [ui] keep_awake is dx, as a setting would
     OP_TOASTMARK, // remember the toasts shown and withdrawn so far
     OP_TOASTCLICK,// click the latest toast, which gives the window focus
-    OP_MENTIONHOLD,// dx 1: the shown session's '@' index begins again and is
-                  // not walked, as a tree too big for one frame is not, so
-                  // the picker lists a folder; dx 0 lets the walk go on
+    OP_MENTIONHOLD,// dx 1: the shown session's '@' index begins again and its
+                  // walk is not put on the window's pool, as a walk still
+                  // going is not done, so the picker lists a folder; dx 0
+                  // puts the walk held
     OP_MENTIONS,  // dx 0 as [ui] mentions = false would, dx 1 as true
     OP_NODIALOG,  // the next file dialog cannot be shown, as without a portal
+    OP_ATTCLEAR,  // the shown session's draft lets go of its attachments
+    OP_OPENFILE,  // open text in Files, as a reference (fileref) in --cwd,
+                  // in the session shown
+    OP_MDOWN,     // middle button
+    OP_MUP,
+    OP_XDOWN,     // a side button: dx 0 back (X1), 1 forward (X2)
+    OP_XUP,
+    OP_DRAG,      // a drag over the window, as the platform's come: dx 0
+                  // leaves, 1 is over the target (T_NONE: the title bar),
+                  // 2 drops there; it holds the words text (dy 1), else
+                  // the comma-separated files text names in --cwd, a
+                  // folder by a trailing '/', made if missing, a file of
+                  // 3 lines if missing. The platform's answer goes to
+                  // drivedragfx (GEV_DRAG)
+    OP_IFDRAGLOAD,// unless the platform says what a drag holds before its
+                  // drop (no GUI_NODRAGLOAD), skip dx ops
+    OP_IFFARMG,   // unless the remote host's login shell has gui.py's fake
+                  // mg as $VISUAL (PROSPERO_TEST_FARMG), skip dx ops
+    OP_IFFARGVIM, // unless gui.py's fake gvim, which reaches the remote
+                  // host's files by scp://, is on [tools] path_prepend
+                  // (PROSPERO_TEST_FARGVIM), skip dx ops
+    OP_EDITOR,    // text as [ui] editor (dx 0), editor_line (dx 1) or
+                  // editor_remote (dx 2) would have it
+    OP_HOLDREAD,  // dx 1: an ssh remote's plan, edited, waits to be read
+                  // again (W_PLANREAD); dx 0 lets it go
+    OP_IFFSSTALL, // unless file work stalls paths for the checklist, here
+                  // and on the remote host (PROSPERO_TEST_FSSTALL), skip
+                  // dx ops
+    OP_NOSESS,    // show no session: the empty view, whose Files tabs are
+                  // the window's own
+    OP_SHOWFILES, // Files in front, as opening a file puts it
+    OP_FILESROOT, // show the first session on the remote text whose Files
+                  // tabs are not empty, Files in front; none fails
+    OP_A11Y,      // an accessibility command, text (driveax)
+    OP_NSTEXT,    // macOS: text to the text input as Dictation sends it
+                  // (GEV_NSTEXT, dx its kind), checked to be logged
+    OP_TERMEDITOR,// dy 0: [ui] editor gui.py's fake mg, a terminal editor,
+                  // by the path PROSPERO_TEST_MG gives, unless it is unset,
+                  // which skips dx ops; dy 1: [ui] editor as it was
+    OP_NEXTSESS,  // show the session after the one shown, in the list's
+                  // order, the first after the last
+    OP_REPEAT,    // go back dx ops, until the dy-th time here (--rounds N
+                  // instead, if given); not nested
+    OP_DELSHOWN,  // delete the session shown, its view still open, as no
+                  // dialog here does (they close views first)
 };
 // OP_TEXTCWD with text types the --cwd directory and text after it, on
 // Windows with backslashes, as a Windows user types a path.
@@ -12934,9 +15635,11 @@ enum : i32 {
     T_EMPTY,       // an empty part of the menu bar
     T_TERMGRID,    // the middle of the terminal's grid
     T_TERMTEXT,    // the terminal's text, where it last shows
+    T_TERMTOP,     // the middle of the terminal grid's top edge
     T_SPLITTER,    // the dock splitter between the columns
     T_HELPTAB,
     T_TRANSCRIPTTAB,
+    T_TERMINALTAB,
     T_BELOW,       // below the transcript's bottom edge
     T_COPYITEM,    // "Copy" in the transcript's context menu
     T_NEWBTN,      // the Session menu's "New session..."
@@ -12950,7 +15653,10 @@ enum : i32 {
     T_CLOSESTOP,   // the close dialog's buttons
     T_CLOSECANCEL,
     T_OTHERSESS,   // the first session in the sidebar not shown
+    T_SHOWNSESS,   // the shown session's row in the sidebar
+    T_KIDROW,      // the sidebar row of the shown session's latest subagent
     T_TOPTEXT,     // near the transcript's top edge
+    T_PROMPTTEXT,  // the compose box's first character of text, unwrapped
     T_SESSTITLE,   // the sidebar's session whose title starts with text
     T_ADDNAME,     // the new endpoint's name field
     T_ADDBTN,      // "Add endpoint"
@@ -12987,6 +15693,7 @@ enum : i32 {
     T_RAIL,        // the latest fold rail drawn
     T_CODEBLOCK,   // the code block selectcode chose, as drawn
     T_CODECOPY,    // and its Copy button
+    T_CODERUN,     // and its Run button
     T_SHELLBTN,    // the session bar's toggles
     T_TOOLSBTN,
     T_THINKBTN,
@@ -13015,6 +15722,7 @@ enum : i32 {
     T_CMPASTE,
     T_CMSELALL,
     T_CMEDITOR,
+    T_CMASK,       // the terminal's menu's Ask about this
     T_EDITCANCEL,  // its Cancel while the editor runs
     T_MODEL0,      // the first model /model lists
     T_NAMED,       // the item whose name (itemnamed) starts with text
@@ -13022,6 +15730,13 @@ enum : i32 {
     T_SIDELINK,    // a side chat's link back to its original
     T_NEWMODEL,    // the new session dialog's model combo
     T_NEWPICK,     // its first pick other than the default model
+    T_FILETEXT,    // the start of the Files text's line text, 1-based
+    T_TOOLPATH,    // the latest tool row's path drawn, a link to its file
+    T_TOOLHEAD,    // and its header, left of the path
+    T_FILESPANE,   // the middle of the Files pane
+    T_OUTCLOSE,    // the Output window's title bar X
+    T_PRESSED,     // T_NAMED's item, where it was at the drag's OP_DOWN
+    T_POINTER,     // where the pointer was last moved, for a drag on
 };
 
 enum : i32 {
@@ -13090,8 +15805,8 @@ enum : i32 {
     CHK_ROQUIET,
     CHK_LIGHT,
     CHK_DARK,
-    CHK_GRUVBOX,
     CHK_THEMEQUIET,
+    CHK_THEMENAMED,
     CHK_TITLEBAR,
     CHK_LONGFIELD,
     CHK_LONGEDIT,
@@ -13124,6 +15839,7 @@ enum : i32 {
     CHK_JOBSDRAWN,
     CHK_JOBSQUIET,
     CHK_CLOSEBG,
+    CHK_CLOSEJOBS,
     CHK_SHED,
     CHK_REOPENED,
     CHK_BGDONE,
@@ -13155,11 +15871,20 @@ enum : i32 {
     CHK_THINKNONE,
     CHK_THINKOPEN,
     CHK_THINKSTAYS,
+    CHK_THINKTAIL,
+    CHK_TAILHELD,
+    CHK_TAILDONE,
+    CHK_CMDOPEN,
+    CHK_CMDHELD,
+    CHK_CMDFOLDED,
     CHK_THINKREFOLD,
     CHK_COPYBTN,
+    CHK_RUNBTN,       // the aimed code block's Run button shows, enabled
     CHK_CODECOPIED,
     CHK_COPYQUIET,
     CHK_REFLOW,
+    CHK_FOLDKEPT,     // the top edge's line kept through folds, or its header
+    CHK_FRESHLAYOUT,
     CHK_TOOLSOPEN,
     CHK_TOOLSFOLD,
     CHK_TOOLSAUTO,
@@ -13184,6 +15909,11 @@ enum : i32 {
     CHK_NOHSCROLL,
     CHK_PAGE,
     CHK_CFGVAL,   // text "KIND NAME KEY=VALUE": that row's value in effect
+    CHK_SELTEXT,  // the item named text draws its selected text in the
+                  // theme's selection_text color (#64)
+    CHK_CFGSAID,  // Settings' last note begins with text
+    CHK_CFGREAD,  // text "KIND NAME KEY=TIME": that row's seconds shown as
+                  // that time, or none shown if TIME is "" (#59)
     CHK_ROOTS,
     CHK_DELINCLUDE,
     CHK_DELMODAL,
@@ -13205,6 +15935,7 @@ enum : i32 {
     CHK_COMPOSEQUIET,
     CHK_CMENU,        // its context menu, enabling dy of the items dx
     CHK_SELALL,
+    CHK_PROMPTSEL,    // the compose box's selection is text
     CHK_CLIPBOARD,    // the clipboard holds text
     CHK_EDITING,
     CHK_NOTEDITING,
@@ -13229,6 +15960,7 @@ enum : i32 {
     CHK_HOSTTRIED,
     CHK_FORKED,
     CHK_DELCOUNT,     // the delete confirmation counts dx sessions
+    CHK_GONEVIEWS,    // dx deleted sessions keep a view
     CHK_TRASHTOAST,   // the Trash's toast shown (dx 1) or not (dx 0)
     CHK_GUILOCK,      // this process holds the state directory's window lock
     CHK_ALWAYSBTN,
@@ -13240,7 +15972,8 @@ enum : i32 {
     CHK_SHEDQUIET,
     CHK_KEYLOST,
     CHK_SNAPLIVE,
-    CHK_PLANMODE,     // dx 1: the session shown is in plan mode, 0 not
+    CHK_PLANMODE,     // dx 1: the session shown is in plan mode, 0 not;
+                      // with text, also in that role
     CHK_PLANASK,      // the open ask is the plan's, in Markdown, its buttons drawn
     CHK_PLANTEXT,     // the Plan window shows the plan, with text in it
     CHK_PLANMODEL,    // the model picker is enabled while the plan waits
@@ -13258,10 +15991,14 @@ enum : i32 {
     CHK_PLANEDITED,   // the plan's ask shows the file as edited, with text
     CHK_PLANREVEAL,   // Reveal showed the plan file, once
     CHK_TERMRAN,      // dx terminals opened, the latest's launch with text,
-                      // with dy in its shell's environment (shell.env)
+                      // with dy in its shell's environment (shell.env);
+                      // text POSIX|WINDOWS is the half for the session's host
     CHK_PLANPLAIN,    // the plan is out in the editor, no plan waiting
     CHK_PLANQUIET,    // the session is idle, asking nothing
+    CHK_PLANCLEARED,  // the newest compaction card is a plan's clean context
     CHK_PLANREVISED,  // the agent heard the plan approved was revised by hand
+    CHK_PLANREADING,  // the plan waiting is being read again from its ssh
+                      // remote, Approve held, and says so
     CHK_BYPASS,       // dx 1: the session shown is in Bypass, its mode in red; 0 not
     CHK_LAUNCHDIR,    // the session shown is in the launch's directory (DIR)
     CHK_OPENED,       // dx sessions asked for by launches and open events,
@@ -13276,14 +16013,17 @@ enum : i32 {
                       // or with dx, ends with text
     CHK_SESSDIR,      // the session shown works in a directory ending in text
     CHK_FIRSTSIZE,    // the window opened at its first size, or maximized
-    CHK_FIRSTRUN,     // Help floats centered, selected; Settings and Hosts
-                      // with it if dx, else closed
+    CHK_FIRSTRUN,     // Help floats centered, selected; Settings with it if
+                      // dx, else closed; Hosts closed
+    CHK_HELPLOOSE,    // Help floats alone as a loose window, with a title
+                      // bar and no tab bar, as other panes do (#73)
     CHK_DOCKTREE,     // the docked layout, as built, Jobs selected
     CHK_COMPACT,      // the Compact layout, as built
     CHK_FOCUSED,      // the Focus layout, as built
     CHK_LAYOUTBACK,   // the layout saved as text is back as saved
     CHK_HELPPAGE,     // Help shows the topic whose page starts with text
     CHK_HELPNARROW,   // dx 1: Help's topics are a combo above the page; 0 a list
+    CHK_PANEWIDE,     // the pane named by text is shown wide enough for two panes
     CHK_HELPCOPY,     // the clipboard has Help's page, selected whole
     CHK_DEPLOYOFFER,  // the remote "missing" failed with no engine there,
                       // Deploy engine offered; "bad" not offered it
@@ -13303,6 +16043,12 @@ enum : i32 {
     CHK_STOPBTN,      // the running command's row shows its command as a
                       // code block, and offers Stop right of Run in background
     CHK_STOPPED,      // that row is stopped, with no job, and nothing to stop
+    CHK_DIRECTROW,    // the latest tool row is a command tool's (text its
+                      // name), its command the program's base name first
+    CHK_CMDASK,       // the latest ask is pending, a command's (text its
+                      // name) to read a path outside the workspace
+    CHK_CMDLINKED,    // the latest tool row, a command's, worked, its
+                      // header a link to the file it read (text its name)
     CHK_NEWPICKS,     // the new session's model list drew: the defaults
                       // first, then text's models (text "fake/")
     CHK_NEWPICKED,    // the combo shows the pick (pickwant)
@@ -13333,12 +16079,15 @@ enum : i32 {
                       // saying that its asks are denied
     CHK_FARSHOWN,     // the subagent on far is shown, linked to its parent
     CHK_FARCLOSED,    // the parent closed, and its subagents' views on far
+    CHK_FARKIDCLOSED, // its subagent on far closed from its row's menu, the
+                      // parent still open and shown
     CHK_TOAST,        // a toast since OP_TOASTMARK, the latest with text in
                       // its title or body
     CHK_NOTOAST,      // no toast since OP_TOASTMARK
     CHK_UNTOASTED,    // the latest toast was withdrawn
     CHK_TOASTSEL,     // its click showed a subagent (dx 1) or a root (0)
     CHK_NOTIFY,       // [ui] notify is dx
+    CHK_AWAKE,        // the system is held awake (dx 1), or not (0)
     CHK_CFGFIND,      // the settings' search lists first the keys text
                       // names, in order; nothing listed if text is ""
     CHK_GITBRANCH,    // the session bar shows the branch text, cut if dx
@@ -13354,6 +16103,7 @@ enum : i32 {
     CHK_WTFRESH,      // the session shown, from the worktree dialog, is fresh,
                       // nested under its original
     CHK_THIN,         // the remote r is up and thin, the Hosts pane saying so
+    CHK_THINSKILL,    // the shown session's skill gnotes is as text says (thinskill)
     CHK_VIA,          // the session shown streams via this computer
     CHK_CFGSEARCH,    // the settings' search field has the keyboard
     CHK_CTR,          // the first container is as text says (ctrcheck)
@@ -13364,14 +16114,22 @@ enum : i32 {
     CHK_MENTIONSEL,   // its pick's path is text, from the path not the row
     CHK_MENTIONTAG,   // its pick was drawn marked attached (dx 1) or not (0)
     CHK_TERMFOCUS,    // the terminal has the keyboard
-    CHK_TERMSCREEN,   // the terminal's screen has text
+    CHK_TERMSCREEN,   // the terminal's screen has text, or not with dx 1
+    CHK_TERMHELD,     // it holds a synchronized update, its held screen
+                      // having text, or not with dx 1
+    CHK_RUNTO,        // Run takes the aimed block as text: none, show, send, new
+    CHK_TERMKIND,     // the front tab's shell's family is text; dx 1: hooked, marked
+    CHK_TERMCWD,      // the front tab's folder by OSC 7 ends with text; dx 1: doesn't
+    CHK_TERMCMD,      // its command dx back, 0 the newest run: "cmd|code|output"
+    CHK_ATTFILE,      // the draft has dx attachments, the last a text file:
+                      // "label|text|text..." it is named and holds
     CHK_TERMSIZE,     // the terminal fills its pane, the engine told its size
     CHK_TERMNONE,     // the session shown has no terminal
     CHK_TERMCOUNT,    // dx terminals are open, in every session
     CHK_TERMTABS,     // the shown root's tab labels, '|' between, '*' front
     CHK_TERMKID,      // a subagent is shown, with its root's tabs
     CHK_TERMCLOSE,    // the quit dialog counted dx busy terminal tabs
-    CHK_TERMHOME,     // the terminal docked under the prompt, as placed
+    CHK_TERMHOME,     // the terminal in its home: beside Plan, with Prompt, or under it
     CHK_TERMHIST,     // its front tab keeps dx rows of history
     CHK_TERMVIEW,     // scrolled back into history (dx 1), or not (0)
     CHK_TERMSEL,      // the front tab's selection is the text
@@ -13386,6 +16144,89 @@ enum : i32 {
                       // first titled text if any (dy 1: any row)
     CHK_TERMWAIT,     // the front tab shows Reconnecting (dx 1), or not (0)
     CHK_TERMSIZETIP,  // the terminal's size shows over it (dx 1), or not (0)
+    CHK_DIAGCOPY,     // the clipboard holds the diagnostics as text, the
+                      // Diagnostics page shown
+    CHK_CFGSAVED,     // the settings' last edit was saved
+    CHK_GAUGECOUNT,   // the gauge is a count of tokens alone, no window known
+    CHK_ESCHINT,      // the "Esc again stops" toast shows, or not (dx 0)
+    CHK_FILELINE,     // the Files text's line dx (to dy) is in view, with
+                      // text "centered" centered, "away" not in view; or
+                      // "mark" remembers the top line and "kept" compares
+    CHK_FILEBAND,     // the band is drawn (dx 1) or not, over text "A-B"
+    CHK_FILEROWS,     // line dx takes dy rows (0: more than one), "hbar"
+                      // with a horizontal scrollbar, "nohbar" without
+    CHK_FILETABS,     // the shown root's file tab labels, '|' between, '*' front
+    CHK_FILEMODE,     // the front file is drawn in mode dx (FMODE_*)
+    CHK_FILENOTE,     // the pane's notes have text, or none for ""; or
+                      // with dx 1, they do not have text
+    CHK_FILEASKERR,   // Open file is up, saying text
+    CHK_FILEASKFIELD, // Open file is up, its field ending in text (driveendsep)
+    CHK_FILESHOWN,    // Files is hidden (dx 0), shown (1), or shown central (2)
+    CHK_FILEBODIES,   // the bodies fit the budget, dx files read at least,
+                      // and dy at most if dy > 0
+    CHK_FILEQUIET,    // no frames while idle, a file shown
+    CHK_LINKTIP,      // the last link's tooltip was text, or began so (dx 1)
+    CHK_FILEPATH,     // the front file's path ends with text ('/' either way)
+    CHK_CLIPEND,      // the clipboard ends with text ('/' either way)
+    CHK_FILETOP,      // the front file's top line is dx (1-based), or the next
+    CHK_TOOLPATHFOLD, // RECT_TOOLPATH's row is folded (dx 1) or open (0)
+    CHK_FILETEXT,     // the front file's text, as read, begins with text
+    CHK_FILEHOST,     // the front file is on the shown session's host, not
+                      // this computer, and dx 1 read there (fs.read); or
+                      // dx 2 Open file's path is, checked there (fs.stat)
+    CHK_EDITJUMP,     // Open in editor ran dx times, the latest's command
+                      // with text in it ('/' either way, '"' as '\'');
+                      // dy 1: its program is text (on Windows a quoted
+                      // full path whose name, less its extension, is text)
+    CHK_EDITWHY,      // the Files toolbar's Open in editor is disabled,
+                      // saying text
+    CHK_REVEALED,     // the file shown in the file manager ends with text
+    CHK_FILELINK,     // inline code text, from the shown session's folder,
+                      // names a file and is drawn as a link (dx 1), or
+                      // was found to name none and is not (dx 0), or
+                      // is not for a link on its way, unfollowed (dx 2)
+    CHK_FILEIMAGE,    // the front file is an image dx by dy pixels, drawn
+                      // with text "fit" fit to its room, else "unfit" at
+                      // its own size
+    CHK_OUTCLOSED,    // the Output window is closed
+    CHK_FILEFIND,     // the Files find bar is not drawn (dx 0), in find mode
+                      // with its field active (1) or not (2), its count
+                      // ending with text; or Find in file's why is text (4);
+                      // or in line mode (3), its column ending with text
+    CHK_FILESPOT,     // the Files text's line dx, column dy is in view, below
+                      // the bar, with text "hit" the current match's start,
+                      // and "carry" a hit also drawn carried into a chunk
+    CHK_CONTINUED,    // a turn began by Continue, with its note, not paused
+    CHK_DRAGTO,       // text "off": no drag; else "TO[|LABEL[|DETAIL]]", a
+                      // drag drawn going to TO (droptoname), its label and
+                      // its detail's start as said where the platform
+                      // says what it holds, or with dx 4 anywhere (words
+                      // that need no count, attachwhy's), and refused
+                      // (dx 1) or not there; dx 2: its place outlined is
+                      // New session's folder field (RECT_NEWCWD)
+    CHK_DRAGQUIET,    // no frames since the mark with a drag resting over
+                      // the window (dx 0), or after it ended (dx 1)
+    CHK_FILEFOCUS,    // the Files pane has the focus
+    CHK_TERMBANNER,   // the front terminal tab's banner begins with text
+    CHK_EDITROUTE,    // the Files toolbar's Open in editor would open a
+                      // Terminal tab (dx 1) or a window (dx 0), its
+                      // tooltip holding text
+    CHK_PANEFOCUS,    // the pane named text has the focus (ImGui's NavWindow)
+    CHK_NAVDEPTH,     // Back reaches dx spots and Forward dy, a held one
+                      // counted; text "mark" remembers them, "kept" compares
+    CHK_NAVPLACE,     // the transcript's place: text "mark" remembers it,
+                      // "kept" is it again, "stuck" follows its end
+    CHK_MARKSHOWN,    // the session OP_MARKSESS remembered is shown
+    CHK_NOTED,        // idle, the latest note begins with text, or text
+                      // "BEGINNING|PART" begins so and has that part
+    CHK_PLANTAB,      // the plan waiting is out in a Terminal tab (Edit
+                      // plan), Approve held, the window's editor idle
+    CHK_UNREAD,       // the panes marked changed, their tabs' dots, are
+                      // those text names, comma-separated (#122)
+    CHK_SESSUNREAD,   // the checklist's session is unread, its row drawn
+                      // in bold, as dx says: 1 it is, 0 not
+    CHK_RECENTROWS,   // the main host's model pickers begin Recent with
+                      // its model used last, as the host lists it now
     CHK_COUNT,
 };
 
@@ -13429,8 +16270,8 @@ static Str chknames[] = {
     "adding a section that exists changed nothing",
     "a read-only session's turn runs elsewhere, with no clock here",
     "the light theme is in effect", "the dark theme is in effect",
-    "the Gruvbox theme is in effect",
     "the theme changed in a few frames, then none",
+    "the configuration's theme is in effect, by its name, its colors as set",
     "the window's frame follows the theme",
     "a setting longer than a field's slack is in its field whole",
     "the long setting, edited, was saved whole",
@@ -13456,13 +16297,14 @@ static Str chknames[] = {
     "a summary's card with its token counts",
     "the compaction card opened to its summary",
     "a pruning's card listed the elided outputs, their rows marked",
-    "the session's info listed its instruction file",
+    "the session's info listed its instruction file and its commands",
     "a session queued behind another model, with its place in line",
     "a retry's countdown named the fallback model",
     "a new layout shows the Jobs tab",
     "a job's output drawn a few times a second, the Jobs tab shown",
     "no frames for a job's output, the Jobs tab hidden",
     "closing offers to keep the turn running in the background",
+    "closing between turns, a job running, offers the background",
     "the window is gone, and this process hosts its engine, registered",
     "the window came back, a client of its own host",
     "the turn finished in the background, its whole answer shown",
@@ -13494,11 +16336,20 @@ static Str chknames[] = {
     "hide: no reasoning drawn once committed either",
     "open: the reasoning streams open",
     "open: the committed reasoning stays open",
+    "tail: streaming reasoning shows its last lines in a window under its header",
+    "tail: as the answer began, its tail stayed a moment, as tall",
+    "tail: then its tail went, leaving it folded",
+    "auto: a running command's output shows open, all of it while it's quiet",
+    "auto: as it ended, long, it stayed a moment as tall",
+    "auto: then it folded",
     "fold again: reasoning folded, but for what the user opened",
     "a code block shows its Copy button while the mouse is over it",
+    "a shell's code block shows its Run button, enabled, while the mouse is over it",
     "its Copy put its code on the clipboard byte for byte, and said so",
     "Copied went back to Copy on its deadline, and little else drew",
-    "a new width kept the line at the top edge there",
+    "a new width or zoom kept the line at the top edge there",
+    "folds and opens all over kept the line at the top edge there, or its header",
+    "the transcript's layouts are as fresh ones, none measured at an old size",
     "tools = open: every tool row open but those the user chose",
     "tools = fold: every tool row folded but those the user chose",
     "tools = auto: tool rows folded by kind and outcome again",
@@ -13523,6 +16374,9 @@ static Str chknames[] = {
     "the settings have nothing to scroll to sideways",
     "the settings page picked is shown",
     "the setting has the value given",
+    "the field's selected text is in the theme's selection_text color",
+    "Settings' note says what was said",
+    "the setting's seconds read as the time given",
     "the roots, one a line, were saved joined by \"; \"",
     "a section only an include defines cannot be deleted, which says where it is",
     "Delete asks first",
@@ -13544,6 +16398,7 @@ static Str chknames[] = {
     "no frames once typing is done, the draft kept",
     "the box's context menu, its items enabled as they should be",
     "the box's text all selected",
+    "the box's selection is as said",
     "the clipboard holds what was cut",
     "the box is read-only, saying an editor is at work",
     "no editor at work, and the box is writable",
@@ -13554,7 +16409,7 @@ static Str chknames[] = {
     "the session's title is as renamed",
     "the text went out as a message, not a command",
     "/model lists the configured models",
-    "/compact compacted the conversation, its focus on the card",
+    "/compact compacted the conversation, its focus and rebuilt prompt on the card",
     "word wrap breaks only at the blank",
     "a subagent whose parent is gone is a root, to trash",
     "the sidebar shows it",
@@ -13568,6 +16423,7 @@ static Str chknames[] = {
     "the remote's heading connected, or tried",
     "the fork is shown, its draft the prompt that came next",
     "the delete confirmation counts the sessions it takes",
+    "deleted sessions keep no view, or as many as expected",
     "the Trash's toast is shown, or not, as expected",
     "the window lock is held, and by this process",
     "the ask offers Always for its directory, apart from Allow",
@@ -13598,7 +16454,9 @@ static Str chknames[] = {
     "Open in external terminal opened one in its folder, as said",
     "the plan is open in the editor, with no plan waiting",
     "the session is idle and asks nothing: the agent was not told",
+    "the plan was approved with a clean context, a card saying so",
     "the agent heard that the plan it carries out was revised by hand",
+    "the plan is being read again from its host, Approve held meanwhile",
     "Bypass mode is on or off as it should be, in red when on",
     "the launch's directory has the session shown, made after hello",
     "launches and open events asked for as many sessions as they should",
@@ -13611,12 +16469,14 @@ static Str chknames[] = {
     "the session shown works in the directory completed",
     "the window opened at its first size, maximized on a small display",
     "a first run's Help floats centered in front, its tab selected",
+    "Help dragged out alone is a loose window, no tab bar",
     "the layout is as built: its panes' places and shares, Jobs selected",
-    "the Compact layout is as built: two columns, Plan with Transcript, Terminal under Prompt",
+    "the Compact layout is as built: two columns, Plan with Transcript, Terminal a tab behind Prompt",
     "the Focus layout is as built: one session, four panes",
     "the layout saved is back as it was saved",
     "Help shows the topic picked, its page from the top",
     "Help's topics are a combo when narrow, else a list beside the page",
+    "the pane is shown wide enough for its list beside its page",
     "Help's page, selected whole, copied as its text",
     "a remote with no engine there failed, and Deploy engine is offered",
     "Deploy engine deployed one and connected, which is older, offering Update engine",
@@ -13629,6 +16489,9 @@ static Str chknames[] = {
     "the task rows at work offer Run in background, and their subagents",
     "the running command's row shows the command, and offers Stop after Run in background",
     "Stop killed the command alone: its row is stopped, and the agent went on",
+    "the running row is a command tool's, its program's line its command",
+    "a command's ask card, to read a path outside the workspace",
+    "the command ran as allowed, its row a link to the file it read",
     "the model list has the defaults first, then the endpoint's models",
     "the model combo shows the model picked",
     "the new session has the endpoint and model picked",
@@ -13649,9 +16512,10 @@ static Str chknames[] = {
     "a host the user disconnected stays so, the task row saying so",
     "Open subagent connected again and showed it, linked to its parent",
     "closing the parent closed its subagent's view on far",
+    "its row's Close closed the subagent on far, its parent still shown",
     "a toast told of it", "no toast told of anything",
     "the toast was withdrawn", "the toast's click showed its session",
-    "[ui] notify is as set",
+    "[ui] notify is as set", "the system held awake, or let go, as wanted",
     "the settings' search listed as expected",
     "the session bar shows the branch",
     "the Changes pane lists the changes",
@@ -13661,7 +16525,7 @@ static Str chknames[] = {
     "the folder can have a worktree, its changes counted",
     "the session works in its worktree, on its branch",
     "the worktree session starts fresh, under its original",
-    "the remote is thin", "its calls go via this computer",
+    "the remote is thin", "its skill is as expected", "its calls go via this computer",
     "the settings' search field has the keyboard",
     "the container is as expected",
     "the '@' picker listed the rows it should",
@@ -13669,12 +16533,16 @@ static Str chknames[] = {
     "the '@' picker's one line, as drawn",
     "the '@' picker's pick is the path it should be",
     "the '@' picker's pick says it is attached, or does not",
-    "the terminal has the keyboard", "the terminal shows the text",
+    "the terminal has the keyboard", "the terminal shows the text, or not, as said",
+    "the terminal holds a synchronized update, showing the text, or not, as said",
+    "Run in Terminal takes the block as said", "the front tab's shell is of that family, hooked as said",
+    "the front tab's folder is as its shell said", "the front tab's command line is as said",
+    "the draft's last attachment is the text file said",
     "the terminal fills its pane", "the terminal is closed",
     "that many terminals are open", "the terminal tabs are as said",
     "a subagent shows its root's terminal tabs",
     "the quit dialog counts the busy terminal tabs",
-    "the terminal is in its home under the prompt",
+    "the terminal is in its home: beside Plan, a tab with the prompt, or under it",
     "the terminal keeps as much history as configured",
     "the terminal's view is scrolled back, or at the bottom, as said",
     "the terminal's selection is as said",
@@ -13685,6 +16553,44 @@ static Str chknames[] = {
     "the palette lists what it should",
     "the terminal shows Reconnecting, or not, as said",
     "the terminal's size shows over it while it changes, or not, as said",
+    "Copy all copies the diagnostics as text",
+    "the settings edit was saved",
+    "with no window known, the gauge is the count of tokens",
+    "the Esc again toast shows, or not, as said",
+    "the file's lines are where they should be", "the file's band is as said",
+    "the file's line takes its rows", "the file tabs are as said",
+    "the file is shown in its mode", "the Files pane's notes are as said",
+    "Open file says why not", "Open file's field is as typed",
+    "the Files pane is where it should be",
+    "the files read fit their budget", "no frames while idle, a file shown",
+    "the link's tooltip is as said", "the front file is the one said",
+    "the clipboard ends with the path said", "the file's top line is as said",
+    "the tool row whose path was clicked is folded or open as said",
+    "the file's text is as said",
+    "the file is on the session's host, read there",
+    "Open in editor's command is as said",
+    "Open in editor is disabled, saying why",
+    "the file revealed is the one said",
+    "inline code is a link once its file is found, and only then",
+    "the image file is shown at its size, fit or not as said",
+    "the Output window is closed",
+    "the Files find bar is as said",
+    "the spot in the file is in view",
+    "a turn began by Continue, and nothing is paused",
+    "where a drag would drop, and what its card says",
+    "no frames with a drag resting, or after it",
+    "the Files pane has the focus",
+    "the terminal's banner says what it should",
+    "Open in editor opens a tab or a window, as said",
+    "the pane said has the focus",
+    "Back and Forward reach as many spots as said",
+    "the transcript's place is as said",
+    "the session remembered is shown",
+    "the latest note begins as said",
+    "the plan waiting is out in a Terminal tab, Approve held",
+    "the tabs marked changed are those said",
+    "the session is unread, in bold, or not, as said",
+    "the model pickers' Recent begins with the model used last",
 };
 static_assert(countof(chknames) == CHK_COUNT);
 
@@ -13731,8 +16637,11 @@ enum : i32 {
     W_SHOT,       // the Screenshot window's image came, or failed
     W_THINKING,   // the session shown streams reasoning
     W_THINKSTALL, // and has had none for a while
+    W_TOOLENDED,  // the session shown's last tool row ended
     W_TURNS,      // the session shown is idle after dx turns
-    W_EDITED,     // no editor runs
+    W_EDITED,     // no editor runs, nor a plan read again it left
+    W_PLANREAD,   // the editor exited, and its plan waits to be read
+                  // again (OP_HOLDREAD)
     W_NOTE,       // the session shown has a note
     W_MARK,       // the transcript's last change to the session says text
     W_COMPACTED,  // it has a compaction card, and is idle
@@ -13766,11 +16675,28 @@ enum : i32 {
     W_WORKTREE,   // the session shown is on a branch starting with text
     W_THIN,       // the remote r is up and thin
     W_VIA,        // the session shown streams, relayed
+    W_THINSKILL,  // its skill gnotes is as text says (thinskill)
     W_CTR,        // the container runtime, or the first container, is as
                   // text says (ctrwait)
     W_TERM,       // the shown session's terminal shows text
+    W_RUNTO,      // Run in Terminal takes the aimed block (OP_SELRUN) as text says
     W_TERMBUSY,   // its front tab runs a program, or not with "idle"
     W_TERMCOUNT,  // dx terminals are open, in every session
+    W_FILEREADY,  // the front file is read and drawn, jumped or restored
+    W_FILEFRESH,  // and checked since its last mark, nothing in flight
+    W_FILEFOUND,  // the Files find bar drew over the front file, searched
+                  // it, and brought the match it went to into view
+    W_PAUSED,     // the session shown waits, paused, before a request
+    W_FILEASKED,  // Open file's check answered: closed, or an error
+    W_FSIDLE,     // no file work out: no job on the window's file workers
+                  // (an '@' walk held, never put, is none), no folder
+                  // listing asked, no inline code's batch here or
+                  // elsewhere, and none turned away
+    W_FILESKEPT,  // no Files record of a session on the remote text still
+                  // waits: each attached or dropped (filesrestore)
+    W_CFGVAL,     // text "KIND NAME KEY=VALUE": that row's value, as CHK_CFGVAL
+    W_TERMRAN,    // dx external terminals launched, or noted (termlaunch)
+    W_NAMEDSTILL, // the item named text drew in one place for 3 frames
 };
 
 static Str waitnames[] = {
@@ -13783,7 +16709,7 @@ static Str waitnames[] = {
     "the window to come back", "a background host", "the remote host",
     "the link to drop", "the remote to close", "the output", "a file",
     "the includes", "the thumbnails", "the screenshot", "reasoning",
-    "a pause in reasoning", "turns", "the editor", "a note",
+    "a pause in reasoning", "a tool to end", "turns", "the editor", "the plan to be read again", "a note",
     "a change to the session", "a compaction card",
     "a named item", "a launch to hand off", "the import", "the export",
     "the plan", "the menu's pick", "the drafts kept", "the offer to deploy",
@@ -13795,10 +16721,14 @@ static Str waitnames[] = {
     "the endpoint's ChatGPT state", "the ChatGPT sign-in",
     "the subagent on far", "the subagent on far shown", "a toast",
     "the changes", "the folder's probe", "the worktree's branch",
-    "the thin remote", "a relayed stream", "the container",
-    "the terminal's text", "the terminal's program", "the terminals' count",
+    "the thin remote", "a relayed stream", "the thin remote's skill", "the container",
+    "the terminal's text", "Run in Terminal's route", "the terminal's program", "the terminals' count",
+    "the file", "the file checked", "the file's find", "the pause",
+    "Open file's check", "the file work",
+    "Files tabs of the remote attached or dropped",
+    "a setting's value", "an external terminal", "the named item to settle",
 };
-static_assert(countof(waitnames) == W_TERMCOUNT+1);
+static_assert(countof(waitnames) == W_NAMEDSTILL+1);
 
 enum : i32 {
     KEY_CTRL  = 1,
@@ -13821,12 +16751,101 @@ struct DriveOp {
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, title}, {OP_DOWN, 0, 0, 0, 100, ""}, \
     {OP_MOVE, T_SESSTITLE, 4, 3, 100, title}, {OP_MOVE, T_SESSTITLE, 14, 8, 300, title}
 
+// A session's row clicked with Cmd held on macOS, else Ctrl: picked
+#define CMDCLICK(title, ms) \
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""}, \
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, title}, {OP_DOWN, 0, 0, 0, 60, ""}, \
+    {OP_UP, 0, 0, 0, 100, ""}, {OP_KEYUP, 0, GKEY_CMD, 0, ms, ""}
+// And with Shift held: the rows from the anchor's to it picked
+#define SHIFTCLICK(title, ms) \
+    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_SHIFT, 50, ""}, \
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, title}, {OP_DOWN, 0, 0, 0, 60, ""}, \
+    {OP_UP, 0, 0, 0, 100, ""}, {OP_KEYUP, 0, GKEY_SHIFT, 0, ms, ""}
+
 // A key with Cmd held on macOS, else Ctrl
 #define CMDKEY(key, ms) \
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""}, \
     {OP_KEYDOWN, 0, key, KEY_CMD, 50, ""}, \
     {OP_KEYUP, 0, key, KEY_CMD, 50, ""}, \
     {OP_KEYUP, 0, GKEY_CMD, 0, ms, ""}
+// And with Shift too
+#define CMDSHIFTKEY(key, ms) \
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""}, \
+    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_CMD|KEY_SHIFT, 50, ""}, \
+    {OP_KEYDOWN, 0, key, KEY_CMD|KEY_SHIFT, 50, ""}, \
+    {OP_KEYUP, 0, key, KEY_CMD|KEY_SHIFT, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_SHIFT, KEY_CMD, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_CMD, 0, ms, ""}
+// Physical Ctrl and a key, pressed and let go
+#define CTRLKEY(key, ms) \
+    {OP_KEYDOWN, 0, GKEY_CTRL, KEY_CTRL, 50, ""}, \
+    {OP_KEYDOWN, 0, key, KEY_CTRL, 50, ""}, \
+    {OP_KEYUP, 0, key, KEY_CTRL, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_CTRL, 0, ms, ""}
+// Physical Ctrl+Shift and a key
+#define CTRLSHIFTKEY(key, ms) \
+    {OP_KEYDOWN, 0, GKEY_CTRL, KEY_CTRL, 50, ""}, \
+    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_CTRL|KEY_SHIFT, 50, ""}, \
+    {OP_KEYDOWN, 0, key, KEY_CTRL|KEY_SHIFT, 50, ""}, \
+    {OP_KEYUP, 0, key, KEY_CTRL|KEY_SHIFT, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_SHIFT, KEY_CTRL, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_CTRL, 0, ms, ""}
+// Physical Shift and a key
+#define SHIFTKEY(key, ms) \
+    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_SHIFT, 50, ""}, \
+    {OP_KEYDOWN, 0, key, KEY_SHIFT, 50, ""}, \
+    {OP_KEYUP, 0, key, KEY_SHIFT, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_SHIFT, 0, ms, ""}
+
+// Files on a session's host, through its engine (fs.read and fs.stat):
+// Open file there, its folder typed by op (OP_TEXTRCWD, or OP_TEXT of
+// dir), then file, read there and shown; then missing, which it says is
+// not there; then a link to hello.txt there, and one to nope.txt. Its
+// text begins "hello" (remote mode's tools edit it). Remote mode's far
+// files are on this computer too, so CHK_FILEHOST shows they came from
+// the host, not read here.
+#define REMOTEFILES(op, dir, file, missing) \
+    CMDKEY(GKEY_O, 800), \
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""}, \
+    {op, 0, 0, 0, 100, dir}, \
+    {OP_TEXT, 0, 0, 0, 300, file}, \
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""}, \
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""}, \
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""}, \
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, file}, \
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hello "}, \
+    {OP_CHECK, CHK_FILEHOST, 1, 0, 0, ""}, \
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, ""}, \
+    CMDKEY(GKEY_O, 800), \
+    {op, 0, 0, 0, 100, dir}, \
+    {OP_TEXT, 0, 0, 0, 300, missing}, \
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""}, \
+    {OP_WAIT, W_FILEASKED, 0, 0, 5000, ""}, \
+    {OP_CHECK, CHK_FILEASKERR, 0, 0, 0, "No such file"}, \
+    {OP_CHECK, CHK_FILEHOST, 2, 0, 0, ""}, \
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""}, \
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""}, \
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""}, \
+    {OP_PROMPT, 0, 0, 0, 100, "Link the far file."}, \
+    {OP_WAIT, W_IDLE, 0, 0, 30000, ""}, \
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link nope.txt"}, \
+    {OP_DOWN, 0, 0, 0, 60, ""}, \
+    {OP_UP, 0, 0, 0, 300, ""}, \
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""}, \
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "No such file"}, \
+    {OP_CHECK, CHK_FILEHOST, 0, 0, 0, ""}, \
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link hello.txt:1"}, \
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""}, \
+    {OP_CHECK, CHK_LINKTIP, 1, 0, 0, "Files \xe2\x86\x92 hello.txt:1, on "}, \
+    {OP_DOWN, 0, 0, 0, 60, ""}, \
+    {OP_UP, 0, 0, 0, 300, ""}, \
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""}, \
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, file}, \
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hello "}, \
+    {OP_CHECK, CHK_FILEHOST, 1, 0, 0, ""}, \
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "1-1"}
 
 // A layout picked from View, Layout, by its name
 #define LAYOUT(name) \
@@ -13836,8 +16855,8 @@ struct DriveOp {
     {OP_MOVE, T_NAMED, 0, 0, 100, "layout " name}, {OP_DOWN, 0, 0, 0, 60, ""}, \
     {OP_UP, 0, 0, 0, 800, ""}
 // A first run, as every checklist's is (in a fresh state directory):
-// the window at its first size, Help in front with Settings and Hosts
-// if extras (nothing configured), else they are closed. Then the
+// the window at its first size, Help in front with Settings if extras
+// (nothing configured), else it is closed; Hosts closed. Then the
 // Standard layout docks it all as built, Help and the rest with the jobs.
 #define FIRSTRUN(extras) \
     {OP_CHECK, CHK_FIRSTSIZE, 0, 0, 0, ""}, \
@@ -13852,6 +16871,12 @@ struct DriveOp {
     {OP_MOVE, T_PANEITEM, 0, 0, 100, name}, {OP_DOWN, 0, 0, 0, 60, ""}, \
     {OP_UP, 0, 0, 0, 500, ""}, \
     {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, name}
+// An item of the View menu, by its name
+#define VIEWITEM(name) \
+    {OP_MOVE, T_MENU, 0, 0, 100, ""}, {OP_DOWN, 0, 0, 0, 60, ""}, \
+    {OP_UP, 0, 0, 0, 500, ""}, \
+    {OP_MOVE, T_NAMED, 0, 0, 100, name}, {OP_DOWN, 0, 0, 0, 60, ""}, \
+    {OP_UP, 0, 0, 0, 800, ""}
 
 static DriveOp driveops[] = {
     {OP_MARK, 0, 0, 0, 1500, ""},
@@ -13872,6 +16897,16 @@ static DriveOp driveops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 700, ""},
     {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
+    // An open menu stays open while its header is pressed, and closes on
+    // the release, as Win32's and macOS's menus do
+    {OP_MOVE, T_MENU, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 700, ""},
+    {OP_CHECK, CHK_POPUP, 0, 0, 0, ""},
+    {OP_DOWN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_POPUP, 0, 0, 0, ""},
+    {OP_UP, 0, 0, 0, 700, ""},
+    {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
     // A modal, whose dimming fades in and out over several frames
     {OP_MOVE, T_MENU, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -13887,11 +16922,11 @@ static DriveOp driveops[] = {
     // Dragging the dock splitter
     {OP_MOVE, T_SPLITTER, 0, 0, 300, ""},
     {OP_DOWN, 0, 0, 0, 50, ""},
-    {OP_MOVE, T_SPLITTER, -10, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -20, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -40, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -60, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -80, 0, 300, ""},
+    {OP_MOVE, T_SPLITFROM, -10, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -20, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -40, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -60, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -80, 0, 300, ""},
     {OP_UP, 0, 0, 0, 6500, ""},
     {OP_CHECK, CHK_SPLIT, 0, 0, 0, ""},
     // The drag changed the layout, which is saved 5 s later with no
@@ -13987,6 +17022,7 @@ static DriveOp driveops[] = {
     {OP_KEYUP, 0, GKEY_MINUS, KEY_CMD, 50, ""},
     {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
     {OP_CHECK, CHK_ZOOM, 0, 0, 0, "90"},
+    {OP_WAIT, W_NAMED, 0, 0, 1000, "zoom hint"},  // what it is now, a while (#67)
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
@@ -14044,6 +17080,7 @@ static DriveOp driveops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
     {OP_CHECK, CHK_COPIED, 0, 0, 0, ""},
+    {OP_CLIPOWN, 0, 1, 0, 0, ""},
     // Idle: no frames at all once the probe has run
     {OP_MARK, 0, 0, 0, 3000, ""},
     {OP_IDLE, 0, 0, 0, 0, "idle 3 s"},
@@ -14074,6 +17111,9 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_ENGINE, 0, 0, 0, ""},
     FIRSTRUN(0),
     SHOWPANE("Settings"),
+    // With the jobs, as Settings was docked before #67, so it shows
+    // beside the transcript, not as a tab over it
+    {OP_DOCKWITH, 0, 0, 0, 700, "Settings,Jobs"},
     {OP_MOVE, T_JOBSTAB, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -14154,7 +17194,7 @@ static DriveOp m3ops[] = {
     // A session with two screenshots (tests/gui.py, on POSIX): their
     // thumbnails, through the file command, then one whole in the
     // Screenshot window, and closed; no frames meanwhile but for input
-    {OP_IFSESS, 0, 23, 0, 0, "Look at the desktop."},
+    {OP_IFSESS, 0, 24, 0, 0, "Look at the desktop."},
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Look at the desktop."},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
@@ -14184,11 +17224,11 @@ static DriveOp m3ops[] = {
     // Dragging the dock splitter
     {OP_MOVE, T_SPLITTER, 0, 0, 300, ""},
     {OP_DOWN, 0, 0, 0, 50, ""},
-    {OP_MOVE, T_SPLITTER, -10, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -20, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -40, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -60, 0, 30, ""},
-    {OP_MOVE, T_SPLITTER, -80, 0, 300, ""},
+    {OP_MOVE, T_SPLITFROM, -10, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -20, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -40, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -60, 0, 30, ""},
+    {OP_MOVE, T_SPLITFROM, -80, 0, 300, ""},
     {OP_UP, 0, 0, 0, 6500, ""},
     {OP_CHECK, CHK_SPLIT, 0, 0, 0, ""},
     {OP_CHECK, CHK_SAVED, 0, 0, 0, ""},
@@ -14212,6 +17252,26 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_THEMEQUIET, 0, 0, 0, ""},
     {OP_CHECK, CHK_TITLEBAR, 0, 0, 0, ""},
     {OP_SYSTHEME, 0, -1, 0, 1000, ""},  // the system's own again
+    // Help's tab dragged out of its node, off the dock targets: alone it
+    // floats as a loose window, as any other pane does (#73). Then the
+    // layout as it was, before the tabs are switched, which leaves the
+    // focus as later steps have it.
+    {OP_MOVE, T_HELPTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_POINTER, 0, 20, 100, ""},
+    {OP_MOVE, T_POINTER, -60, 40, 100, ""},
+    {OP_MOVE, T_POINTER, -90, 20, 300, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_HELPLOOSE, 0, 0, 0, ""},
+    LAYOUT("Standard"),
+    {OP_CHECK, CHK_DOCKTREE, 0, 0, 0, ""},
+    // Standard closes Settings: shown again with the jobs, Jobs in front,
+    // as this checklist has had it since its start
+    SHOWPANE("Settings"),
+    {OP_DOCKWITH, 0, 0, 0, 700, "Settings,Jobs"},
+    {OP_MOVE, T_JOBSTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
     // Switching tabs
     {OP_MOVE, T_HELPTAB, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -14232,11 +17292,15 @@ static DriveOp m3ops[] = {
     {OP_RESIZE, 0, 1100, 700, 800, ""},
     {OP_CHECK, CHK_RESIZED, 0, 0, 0, ""},
     {OP_RESIZE, 0, 0, 0, 800, ""},
-    // The system's modal resize loop while a reply streams
+    // The system's modal resize loop while a reply streams, the system
+    // held awake for it ([ui] keep_awake), and let go once it ends
+    {OP_KEEPAWAKE, 0, 1, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 500, "Stream slowly for a while."},
     {OP_MODALSIZE, 0, 12, 0, 1500, ""},
     {OP_CHECK, CHK_MODALSIZE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_AWAKE, 1, 0, 0, ""},
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},
     {OP_RESIZE, 0, 0, 0, 800, ""},
     // Moving to a monitor of another DPI
     {OP_DPI, 0, 144, 0, 800, ""},
@@ -14395,6 +17459,7 @@ static DriveOp m3ops[] = {
     {OP_KEYUP, 0, GKEY_MINUS, KEY_CMD, 50, ""},
     {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
     {OP_CHECK, CHK_ZOOM, 0, 0, 0, "90"},
+    {OP_WAIT, W_NAMED, 0, 0, 1000, "zoom hint"},  // what it is now, a while (#67)
     {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
     {OP_WHEEL, 0, 0, 1, 50, ""},
@@ -14457,14 +17522,16 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_STRIPFIT, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "1-etacramped"},
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
-    {OP_MAXIMIZE, 0, 1, 0, 1500, ""},
+    // Maximized, not filling the display: no platform skips a maximize,
+    // while filling is skipped where there is no such thing (Windows,
+    // Wayland), and that skip takes the next op, this prompt, with it
+    {OP_MAXIMIZE, 0, 0, 0, 1500, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Read a long prompt."},
     {OP_WAIT, W_STRIPFULL, 0, 0, 10000, ""},
     {OP_CHECK, CHK_ETASHOWN, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "1-eta"},
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
     {OP_CHECK, CHK_WORKED, 0, 0, 0, ""},  // that turn's, a few seconds
-    {OP_MAXIMIZE, 0, 0, 0, 1500, ""},
     // When that message was sent, shown under the mouse
     {OP_MOVE, T_USERMSG, 0, 0, 300, ""},
     {OP_CHECK, CHK_CLOCKSHOWN, 0, 0, 0, ""},
@@ -14547,8 +17614,34 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
     {OP_CHECK, CHK_THINKSTAYS, 0, 0, 0, ""},
+    // Tail: folded, but its last lines show in a window under its header
+    // while it streams, through a pause too; gone a moment after the
+    // answer begins (FOLD_HOLD), which ends the turn at once
+    {OP_THINKING, 0, THINK_TAIL, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Think slowly."},
+    {OP_WAIT, W_THINKSTALL, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_THINKTAIL, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "17-tail"},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_TAILHELD, 0, 0, 0, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_TAILDONE, 0, 0, 0, ""},
     {OP_THINKING, 0, THINK_FOLD, 0, 500, ""},
     {OP_CHECK, CHK_THINKREFOLD, 0, 0, 0, ""},
+    // A fold the transcript makes by itself waits a moment: a command's
+    // output, open as it runs, past 24 lines as it ends (tools = auto),
+    // stays as tall for a second, then folds
+    {OP_PROMPT, 0, 0, 0, 0, "Count to thirty."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 700, ""},  // into its quiet second
+    {OP_CHECK, CHK_CMDOPEN, 0, 0, 0, ""},
+    {OP_WAIT, W_TOOLENDED, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CMDHELD, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 0, "17-held"},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Counted."},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_CMDFOLDED, 0, 0, 0, ""},
     // The transcript's M8 parts, over what the turns so far made. A code
     // block's Copy, shown while the mouse is over it: the code byte for
     // byte, then "Copied" until its deadline, and little else drawn
@@ -14574,14 +17667,41 @@ static DriveOp m3ops[] = {
     {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_RESIZE, 0, 0, 0, 800, ""},
     {OP_CHECK, CHK_REFLOW, 0, 0, 0, ""},
-    // tools = open, fold and auto again, as the settings would set it
+    // And a zoom in and back out, as a new width does
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_EQUAL, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_EQUAL, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
+    {OP_CHECK, CHK_ZOOM, 0, 0, 0, "110"},
+    {OP_CHECK, CHK_REFLOW, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FRESHLAYOUT, 0, 0, 0, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_MINUS, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_MINUS, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 500, ""},
+    {OP_CHECK, CHK_ZOOM, 0, 0, 0, "100"},
+    {OP_CHECK, CHK_REFLOW, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FRESHLAYOUT, 0, 0, 0, ""},
+    // tools = open, fold and auto again, as the settings would set it,
+    // away from the end: what is at the top edge stays there, though
+    // rows above it fold and open
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_WHEEL, 0, 0, -2, 800, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_TOOLS, 0, TOOLS_OPEN, 0, 300, ""},
     {OP_CHECK, CHK_TOOLSOPEN, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FOLDKEPT, 0, 0, 0, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_TOOLS, 0, TOOLS_FOLD, 0, 300, ""},
     {OP_CHECK, CHK_TOOLSFOLD, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FOLDKEPT, 0, 0, 0, ""},
+    {OP_ANCHOR, 0, 0, 0, 0, ""},
     {OP_TOOLS, 0, TOOLS_AUTO, 0, 300, ""},
     {OP_CHECK, CHK_TOOLSAUTO, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FOLDKEPT, 0, 0, 0, ""},
     // The session's toggles, from the session bar, then off by their
     // shortcuts, Cmd+Shift+S, T and R (Ctrl elsewhere). Shell's first,
     // alone, then the others
@@ -14645,6 +17765,13 @@ static DriveOp m3ops[] = {
     {OP_KEYDOWN, 0, GKEY_ENTER, KEY_SHIFT, 50, ""},
     {OP_KEYUP, 0, GKEY_ENTER, KEY_SHIFT, 600, ""},
     {OP_CHECK, CHK_FOUNDPREV, 0, 0, 0, ""},
+    // and F3 and Shift+F3 too
+    {OP_KEYDOWN, 0, GKEY_F3, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_F3, 0, 600, ""},
+    {OP_CHECK, CHK_FOUNDNEXT, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_F3, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_F3, KEY_SHIFT, 600, ""},
+    {OP_CHECK, CHK_FOUNDPREV, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 1000, ""},
@@ -14690,6 +17817,14 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_GAUGE, 0, 0, 1500, ""},
     {OP_SHOT, 0, 0, 0, 300, "24-gauge"},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    // No window known: the count alone, and why in its tooltip (#43)
+    {OP_GAUGE, 0, 0, 0, 300, "42000"},
+    {OP_CHECK, CHK_GAUGECOUNT, 0, 0, 0, ""},
+    {OP_MOVE, T_GAUGE, 0, 0, 1500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "24-gauge-count"},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_GAUGE, 0, 131072, 104857, 300, "42000"},
+    {OP_CHECK, CHK_GAUGE, 0, 0, 0, ""},
     // An ask, allowed through its card, while the window has no focus:
     // a toast tells of it, withdrawn as it is allowed, and another of
     // the turn's end, withdrawn once the window has the focus again
@@ -14697,6 +17832,7 @@ static DriveOp m3ops[] = {
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Write outside the workspace, ask, and be allowed."},
     {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},  // waiting on the user: let go
     {OP_WAIT, W_TOAST, 0, 0, 2000, ""},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "Allow write "},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "s unless allowed"},
@@ -14717,6 +17853,8 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_ASKALLOWED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_AWAKE, 0, 0, 0, ""},
+    {OP_KEEPAWAKE, 0, 0, 0, 0, ""},
     {OP_WAIT, W_TOAST, 0, 0, 2000, ""},
     {OP_CHECK, CHK_TOAST, 0, 0, 0, "Written outside, as allowed."},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
@@ -14736,6 +17874,55 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_ALWAYSPATH, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "2-allowedalways"},
+    // The Permissions pane, from the session bar's shield: a folder
+    // added there for reads, then checked for writes on its row, lets
+    // the agent write in it unasked; unchecked, the next write asks.
+    // Hidden from the shield, shown again from the Session menu.
+    {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Permissions"},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm path"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm path"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXTCWD, 0, 0, 0, 300, "/../gui-perms"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm add"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "perm write "},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm write "},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_SHOT, 0, 0, 0, 300, "2-permissions"},
+    {OP_PROMPT, 0, 0, 0, 100, "Write where the pane granted."},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Written unasked."},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "perm write "},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Write where the pane granted."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_DENY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "Not written"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Permissions"},
+    {OP_MOVE, T_SESSMENU, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Permissions..."},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Permissions"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "permissions"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Permissions"},
     // The agent's questions, while the window has no focus: a toast
     // tells of them, and of their deadline. The form, drawn at the
     // height reserved, starts with the recommended options picked;
@@ -14818,6 +18005,7 @@ static DriveOp m3ops[] = {
     // a toast tells of its end, until it is shown
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MARKSESS, 0, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 500, "Stream slowly for a while."},
     {OP_MOVE, T_OTHERSESS, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -14832,6 +18020,41 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_TOASTSEL, 0, 0, 0, ""},
     {OP_CHECK, CHK_UNTOASTED, 0, 0, 0, ""},
     {OP_MAIN, 0, 0, 0, 500, ""},
+    // Back goes to the session the sidebar's row left, and Forward
+    // to where Back left (#58)
+    {OP_XDOWN, 0, 0, 0, 60, ""},
+    {OP_XUP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_MARKSHOWN, 0, 0, 0, ""},
+    {OP_XDOWN, 0, 1, 0, 60, ""},
+    {OP_XUP, 0, 1, 0, 800, ""},
+    {OP_CHECK, CHK_PARENTSHOWN, 0, 0, 0, ""},
+    // With the find bar open on a match far above, back at the end: the
+    // other session and back again keep the end, not the first match
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_F, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_F, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 800, "Run the tools"},
+    {OP_CHECK, CHK_SCROLLED, 0, 0, 0, ""},
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_WHEEL, 0, 0, -100, 50, ""},
+    {OP_WHEEL, 0, 0, -100, 50, ""},
+    {OP_WHEEL, 0, 0, -100, 800, ""},
+    {OP_CHECK, CHK_NAVPLACE, 0, 0, 0, "stuck"},
+    {OP_XDOWN, 0, 0, 0, 60, ""},
+    {OP_XUP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_MARKSHOWN, 0, 0, 0, ""},
+    {OP_XDOWN, 0, 1, 0, 60, ""},
+    {OP_XUP, 0, 1, 0, 800, ""},
+    {OP_CHECK, CHK_PARENTSHOWN, 0, 0, 0, ""},
+    {OP_CHECK, CHK_NAVPLACE, 0, 0, 0, "stuck"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_F, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_F, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FINDCLOSED, 0, 0, 0, ""},
     // M4, in the light theme first. Two subagents, counted at work in
     // their parent's strip, then listed under it; the parent's task row
     // shows one, and the subagent's up arrow goes back, as does Alt+Up
@@ -14859,6 +18082,13 @@ static DriveOp m3ops[] = {
     {OP_CHECK, CHK_CHILDSHOWN, 0, 0, 0, ""},
     {OP_KEYDOWN, 0, GKEY_UP, KEY_ALT, 50, ""},
     {OP_KEYUP, 0, GKEY_UP, KEY_ALT, 500, ""},
+    {OP_CHECK, CHK_PARENTSHOWN, 0, 0, 0, ""},
+    // Back to the subagent Alt+Up left, Forward up again (#58)
+    {OP_XDOWN, 0, 0, 0, 60, ""},
+    {OP_XUP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_CHILDSHOWN, 0, 0, 0, ""},
+    {OP_XDOWN, 0, 1, 0, 60, ""},
+    {OP_XUP, 0, 1, 0, 800, ""},
     {OP_CHECK, CHK_PARENTSHOWN, 0, 0, 0, ""},
     // A subagent messages its parent, read after it reports; the notice
     // leads to the sender, and its row back
@@ -14904,9 +18134,21 @@ static DriveOp m3ops[] = {
     // Background jobs: one done, one printing, its output drawn only
     // while the Jobs tab shows it, and a few times a second at most,
     // then killed from the panel, whose end brings the agent back by
-    // itself
+    // itself. Begun behind Log, they mark the Jobs tab, which showing
+    // clears (#122)
+    {OP_MOVE, T_LOGTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_UNREAD, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 0, "Start background jobs."},
     {OP_WAIT, W_JOBS, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},  // the dot, not the X a hover shows
+    {OP_CHECK, CHK_UNREAD, 0, 0, 0, "Jobs"},
+    {OP_SHOT, 0, 0, 0, 300, "10-jobs-unread"},
+    {OP_MOVE, T_JOBSTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_UNREAD, 0, 0, 0, ""},
     {OP_CHECK, CHK_JOBS, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "10-jobs"},
     {OP_MARK, 0, 0, 0, 5000, ""},
@@ -14916,6 +18158,15 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 1500, ""},
     {OP_MARK, 0, 0, 0, 5000, ""},
     {OP_CHECK, CHK_JOBSQUIET, 0, 0, 0, ""},
+    // Closing between turns, the job running, asks first, offering the
+    // background (#39); Cancel goes back
+    {OP_CLOSE, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_CLOSEJOBS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "10b-close-jobs"},
+    {OP_MOVE, T_CLOSECANCEL, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
     {OP_MOVE, T_JOBSTAB, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -14941,12 +18192,27 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_NOTE, 0, 0, 0, "side chat of"},
     {OP_CHECK, CHK_SIDECHAT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CARET, 0, 0, 0, "end"},  // under the quote, to write
     {OP_SHOT, 0, 0, 0, 300, "10b-sidechat"},
     {OP_MOVE, T_SIDELINK, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_PARENTSHOWN, 0, 0, 0, ""},
     {OP_WAIT, W_SAID, 0, 0, 20000, "Done, while the side chat waited."},
+    // A turn that ends while no session is shown leaves its session's
+    // row in bold, unread, until its Transcript is in front again
+    {OP_CHECK, CHK_SESSUNREAD, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Ask on the side once more."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_NOSESS, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_SESSUNREAD, 0, 0, 0, ""},
+    {OP_WAIT, W_ALLIDLE, 0, 0, 20000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_SESSUNREAD, 1, 0, 0, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "\nSeen="},  // kept for the next run
+    {OP_SHOT, 0, 0, 0, 300, "10b-unread"},
+    {OP_MAIN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_SESSUNREAD, 0, 0, 0, ""},
     // Run in background: a long command's row offers it, and Cmd+B in
     // the transcript moves the command to a job, the agent going on at
     // once; the job's end brings the agent back by itself
@@ -14975,6 +18241,47 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "It was stopped."},
     {OP_CHECK, CHK_STOPPED, 0, 0, 0, ""},
+    // A command tool's row ([command nap], tests/gui.py) is a shell
+    // row: Run in background moves it to a job, and Stop stops it
+    {OP_PROMPT, 0, 0, 0, 0, "Run a long command tool."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_DIRECTROW, 0, 0, 0, "nap"},
+    {OP_MOVE, T_TRANSCRIPTTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_BGBTN, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_B, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_B, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "The nap runs as a job."},
+    {OP_CHECK, CHK_BGMOVED, 0, 0, 0, ""},
+    {OP_WAIT, W_SAID, 0, 0, 15000, "The nap ended."},
+    {OP_PROMPT, 0, 0, 0, 0, "Run a command tool to stop."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_DIRECTROW, 0, 0, 0, "nap"},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "stop command"},
+    {OP_CHECK, CHK_STOPBTN, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "10-cmdstop"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "stop command"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 10000, "The nap was stopped."},
+    {OP_CHECK, CHK_STOPPED, 0, 0, 0, ""},
+    // A command given a path outside the workspace ([command lister])
+    // asks, its card saying what it would do with it; allowed, it runs,
+    // its row a link to the file
+    {OP_PROMPT, 0, 0, 0, 100, "Ask to read with a command."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_CHECK, CHK_CMDASK, 0, 0, 0, "lister"},
+    {OP_SHOT, 0, 0, 0, 300, "10-cmdask"},
+    {OP_MOVE, T_ALLOW, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_ASKALLOWED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CMDLINKED, 0, 0, 0, "lister"},
     // Then dark. The latest write undone from its row, the turn rewound
     // into a conflict with a change made outside, then forced
     {OP_SYSTHEME, 0, 1, 0, 1000, ""},
@@ -15025,10 +18332,24 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 600, ""},
     {OP_CHECK, CHK_INFO, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "13-info"},
-    {OP_MOVE, T_EMPTY, 0, 0, 100, ""},
+    // A skill's name, a link: its SKILL.md in Files, the popup gone (#102)
+    {OP_MOVE, T_NAMED, 0, 0, 100, "skill zzinfo"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 600, ""},
     {OP_CHECK, CHK_NOPOPUP, 0, 0, 0, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, ".claude/skills/zzinfo/SKILL.md"},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "---\ndescription: A skill for the info"},
+    // Its tab closed and Files hidden again, as the Files steps begin
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file tab 1"},
+    {OP_MDOWN, 0, 0, 0, 60, ""},
+    {OP_MUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
+    {OP_MOVE, T_MENU, 0, 0, 100, ""}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_PANEITEM, 0, 0, 100, "Files"}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Files"},
     // Compaction: a summary in a small window, the strip saying so as it
     // runs, its card opened; then old outputs elided in a big one
     {OP_NEWSESSION, 0, 0, 0, 0, "small"},
@@ -15087,6 +18408,7 @@ static DriveOp m3ops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_PAGE, 0, 0, 0, "endpoint fake"},
+    {OP_REVEAL, RECT_SETTING, 0, 0, 500, ""},
     {OP_MOVE, T_SETTING, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 200, ""},
@@ -15103,6 +18425,75 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
     {OP_CHECK, CHK_CANCELLED, 0, 0, 0, ""},
     {OP_CHECK, CHK_NOTOAST, 0, 0, 0, ""},  // the user stopped it
+    // From the box, Esc first leaves it, keeping the draft, and the
+    // transcript says that Esc again stops the turn, which it does
+    {OP_PROMPT, 0, 0, 0, 100, "Cancel me: run a very slow command."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "kept"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_STILLBUSY, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "kept"},
+    {OP_CHECK, CHK_ESCHINT, 1, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "15-escagain"},
+    {OP_TEXT, 0, 0, 0, 200, "x"},  // the box has let go of the keyboard
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "kept"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CANCELLED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_ESCHINT, 0, 0, 0, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_A, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_A, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 100, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 200, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // The toast's Stop does it too; back in the box, the toast goes
+    {OP_PROMPT, 0, 0, 0, 100, "Cancel me: run a very slow command."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_ESCHINT, 1, 0, 0, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ESCHINT, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "esc stop"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CANCELLED, 0, 0, 0, ""},
+    // From the Sessions pane, Esc leaves the shown session's turn alone
+    {OP_PROMPT, 0, 0, 0, 100, "Cancel me: run a very slow command."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_MOVE, T_SHOWNSESS, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_STILLBUSY, 0, 0, 0, ""},
+    {OP_MOVE, T_TRANSCRIPTTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_CANCELLED, 0, 0, 0, ""},
     // Records lost to a full inbox (--inbox-cap): held while a fast
     // stream fills it, then resynced from the log; with toasts off
     {OP_NOTIFY, 0, 0, 0, 0, ""},
@@ -15121,6 +18512,31 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 800, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 5000, ""},
     {OP_CHECK, CHK_DIAGS, 0, 0, 0, ""},
+    // Diagnostics are a selectable document, and Copy all copies them
+    // as text (issue #36). Each page is pressed twice: when narrow,
+    // the first opens the combo and the second picks it.
+    {OP_SHOWPAGE, 0, 0, 0, 300, "diagnostics"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "diagnostics"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "diagnostics"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "diagnostics"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "diagnostics copy"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_DIAGCOPY, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "4-diagnostics"},
+    {OP_SHOWPAGE, 0, 0, 0, 300, "endpoint fake"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "endpoint fake"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "endpoint fake"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "endpoint fake"},
+    {OP_REVEAL, RECT_SETTING, 0, 0, 500, ""},
     {OP_MOVE, T_SETTING, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 200, ""},
@@ -15161,6 +18577,10 @@ static DriveOp m3ops[] = {
     {OP_WAIT, W_EDITED, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 5000, ""},
     {OP_CHECK, CHK_CFGEDITED, 0, 0, 0, "edited-by-hand"},
+    // F1 opens Help, its pane taking the focus (#67)
+    {OP_KEYDOWN, 0, GKEY_F1, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_F1, 0, 500, ""},
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Help"},
     // Help, from its menu, floated wide: each topic in the list beside
     // the page shows its page from the top, which, selected whole from
     // its context menu, is copied as its text. Narrow, the topics are a
@@ -15391,6 +18811,1002 @@ static DriveOp m3ops[] = {
     {OP_MOVE, T_CFGCLEAR, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
+    // The Files pane (gui.py's files in work/files). Open file, with the
+    // pane hidden: Ctrl/Cmd+O, a path Tab completes once its folder is
+    // listed (on the window's file workers), a line after it, and the
+    // pane docks, its text jumped to the line, centered
+    {OP_MAIN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILESHOWN, 0, 0, 0, ""},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXTCWD, 0, 0, 0, 300, "/files/line"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_KEYDOWN, 0, GKEY_TAB, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_TAB, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, ":1200"},
+    {OP_SHOT, 0, 0, 0, 300, "files-open"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Files"},
+    {OP_CHECK, CHK_FILELINE, 1200, 0, 0, "centered"},
+    // Lines cited: centered and banded; scrolled away from and opened
+    // again, jumped to again; a selection hides the band
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:1500-1504"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILELINE, 1500, 1504, 0, "centered"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "1500-1504"},
+    {OP_SHOT, 0, 0, 0, 300, "files-band"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1500"},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 800, ""},
+    {OP_CHECK, CHK_FILELINE, 1500, 0, 0, "away"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:1500-1504"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILELINE, 1500, 1504, 0, "centered"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1500"},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_FILETEXT, 20, 0, 100, "1501"},
+    {OP_MOVE, T_FILETEXT, 30, 0, 300, "1502"},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_FILEBAND, 0, 0, 0, ""},
+    // Copied across a blank line and the end of a chunk (256 lines), as
+    // the file has them
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:256"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "255"},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "257"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 300, "258"},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "text copy"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "line 255\n\nline 257\n"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "257"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    // Find in the file (Ctrl/Cmd+F while Files has the focus): whitespace
+    // as one space, across lines and a chunk's end, marked, nothing
+    // scrolled for a match in view; then from the top line down, the
+    // view going to the match
+    CMDKEY(GKEY_F, 300),
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "line 255  line 257 "},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "1 of 1"},
+    {OP_CHECK, CHK_FILESPOT, 255, 1, 0, "carry"},
+    {OP_SHOT, 0, 0, 0, 300, "files-find"},
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "line 12"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "12 of 109"},
+    {OP_CHECK, CHK_FILESPOT, 1200, 1, 0, "hit"},
+    // Stepping: Enter and Shift+Enter in the field, its arrows, and
+    // Ctrl/Cmd(+Shift)+G in the bar, F3 and Shift+F3 in Files
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "13 of 109"},
+    {OP_CHECK, CHK_FILESPOT, 1201, 1, 0, "hit"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, KEY_SHIFT, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "12 of 109"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file find previous"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "11 of 109"},
+    {OP_CHECK, CHK_FILESPOT, 129, 1, 0, "hit"},
+    CMDKEY(GKEY_G, 600),
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "12 of 109"},
+    CMDSHIFTKEY(GKEY_G, 600),
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "11 of 109"},
+    {OP_KEYDOWN, 0, GKEY_F3, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_F3, 0, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "12 of 109"},
+    {OP_KEYDOWN, 0, GKEY_F3, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_F3, KEY_SHIFT, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "11 of 109"},
+    // Esc closes it; Edit, Find in file opens it again as it was; and
+    // with no match, Esc from the text closes it
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "menu Edit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Find in file..."},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "11 of 109"},
+    {OP_TEXT, 0, 0, 0, 300, "zzz"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "No matches"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "129"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "No matches"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Go to line (Ctrl+G while Files has the focus, physical Ctrl on
+    // macOS): lines banded and centered, as a link's are
+    CTRLKEY(GKEY_G, 300),
+    {OP_CHECK, CHK_FILEFIND, 3, 0, 0, "of 3000"},
+    {OP_TEXT, 0, 0, 0, 300, "1500-1504"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "1500-1504"},
+    {OP_CHECK, CHK_FILELINE, 1500, 1504, 0, "centered"},
+    {OP_SHOT, 0, 0, 0, 300, "files-goto"},
+    // Not a line: it says so, and Esc leaves
+    CTRLKEY(GKEY_G, 300),
+    {OP_TEXT, 0, 0, 0, 300, "abc"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 3, 0, 0, "Not a line"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // From the text while finding: a line and column, then back to the
+    // find bar
+    CMDKEY(GKEY_F, 300),
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1500"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CTRLKEY(GKEY_G, 300),
+    {OP_CHECK, CHK_FILEFIND, 3, 0, 0, "of 3000"},
+    {OP_TEXT, 0, 0, 0, 300, "100:3"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "100-100"},
+    {OP_CHECK, CHK_FILELINE, 100, 0, 0, "centered"},
+    {OP_CHECK, CHK_FILESPOT, 100, 3, 0, ""},
+    #if defined(__APPLE__)
+    // On macOS physical Ctrl+G goes to a line from the find field too,
+    // where Cmd+G is the next match (elsewhere Ctrl+G is, checked above)
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file find field"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, ""},
+    CTRLKEY(GKEY_G, 300),
+    {OP_CHECK, CHK_FILEFIND, 3, 0, 0, "of 3000"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, ""},
+    #endif
+    // Edit, Go to line...; Esc back to the find bar, then closing it
+    {OP_MOVE, T_NAMED, 0, 0, 100, "menu Edit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Go to line..."},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 3, 0, 0, "of 3000"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Past the end: the last line, with the note
+    CTRLKEY(GKEY_G, 300),
+    {OP_TEXT, 0, 0, 0, 300, "5000"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "The file has only 3000 lines."},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "3000-3000"},
+    // Past the end: a note, and the last line
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:5000"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "The file has only 3000 lines."},
+    {OP_CHECK, CHK_FILELINE, 3000, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "3000-3000"},
+    // From the bottom, a line too near the top to center: scrolled to
+    // the top, not left where it was
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:2"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "2-2"},
+    {OP_CHECK, CHK_FILELINE, 2, 0, 0, ""},
+    // A long line wraps; unwrapped it takes a row, scrolled sideways,
+    // the top line kept
+    {OP_OPENFILE, 0, 0, 0, 300, "files/long.txt:150"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEROWS, 100, 0, 0, "nohbar"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "mark"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_FILEROWS, 100, 1, 0, "hbar"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    {OP_SHOT, 0, 0, 0, 300, "files-nowrap"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    // Unwrapped, the last line jumped to is over the scrollbar
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/long.txt:300"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEROWS, 300, 1, 0, "hbar"},
+    {OP_CHECK, CHK_FILELINE, 300, 0, 0, "whole"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    // Found in a wrapped line, none below the top: from the start, and
+    // wrapping around; unwrapped, scrolled sideways to the match
+    CMDKEY(GKEY_F, 300),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "abcdefghi"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "1 of 40"},
+    {OP_CHECK, CHK_FILESPOT, 100, 6, 0, "hit"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, KEY_SHIFT, 600, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "40 of 40"},
+    {OP_CHECK, CHK_FILESPOT, 100, 396, 0, "hit"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file find field"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 600, ""},
+    {OP_CHECK, CHK_FILESPOT, 100, 6, 0, "hit"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, KEY_SHIFT, 600, ""},
+    {OP_CHECK, CHK_FILESPOT, 100, 396, 0, "hit"},
+    {OP_SHOT, 0, 0, 0, 300, "files-find-x"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Go to a line and column: unwrapped, scrolled sideways to it;
+    // wrapped, its row in view
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    CTRLKEY(GKEY_G, 300),
+    {OP_TEXT, 0, 0, 0, 300, "100:380"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILESPOT, 100, 380, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file wrap"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    CTRLKEY(GKEY_G, 300),
+    {OP_TEXT, 0, 0, 0, 300, "100:380"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILESPOT, 100, 380, 0, ""},
+    // Two files of one name, told apart by their folders
+    {OP_OPENFILE, 0, 0, 0, 300, "files/a/x.c"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    // The second by Ctrl/Cmd+O, typed on from the session's folder (its
+    // caret at the end, nothing selected): Tab completes the folder b/,
+    // whose files are then listed with no separator typed, and Tab again
+    // completes its one file
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "files/b"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEASKFIELD, 0, 0, 0, "/files/b"},
+    {OP_KEYDOWN, 0, GKEY_TAB, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_TAB, 0, 300, ""},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEASKFIELD, 0, 0, 0, "/files/b/"},
+    {OP_CHECK, CHK_PATHPICK, 1, 0, 0, "x.c"},
+    {OP_KEYDOWN, 0, GKEY_TAB, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_TAB, 0, 300, ""},
+    {OP_CHECK, CHK_FILEASKFIELD, 0, 0, 0, "/files/b/x.c"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "files/b/x.c"},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "lines.txt|long.txt|a/x.c|*b/x.c"},
+    {OP_SHOT, 0, 0, 0, 300, "files-tabs"},
+    // Markdown shows as Markdown; as text, the top line is kept
+    {OP_OPENFILE, 0, 0, 0, 300, "files/notes.md"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file text"},
+    {OP_WHEEL, 0, 0, -10, 800, ""},
+    {OP_SHOT, 0, 0, 0, 300, "files-markdown"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "mark"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file markdown"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 500, ""},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    // A heading opened is the Markdown's again
+    {OP_OPENFILE, 0, 0, 0, 300, "files/notes.md#notes"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 500, ""},
+    // Markdown is searched as it shows, a link's target not, but as text
+    // it is; the bar stays open across the modes
+    CMDKEY(GKEY_F, 300),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "lines.txt"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "No matches"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file markdown"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "1 of 1"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file markdown"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "No matches"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file find field"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "the lines"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "1 of 1"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Go to line from Markdown shows the text there
+    CTRLKEY(GKEY_G, 300),
+    {OP_CHECK, CHK_FILEFIND, 3, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "5"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "5-5"},
+    // CRLF and a byte order mark: neither shown nor copied
+    {OP_OPENFILE, 0, 0, 0, 300, "files/crlf.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "text select all"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "text copy"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "first\nsecond\nthird\n"},
+    // A binary file says so, and shows as text when asked
+    {OP_OPENFILE, 0, 0, 0, 300, "files/blob.bin"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "This is a binary file (14 bytes)."},
+    {OP_SHOT, 0, 0, 0, 300, "files-binary"},
+    CMDKEY(GKEY_F, 300),
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FINDCLOSED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEFIND, 4, 0, 0, "The file shown has no text"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file astext"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, ""},
+    CMDKEY(GKEY_F, 300),
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Past FILES_LINES, cut, and found to its end
+    {OP_OPENFILE, 0, 0, 0, 300, "files/huge.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "Only its first 100000 lines are shown."},
+    CMDKEY(GKEY_F, 300),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "huge 99999"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "1 of 1"},
+    {OP_CHECK, CHK_FILESPOT, 99999, 1, 0, "hit"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // Gone to past the lines shown: the last, with only the cut's note
+    CTRLKEY(GKEY_G, 300),
+    {OP_TEXT, 0, 0, 0, 300, "100050"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "Only its first 100000 lines are shown."},
+    {OP_CHECK, CHK_FILENOTE, 1, 0, 0, "has only"},
+    {OP_CHECK, CHK_FILELINE, 100000, 0, 0, ""},
+    // A ninth file closes the tab opened least recently
+    {OP_OPENFILE, 0, 0, 0, 300, "hello.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|huge.txt|*hello.txt"},
+    // A missing file: Open file says so
+    CMDKEY(GKEY_O, 500),
+    {OP_TEXTCWD, 0, 0, 0, 300, "/files/nope.txt"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 500, ""},
+    {OP_CHECK, CHK_FILEASKERR, 0, 0, 0, "No such file"},
+    {OP_SHOT, 0, 0, 0, 300, "files-askerr"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    // Another session has its own tabs, none
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Fail over."},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "files-empty"},
+    {OP_MAIN, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|huge.txt|*hello.txt"},
+    // Ctrl+W (Cmd+W) closes the front tab while Files has the focus; with
+    // the transcript's, not (on macOS, Cmd+W there closes the window)
+    #if !defined(__APPLE__)
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_W, 500),
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|huge.txt|*hello.txt"},
+    #endif
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_W, 500),
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|*huge.txt"},
+    // and with its text's menu open, a popup of Files
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    CMDKEY(GKEY_W, 500),
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|*blob.bin"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/huge.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "hello.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "long.txt|a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|huge.txt|*hello.txt"},
+    // So does Ctrl/Cmd+F find in the file, not the transcript
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    CMDKEY(GKEY_F, 500),
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FINDCLOSED, 0, 0, 0, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // A middle click closes the one tab under the pointer: ImGui closes
+    // it on the press, and the release, over the tab slid into its place,
+    // closes nothing (#51)
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file tab 1"},
+    {OP_MDOWN, 0, 0, 0, 60, ""},
+    {OP_MUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0,
+     "a/x.c|b/x.c|notes.md|crlf.txt|blob.bin|huge.txt|*hello.txt"},
+    // The second layout, Compact, keeps Files shown; Focus hides it, and
+    // a file opened shows it in the center
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_2, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_2, KEY_CMD, 50, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 800, ""},
+    {OP_CHECK, CHK_COMPACT, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILESHOWN, 1, 0, 0, ""},
+    LAYOUT("Focus"),
+    {OP_CHECK, CHK_FILESHOWN, 0, 0, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/a/x.c"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Files"},
+    {OP_CHECK, CHK_FILESHOWN, 2, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "files-focus"},
+    LAYOUT("Standard"),
+    {OP_CHECK, CHK_FILESHOWN, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBODIES, 9, 0, 0, ""},
+    // Links in a reply open files (fake_provider's cite/): a line, in
+    // view and banded, jumped to again when clicked again; a range and a
+    // #L range; past the end; Copy path on the right-click; mailto: and
+    // a file not there open nothing; a Markdown file shows as Markdown,
+    // its link opening from its folder and its #section staying in it;
+    // an absolute file: URL
+    {OP_PROMPT, 0, 0, 0, 1500, "Cite the files."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    // Back and forward through jumps (#58): Back goes to the place in
+    // the transcript a jump (Ctrl+,) left, or to its end, followed again,
+    // if it followed it, leaving the links in view for what follows
+    // The transcript focused first, by its tab: the wheel scrolls it
+    // without, and Back would go to the pane that had the focus, Plan,
+    // leaving Settings over the transcript, a tab in its node
+    {OP_MOVE, T_TRANSCRIPTTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_WHEEL, 0, 0, 10, 50, ""},
+    {OP_WHEEL, 0, 0, 10, 800, ""},
+    {OP_CHECK, CHK_NAVPLACE, 0, 0, 0, "mark"},
+    CMDKEY(GKEY_COMMA, 500),
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Settings"},
+    {OP_XDOWN, 0, 0, 0, 60, ""},
+    {OP_XUP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_TRANSCRIPTTAB, 0, 0, 0, ""},
+    {OP_CHECK, CHK_NAVPLACE, 0, 0, 0, "kept"},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 800, ""},
+    {OP_CHECK, CHK_NAVPLACE, 0, 0, 0, "stuck"},
+    CMDKEY(GKEY_COMMA, 500),
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Settings"},
+    {OP_XDOWN, 0, 0, 0, 60, ""},
+    {OP_XUP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_TRANSCRIPTTAB, 0, 0, 0, ""},
+    {OP_CHECK, CHK_NAVPLACE, 0, 0, 0, "stuck"},
+    // Settings closed again, whose pages would poll (mcplisting)
+    {OP_MOVE, T_MENU, 0, 0, 100, ""}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_PANEITEM, 0, 0, 100, "Settings"}, {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Settings"},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link cite/hello.c:12"},
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/hello.c:12"},
+    {OP_SHOT, 0, 0, 0, 300, "files-linktip"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cite/hello.c"},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, ""},
+    {OP_CHECK, CHK_FILELINE, 12, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "12-12"},
+    // Back from the file to the transcript the link was in, and Forward
+    // to the file's place again: by the side buttons, the keys and View
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "mark"},
+    {OP_XDOWN, 0, 0, 0, 60, ""},
+    {OP_XUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Transcript"},
+    {OP_XDOWN, 0, 1, 0, 60, ""},
+    {OP_XUP, 0, 1, 0, 800, ""},
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Files"},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cite/hello.c"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "12-12"},
+    {OP_CHECK, CHK_NAVDEPTH, 0, 0, 0, "mark"},
+#if defined(__APPLE__)
+    CMDKEY(GKEY_LBRACKET, 500),
+#else
+    {OP_KEYDOWN, 0, GKEY_LEFT, KEY_ALT, 50, ""},
+    {OP_KEYUP, 0, GKEY_LEFT, KEY_ALT, 500, ""},
+#endif
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Transcript"},
+#if defined(__APPLE__)
+    CMDKEY(GKEY_RBRACKET, 800),
+#else
+    {OP_KEYDOWN, 0, GKEY_RIGHT, KEY_ALT, 50, ""},
+    {OP_KEYUP, 0, GKEY_RIGHT, KEY_ALT, 800, ""},
+#endif
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Files"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    VIEWITEM("Back"),
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Transcript"},
+    VIEWITEM("Forward"),
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Files"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    {OP_CHECK, CHK_NAVDEPTH, 0, 0, 0, "kept"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "12"},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 50, ""},
+    {OP_WHEEL, 0, 0, -10, 800, ""},
+    {OP_CHECK, CHK_FILELINE, 12, 0, 0, "away"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/hello.c:12"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILELINE, 12, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/hello.c:40-45"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "40-45"},
+    {OP_CHECK, CHK_FILELINE, 40, 45, 0, "centered"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/hello.c#L20-L22"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "20-22"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/hello.c:500"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "The file has only 300 lines."},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "300-300"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/hello.c:12"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "files-linkmenu"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link copy path"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CLIPEND, 0, 0, 0, "/cite/hello.c"},
+    // Its Open in editor, at its line ([ui] editor_line a test
+    // script's, only noted under the drive), on Windows by sh's full
+    // path, which cmd.exe does not look for again
+    {OP_IFEDITOR, 0, 9, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/hello.c:12"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "linkmenu editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_EDITJUMP, 1, 0, 0, " +12 '"},
+    {OP_CHECK, CHK_EDITJUMP, 1, 0, 0, "/cite/hello.c'"},
+    {OP_CHECK, CHK_EDITJUMP, 1, 1, 0, "sh"},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link mailto:"},
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0,
+     "mailto:someone@example.com (Prospero does not open this link)"},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link cite/nothere.c:3"},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/nothere.c:3"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "No such file"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/notes.md"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link hello.c:7"},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 hello.c:7"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cite/hello.c"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "7-7"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "link cite/notes.md"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link #install"},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 notes.md \xe2\x80\xba install"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_CHECK, CHK_FILETOP, 165, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "files-linksection"},
+    // An absolute file: URL, from notes.md in front
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link file:"},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/hello.c"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cite/hello.c"},
+    // Inline code naming a file is a link once the file is found (on
+    // the window's file workers), at its line; one naming no file is no
+    // link, and has no rect
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILELINK, 1, 0, 0, "cite/hello.c:7"},
+    {OP_CHECK, CHK_FILELINK, 0, 0, 0, "cite/nothere.c:2"},
+    // ... and through a symlink below the folder, out of it or not,
+    // never followed (gui.py's files/out, pipe and in.c; not on Windows)
+    {OP_CHECK, CHK_FILELINK, 2, 0, 0, "files/out/null"},
+    {OP_CHECK, CHK_FILELINK, 2, 0, 0, "files/pipe"},
+    {OP_CHECK, CHK_FILELINK, 2, 0, 0, "files/in.c"},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "codelink cite/hello.c:7"},
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/hello.c:7"},
+    {OP_SHOT, 0, 0, 0, 300, "files-codelink"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cite/hello.c"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "7-7"},
+    {OP_CHECK, CHK_FILELINE, 7, 0, 0, ""},
+    // A list of lines after commas: each a link of its own, to the
+    // same file at its own lines
+    {OP_CHECK, CHK_FILELINK, 1, 0, 0, "cite/hello.c:3"},
+    {OP_CHECK, CHK_FILELINK, 1, 0, 0, "cite/hello.c:30-32"},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "codelink cite/hello.c:30-32"},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/hello.c:30-32"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "30-32"},
+    // A tool row's path opens its file: a read's at the lines it read,
+    // while a click elsewhere on its header still folds the row
+    {OP_PROMPT, 0, 0, 0, 1500, "Read the cited lines."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_MOVE, T_TOOLPATH, 0, 0, 800, ""},
+    {OP_CHECK, CHK_TOOLTIP, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/hello.c:20-24"},
+    {OP_SHOT, 0, 0, 0, 300, "files-toolpath"},
+    {OP_CHECK, CHK_TOOLPATHFOLD, 1, 0, 0, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cite/hello.c"},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "20-24"},
+    {OP_CHECK, CHK_FILELINE, 20, 24, 0, "centered"},
+    {OP_CHECK, CHK_TOOLPATHFOLD, 1, 0, 0, ""},
+    {OP_MOVE, T_TOOLHEAD, 0, 0, 300, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TOOLPATHFOLD, 0, 0, 0, ""},
+    {OP_MOVE, T_TOOLHEAD, 0, 0, 300, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TOOLPATHFOLD, 1, 0, 0, ""},
+    // A file a tool changes is read again as the tool ends, its new text
+    // shown from the same top line, and checked again as the turn ends
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:1200"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "line 1\n"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "mark"},
+    // Reveal shows it in the file manager (noted only), and Open in
+    // editor opens it at its band's line
+    {OP_MOVE, T_NAMED, 0, 0, 300, "file reveal"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_REVEALED, 0, 0, 0, "/files/lines.txt"},
+    {OP_IFEDITOR, 0, 6, 0, 0, ""},
+    {OP_CHECK, CHK_EDITROUTE, 0, 0, 0, "Open the file in your editor: "},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_EDITJUMP, 2, 0, 0, " +1200 '"},
+    {OP_CHECK, CHK_EDITJUMP, 2, 0, 0, "/files/lines.txt'"},
+    // and at the current match, found
+    CMDKEY(GKEY_F, 300),
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "line 1205"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "1 of 1"},
+    {OP_IFEDITOR, 0, 4, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_EDITJUMP, 3, 0, 0, " +1205 '"},
+    // The bar left open over what the edit changes: searched again
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file find field"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_A, 100),
+    {OP_TEXT, 0, 0, 0, 300, "edited"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 1, 0, 0, "No matches"},
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1200"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Edit the lines."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_FILEFRESH, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "edited 1\n"},
+    {OP_CHECK, CHK_FILELINE, 0, 0, 0, "kept"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "1 of 1"},
+    {OP_SHOT, 0, 0, 0, 300, "files-reloaded"},
+    // Deleted, it says so; put back, a mark reads it again
+    {OP_PROMPT, 0, 0, 0, 1500, "Remove the lines."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "No such file"},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Restore the lines."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_FILEFRESH, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "restored 1\n"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, "No matches"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file find close"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    // An image file shows as an image, fit to the pane, or at its own
+    // size; a line to it just opens it; one it cannot decode says why
+    {OP_OPENFILE, 0, 0, 0, 300, "files/pixels.png"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
+    {OP_SHOT, 0, 0, 0, 300, "files-image"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "Fit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "unfit"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/pixels.png:5"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
+    CMDKEY(GKEY_F, 300),
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FINDCLOSED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEFIND, 4, 0, 0, "The file shown has no text"},
+    CTRLKEY(GKEY_G, 300),
+    {OP_CHECK, CHK_FILEFIND, 0, 0, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/corrupt.png"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "Not an image it can show: "},
+    {OP_SHOT, 0, 0, 0, 300, "files-badimage"},
+    // A file here on a file system that stops responding (a test hook
+    // stalls its path on the window's file workers): a slow one says
+    // "Reading..." and opens; a dead one says so once its worker is
+    // stuck, then at once on Retry and in Open file, while other files
+    // still read (fswork.cpp). Open file is closed after, for the drop
+    {OP_IFFSSTALL, 0, 27, 0, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 800, "files/stallslow.txt"},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "Reading..."},
+    {OP_WAIT, W_FILEREADY, 0, 0, 8000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "slow\n"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/stalldead.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 12000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "The file system is not responding"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "file retry"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 2000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, "The file system is not responding"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/pixels.png"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, ""},
+    CMDKEY(GKEY_O, 500),
+    {OP_TEXTCWD, 0, 0, 0, 300, "/files/stalldead.txt"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEASKED, 0, 0, 2000, ""},
+    {OP_CHECK, CHK_FILEASKERR, 0, 0, 0, "The file system is not responding"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    // A file dropped on the pane opens in a tab, attached to nothing;
+    // dropped while Open file is up, it fills the field, a line typed
+    // after it
+    {OP_DROP, T_FILESPANE, 0, 3, 800, "files/dropped.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/dropped.txt"},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "files-dropped"},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_DROP, T_FILESPANE, 0, 5, 800, "files/dropped2.txt"},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, ":4"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/dropped2.txt"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "4-4"},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    // Files dropped together on the pane open together, the last in
+    // front; one dropped at no point (a title bar) while Open file is up
+    // fills its field, as one dropped on the window does
+    {OP_DROP, T_FILESPANE, 0, 5, 800, "files/both1.txt,files/both2.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/both2.txt"},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_DROP, T_NONE, 0, 5, 800, "files/both1.txt"},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, ":2"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/both1.txt"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "2-2"},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    // Quiet with a file shown, its find bar open, its field let go, past
+    // the tooltips and the layout's save
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "1"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_F, 300),
+    {OP_TEXT, 0, 0, 0, 300, "line"},
+    {OP_WAIT, W_FILEFOUND, 0, 0, 5000, ""},
+    // line 4, since the bar covers the first lines
+    {OP_MOVE, T_FILETEXT, 0, 0, 100, "4"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_FILEFIND, 2, 0, 0, ""},
+    // 6 s: the last file opened saves the layout up to 5 s later
+    {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},
+    {OP_MARK, 0, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_FILEQUIET, 0, 0, 0, ""},
+    // Files dragged over the window: over Files, the pane outlined with a
+    // card saying they would open there, resting with no frames; over the
+    // prompt, and over the title bar, to be attached; and gone, the card
+    // with them, still no frames. Counts only where the platform says
+    // what a drag holds
+    {OP_DRAG, T_FILESPANE, 1, 0, 600, "files/drag1.txt,files/drag2.txt"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "files|Open 2 in Files|to read, not attached"},
+    {OP_SHOT, 0, 0, 0, 300, "files-dragover"},
+    {OP_MARK, 0, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_DRAGQUIET, 0, 0, 0, ""},
+    {OP_DRAG, T_PROMPT, 1, 0, 600, "files/drag1.txt,files/drag2.txt"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "attach|Attach 2|to the next message"},
+    {OP_SHOT, 0, 0, 0, 300, "files-dragattach"},
+    {OP_DRAG, T_NONE, 1, 0, 600, "files/drag1.txt,files/drag2.txt"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "attach"},
+    {OP_DRAG, 0, 0, 0, 600, ""},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "off"},
+    // past the hover the drag's points left behind, as CHK_FILEQUIET
+    {OP_MOVE, T_EMPTY, 0, 0, 4500, ""},
+    {OP_MARK, 0, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_DRAGQUIET, 1, 0, 0, ""},
+    // With Open file up, its field, which a drop fills with the first;
+    // and a drag that ends unsaid ends with the pointer's next move
+    CMDKEY(GKEY_O, 500),
+    {OP_DRAG, T_FILESPANE, 1, 0, 600, "files/drag1.txt,files/drag2.txt"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "field|Fill in the path|the first of 2 files only"},
+    {OP_SHOT, 0, 0, 0, 300, "files-dragfield"},
+    {OP_DRAG, T_FILESPANE, 2, 0, 800, "files/drag1.txt,files/drag2.txt"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "off"},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, ":2"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/files/drag1.txt"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "2-2"},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    {OP_DRAG, T_FILESPANE, 1, 0, 600, "files/drag1.txt"},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "off"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    // Where the platform says what a drag holds: text, refused; a folder,
+    // to New session, its folder field outlined once that is up; and a
+    // folder with a file, each its own way
+    {OP_IFDRAGLOAD, 0, 23, 0, 0, ""},
+    {OP_DRAG, T_PROMPT, 1, 1, 600, "Some dragged words"},
+    {OP_CHECK, CHK_DRAGTO, 1, 0, 0, "none|Only files can be dropped here"},
+    {OP_SHOT, 0, 0, 0, 300, "files-dragtext"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    {OP_DRAG, T_FILESPANE, 1, 0, 600, "files/dragdir/"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "newsession|New session|in the folder dropped"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    {OP_DRAG, T_FILESPANE, 1, 0, 600, "files/drag1.txt,files/dragdir/"},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0,
+     "files|Open in Files|to read, not attached, and New session for the folder"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_SESSMENU, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NEWBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_DRAG, T_NEWCWD, 1, 0, 600, "files/dragdir/"},
+    {OP_CHECK, CHK_DRAGTO, 2, 0, 0, "newsession|New session|in the folder dropped"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
     // Closing with a turn running asks first; Cancel goes back, and
     // stopping quits
     {OP_PROMPT, 0, 0, 0, 100, "Close me: run a very slow command."},
@@ -15409,6 +19825,7 @@ static DriveOp m3ops[] = {
     {OP_MINCLOSED, 0, 0, 0, 1000, ""},
     {OP_CHECK, CHK_CLOSEMODAL, 0, 0, 0, ""},
     {OP_CHECK, CHK_NOSTALE, 0, 0, 0, ""},
+    {OP_CLIPOWN, 0, 1, 0, 0, ""},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_MOVE, T_CLOSESTOP, 0, 0, 200, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -15455,6 +19872,10 @@ static DriveOp e2eops[] = {
     {OP_PROMPT, 0, 0, 0, 100,
      "Run exactly this shell command and wait for it: echo $$ > cancel.pid; sleep 120"},
     {OP_WAIT, W_TOOL, 0, 0, 300000, ""},
+    // From the Transcript: from the box, the first Esc only leaves it
+    {OP_MOVE, T_TRANSCRIPTTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
     {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
@@ -15488,6 +19909,14 @@ static DriveOp e2eops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 5000, ""},
+    // Settings opens on Defaults: the endpoint's page, as the settings
+    // mode goes to it
+    {OP_SHOWPAGE, 0, 0, 0, 300, "endpoint local"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "endpoint local"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "endpoint local"},
+    {OP_REVEAL, RECT_SETTING, 0, 0, 500, ""},
     {OP_MOVE, T_SETTING, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 200, ""},
@@ -15513,8 +19942,10 @@ static DriveOp e2eops[] = {
 
 // The settings window (--settings, tests/gui.py --mode settings), over a
 // transcript of most of what it can show: reasoning, markdown and code,
-// a diff, an open ask, the strip waiting for an answer. Docked as it is
-// by default, it is narrow: its pages are a combo above the page. Wider,
+// a diff, an open ask, the strip waiting for an answer. Docked with the
+// jobs, in the right column (its home is beside the transcript, but the
+// checklist moves it there), it is narrow: its pages are a combo above
+// the page. Wider,
 // they are a list beside it, from which the checklist edits a value
 // longer than a field's slack whole, picks the theme from its list, dark
 // and then light, edits the guard's roots one a line, finds a section of
@@ -15528,6 +19959,7 @@ static DriveOp settingsops[] = {
     {OP_MARK, 0, 0, 0, 1000, ""},
     FIRSTRUN(0),
     SHOWPANE("Settings"),
+    {OP_DOCKWITH, 0, 0, 0, 700, "Settings,Jobs"},
     SHOWPANE("Hosts"),
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
@@ -15577,6 +20009,33 @@ static DriveOp settingsops[] = {
     {OP_CHECK, CHK_CFGFIND, 0, 0, 0, "ask_timeout question_timeout job_timeout "
                                       "job_timeout_max ask_timeout connect_timeout"},
     {OP_SHOT, 0, 0, 0, 300, "settings-find"},
+    // Its context menu, as the Prompt's (#66): no text on the
+    // clipboard, so no Paste, and nothing selected; Select all, then
+    // Cut empties it, and Paste puts it back
+    {OP_CLIPPNG, 0, 8, 8, 100, ""},
+    {OP_MOVE, T_CFGFIND, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 1|4|8, 1, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "settings-find-menu"},
+    {OP_MOVE, T_CMSELALL, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 100, ""},
+    {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
+    {OP_MOVE, T_CFGFIND, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 4, 4, 0, ""},
+    {OP_MOVE, T_CMCUT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 100, ""},
+    {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_CFGFIND, 0, 0, 0, ""},
+    {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "timeout"},
+    {OP_MOVE, T_CFGFIND, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CMPASTE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 100, ""},
+    {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_CFGFIND, 0, 0, 0, "ask_timeout question_timeout job_timeout "
+                                      "job_timeout_max ask_timeout connect_timeout"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
     {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
     {OP_TEXT, 0, 0, 0, 500, "silence"},  // in a description only
@@ -15601,6 +20060,50 @@ static DriveOp settingsops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_CFGFIND, 0, 0, 0, ""},
     {OP_CHECK, CHK_PAGE, 0, 0, 0, "endpoint fake"},
+    // Seconds read as a time at the field's end, of the text as typed,
+    // and a list of them under its field; none under a minute (#59)
+    {OP_CHECK, CHK_CFGREAD, 0, 0, 0, "endpoint fake idle_timeout="},
+    {OP_CHECK, CHK_CFGREAD, 0, 0, 0, "endpoint fake slow_retry_budget=2 h"},
+    {OP_CHECK, CHK_CFGREAD, 0, 0, 0, "endpoint fake slow_retry="
+                                      "1 min, 2 min, 5 min, 10 min, 15 min"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg endpoint fake idle_timeout"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 300, "5400"},
+    {OP_CHECK, CHK_CFGREAD, 0, 0, 0, "endpoint fake idle_timeout=1 h 30 min"},
+    {OP_SHOT, 0, 0, 0, 300, "settings-secs"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},  // back as it was: no edit
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_CFGREAD, 0, 0, 0, "endpoint fake idle_timeout="},
+    // In units, too
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg endpoint fake idle_timeout"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 300, "90m"},
+    {OP_CHECK, CHK_CFGREAD, 0, 0, 0, "endpoint fake idle_timeout=1 h 30 min"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_CFGVAL, 0, 0, 0, "endpoint fake idle_timeout=10"},
+    // Its menu's Copy takes what was selected, "1" of "10", not the
+    // whole that coming back to the field would select
+    {OP_CLIPPNG, 0, 8, 8, 100, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg endpoint fake idle_timeout"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_SHIFT, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_LEFT, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_LEFT, KEY_SHIFT, 50, ""},
+    {OP_KEYUP, 0, GKEY_SHIFT, 0, 200, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 4, 4, 0, ""},
+    {OP_MOVE, T_CMCOPY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 100, ""},
+    {OP_WAIT, W_PICKED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "1"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_CFGVAL, 0, 0, 0, "endpoint fake idle_timeout=10"},
     // The long value: whole in its field, and whole once edited there
     {OP_SHOWPAGE, 0, 0, 0, 300, "role long"},
     {OP_MOVE, T_PAGEITEM, 0, 0, 100, "role long"},
@@ -15665,17 +20168,72 @@ static DriveOp settingsops[] = {
     {OP_SHOT, 0, 0, 0, 300, "dark-toggle-on"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 400, ""},
-    {OP_SNAPCFG, 0, 0, 0, 100, ""},
+    // A theme of the configuration's, from an include, picked by its
+    // name; a color of it changed in Settings recolors at once
     {OP_MOVE, T_THEMECOMBO, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
-    {OP_MOVE, T_THEMEITEM, 0, 0, 100, "gruvbox"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg ui  theme=gruvbox"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
-    {OP_CHECK, CHK_GRUVBOX, 0, 0, 0, ""},
+    {OP_CHECK, CHK_THEMENAMED, 0, 0, 0, "gruvbox"},
     {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
     {OP_SHOT, 0, 0, 0, 500, "gruvbox"},
+    {OP_SHOWPAGE, 0, 0, 0, 300, "theme gruvbox"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "theme gruvbox"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "theme gruvbox"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg theme gruvbox panel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "#3c3836"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_THEMENAMED, 0, 0, 0, "gruvbox|#3c3836"},
+    {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
+    {OP_SHOT, 0, 0, 0, 500, "settings-theme"},
+    // A field's selected text in the theme's selection_text, as selected
+    // text elsewhere, not its text color (#64): a click selects it all
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg theme gruvbox panel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_SELTEXT, 0, 0, 0, "cfg theme gruvbox panel"},
+    {OP_SHOT, 0, 0, 0, 300, "settings-seltext"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    // Cleared, the color the user's file set goes, and Gruvbox's own is
+    // back; cleared again, what only the include sets is written empty
+    // in the user's file, the base theme's, over it (#63)
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg theme gruvbox panel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 100, ""},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CFGSAID, 0, 0, 0, "Removed from prospero.ini"},
+    {OP_CHECK, CHK_THEMENAMED, 0, 0, 0, "gruvbox|#1d2021"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "cfg theme gruvbox panel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 100, ""},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CFGSAID, 0, 0, 0, "Set to the default: prospero.ini:"},
+    {OP_CHECK, CHK_THEMENAMED, 0, 0, 0, "gruvbox|#0f0f10"},
+    {OP_SHOWPAGE, 0, 0, 0, 300, "ui"},
+    {OP_MOVE, T_PAGEITEM, 0, 0, 100, "ui"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_REVEAL, RECT_THEMECOMBO, 0, 0, 500, ""},
     {OP_SNAPCFG, 0, 0, 0, 100, ""},
     {OP_MOVE, T_THEMECOMBO, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -15785,6 +20343,43 @@ static DriveOp settingsops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_PAGE, 0, 0, 0, "model fresh"},
     {OP_CHECK, CHK_NOHSCROLL, 0, 0, 0, ""},
+    // A new theme, written with its base (issue #44: it was given a
+    // role's tools, refused as an unknown key)
+    {OP_SHOWPAGE, 0, 0, 0, 300, "add theme"},
+    {OP_MOVE, T_ADDOPEN, 0, 0, 100, "theme"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_MOVE, T_ADDNAME, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "mine"},
+    {OP_MOVE, T_ADDBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "theme mine"},
+    {OP_CHECK, CHK_CFGVAL, 0, 0, 0, "theme mine base=dark"},
+    {OP_CHECK, CHK_CFGSAVED, 0, 0, 0, ""},
+    // A new command, written with its program: no usage yet, so it is
+    // warned about and not offered, but the section is the user's to fill
+    {OP_SHOWPAGE, 0, 0, 0, 300, "add command"},
+    {OP_MOVE, T_ADDOPEN, 0, 0, 100, "command"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_MOVE, T_ADDNAME, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 200, "rg"},
+    {OP_MOVE, T_ADDBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 5000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PAGE, 0, 0, 0, "command rg"},
+    {OP_CHECK, CHK_CFGVAL, 0, 0, 0, "command rg program=rg"},
+    {OP_CHECK, CHK_DIAGS, 0, 0, 0, "no usage, so the agent is not offered it"},
+    {OP_CHECK, CHK_CFGSAVED, 0, 0, 0, ""},
     // A new remote: reached how and where, asked as it is named
     {OP_SNAPCFG, 0, 0, 0, 100, ""},
     {OP_SHOWPAGE, 0, 0, 0, 300, "add remote"},
@@ -16113,6 +20708,7 @@ static DriveOp sessionsops[] = {
     {OP_MOVE, T_NAMED, 0, 0, 100, "Open in external terminal"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_TERMRAN, 1, 0, 10000, ""},  // after shell.env's answer
     {OP_CHECK, CHK_TERMRAN, 1, 1, 0, ""},
     // Renamed from its context menu
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Say hello."},
@@ -16251,6 +20847,25 @@ static DriveOp sessionsops[] = {
     {OP_UP, 0, 0, 0, 1500, ""},
     {OP_WAIT, W_MARK, 0, 0, 5000, "Shell"},
     {OP_CHECK, CHK_MARK, 0, 0, 0, "Shell: other"},
+    // Its effort, from the picker beside the model's: a level of the
+    // chat endpoint's, then the model's own again, each marked
+    {OP_MOVE, T_NAMED, 0, 0, 100, "effort picker"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_SHOT, 0, 0, 0, 300, "sessions-effortpick"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "effort low"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1500, ""},
+    {OP_WAIT, W_MARK, 0, 0, 5000, "Effort"},
+    {OP_CHECK, CHK_MARK, 0, 0, 0, "Effort: low"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "effort picker"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "effort default"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1500, ""},
+    {OP_WAIT, W_MARK, 0, 0, 5000, "the model's own"},
+    {OP_CHECK, CHK_MARK, 0, 0, 0, "Effort: the model's own"},
     // Exported: Markdown, then the raw log
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Greeting"},
     {OP_RDOWN, 0, 0, 0, 60, ""},
@@ -16353,6 +20968,28 @@ static DriveOp sessionsops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_SIDE, 0, 0, 0, "H this\n S Start more subagents.\n"},
     {OP_CHECK, CHK_NOINI, 0, 0, 0, "Sort="},
+    // By folder: the sessions under their folder's heading, a level in,
+    // kept with the layout; then by group again
+    {OP_MOVE, T_NAMED, 0, 0, 100, "sessions view"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "view folders"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "H this\n F "},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n  S Start more subagents.\n"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "View=folders\n"},
+    {OP_SHOT, 0, 0, 0, 300, "sessions-folders"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "sessions view"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "view groups"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "H this\n S Start more subagents.\n"},
+    {OP_CHECK, CHK_NOINI, 0, 0, 0, "View="},
     // Dragged by its grip onto New group, at the pane's foot: named, and
     // in it
     {OP_MOVE, T_SESSTITLE, 0, 0, 300, "Whole fork"},
@@ -16369,7 +21006,41 @@ static DriveOp sessionsops[] = {
     {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ENTER, 0, 1500, ""},
     {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork\n"},
+    // The + of its host there: the new session begins in that group
+    {OP_MOVE, T_NAMED, 0, 0, 100, "new g:Dropped|h:this"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "new group"},  // ticked, as it opens
+    {OP_SHOT, 0, 0, 0, 300, "sessions-newingroup"},
+    {OP_MOVE, T_NEWCREATE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S (untitled)\n  S Whole fork\n"},
+    // Deleted from the Session menu, as it is current, for the steps
+    // below as they were
+    {OP_MOVE, T_SESSMENU, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Delete Permanently"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_CHECK, CHK_DELCOUNT, 1, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "delete ok"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "S (untitled)"},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},  // the turn above was news, rightly
+    // Files cited in it, in work/cite, for the fork below to open
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Whole fork"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 1500, "Cite the files."},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_TOASTMARK, 0, 0, 0, 0, ""},
     // Into another folder, from the sidebar: the dialog's folder typed
     // over, Enter forks; the fork works there, titled as a fork
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Whole fork"},
@@ -16389,6 +21060,16 @@ static DriveOp sessionsops[] = {
     {OP_CHECK, CHK_NOTE, 0, 0, 0, "into"},
     {OP_CHECK, CHK_SESSDIR, 0, 0, 0, "/moved"},
     {OP_CHECK, CHK_TITLE, 0, 0, 0, "Whole fork (fork)"},
+    // A link written before the move is from the folder it moved from
+    {OP_MOVE, T_NAMED, 0, 0, 800, "link cite/hello.c:12"},
+    {OP_CHECK, CHK_LINKTIP, 0, 0, 0, "Files \xe2\x86\x92 cite/hello.c:12"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILENOTE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/work/cite/hello.c"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "12-12"},
+    {OP_SHOT, 0, 0, 0, 300, "sessions-movedlink"},
     // A fork before a prompt, from the transcript's menu: the turns
     // before it, none here, the prompt left in the new session's box
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Greeting"},
@@ -16551,6 +21232,87 @@ static DriveOp sessionsops[] = {
     {OP_UP, 0, 0, 0, 1500, ""},
     {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "\n S Orphaned subagent\n"},
     {OP_CHECK, CHK_SIDE, 0, 0, 0, "\nT\n H this\n  S Orphaned subagent\n"},
+    // Several picked at once (#95), * in the tree: Cmd/Ctrl-click picks
+    // a row, not the one in view with it, and so does a row's box; a picked row's menu archives
+    // them, the bar brings them back (rows under Archived may sit behind
+    // the bar in a short pane, so only live rows are clicked); Cmd/Ctrl-click again lets one go, Esc
+    // the rest. The fork is in a group ("  S" either way); Greeting
+    // (imported) is " S" live, "  S" under Archived or the Trash.
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Whole fork (fork)"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    CMDCLICK("Greeting (imported)", 500),
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)*\n"},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "S Whole fork (fork)*"},  // in view, not picked
+    {OP_MOVE, T_SESSTITLE, 0, 0, 300, "Whole fork (fork)"},  // its box shows
+    {OP_MOVE, T_NAMED, 0, 0, 100, "pick Whole fork (fork)"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TITLE, 0, 0, 0, "Whole fork (fork)"},  // still in view
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork (fork)*\n"},
+    {OP_SHOT, 0, 0, 0, 300, "sessions-picked"},
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Greeting (imported)"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Archive"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork (fork)"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "  S Whole fork (fork)*\n"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n  S Greeting (imported)*\n"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "picks archive"},  // all archived: Unarchive
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork (fork)*\n"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)*\n"},
+    CMDCLICK("Greeting (imported)", 500),
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)\n"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "  S Whole fork (fork)*\n"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "*\n"},
+    // Shift-click picks the rows between (Whole fork too); a picked row
+    // drags them all (to the strip's Archive here), and Delete moves
+    // them to the Trash, told in one toast, whose Undo brings them back
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Whole fork (fork)"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    SHIFTCLICK("Greeting (imported)", 500),
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "  S Whole fork (fork)*\n"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "  S Whole fork*\n"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)*\n"},
+    DRAGSESS("Whole fork (fork)"),
+    {OP_MOVE, T_NAMED, 0, 0, 300, "sessions archive"},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n  S Greeting (imported)*\n"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "picks archive"},  // all archived: Unarchive
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)*\n"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork"},
+    {OP_KEYDOWN, 0, GKEY_DELETE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_DELETE, 0, 1500, ""},
+    {OP_CHECK, CHK_TRASHTOAST, 1, 0, 0, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n  S Greeting (imported)\n"},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "*\n"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "trash undo"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1500, ""},
+    {OP_CHECK, CHK_TRASHTOAST, 0, 0, 0, ""},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "G Dropped\n H this\n  S Whole fork"},
+    {OP_CHECK, CHK_SIDE, 0, 0, 0, "\n S Greeting (imported)\n"},
+    // Deleted while shown, its view open: the view goes with it (#124)
+    {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Greeting (imported)"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_TITLE, 0, 0, 0, "Greeting (imported)"},
+    {OP_DELSHOWN, 0, 0, 0, 2000, ""},
+    {OP_CHECK, CHK_NOSIDE, 0, 0, 0, "S Greeting (imported)"},
+    {OP_CHECK, CHK_GONEVIEWS, 0, 0, 0, ""},
     // Idle: no frames
     {OP_MOVE, T_EMPTY, 0, 0, 6000, ""},  // hover delays and the layout's save
     {OP_MARK, 0, 0, 0, 3000, ""},
@@ -16596,20 +21358,6 @@ static DriveOp stopops[] = {
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 
-// Physical Ctrl and a key, pressed and let go
-#define CTRLKEY(key, ms) \
-    {OP_KEYDOWN, 0, GKEY_CTRL, KEY_CTRL, 50, ""}, \
-    {OP_KEYDOWN, 0, key, KEY_CTRL, 50, ""}, \
-    {OP_KEYUP, 0, key, KEY_CTRL, 50, ""}, \
-    {OP_KEYUP, 0, GKEY_CTRL, 0, ms, ""}
-// Physical Ctrl+Shift and a key
-#define CTRLSHIFTKEY(key, ms) \
-    {OP_KEYDOWN, 0, GKEY_CTRL, KEY_CTRL, 50, ""}, \
-    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_CTRL|KEY_SHIFT, 50, ""}, \
-    {OP_KEYDOWN, 0, key, KEY_CTRL|KEY_SHIFT, 50, ""}, \
-    {OP_KEYUP, 0, key, KEY_CTRL|KEY_SHIFT, 50, ""}, \
-    {OP_KEYUP, 0, GKEY_SHIFT, KEY_CTRL, 50, ""}, \
-    {OP_KEYUP, 0, GKEY_CTRL, 0, ms, ""}
 // The terminal's copy and paste chords: Cmd on macOS, Ctrl on Windows
 // (Ctrl+C copying while there is a selection), else Ctrl+Shift
 #if defined(__APPLE__) || defined(_WIN32)
@@ -16951,7 +21699,7 @@ static DriveOp remoteops[] = {
     {OP_MOVE, T_NAMED, 0, 0, 100, "Open in external terminal"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
-    {OP_CHECK, CHK_TERMRAN, 1, 0, 0, "ssh -t -- here cd "},
+    {OP_CHECK, CHK_TERMRAN, 1, 0, 0, "ssh -t -- here cd |ssh -t -- here cmd /k cd /d "},
     {OP_SHOT, 0, 0, 0, 300, "remote-terminal"},
     // Its model picker lists the models of the host's own configuration
     {OP_MOVE, T_NAMED, 0, 0, 100, "model picker"},
@@ -16994,6 +21742,11 @@ static DriveOp remoteops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_OUTCOPY, 0, 0, 0, ""},
+    // Closed, as it would float over the transcript's links to come
+    {OP_MOVE, T_OUTCLOSE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_OUTCLOSED, 0, 0, 0, ""},
     // Its raw log exported, and imported there again from the Session
     // menu, the dialog filled with its directory there: the copy shown
     // with its transcript, though its log skips the numbers of the
@@ -17058,6 +21811,144 @@ static DriveOp remoteops[] = {
     {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "@hello.txt"},
     {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: hello.txt"},
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
+    // Its files, which its engine reads there (fs.read): Open file on
+    // its host, a path there checked there (fs.stat), a missing one
+    // refused; a link to a file there, and to one not there
+    REMOTEFILES(OP_TEXTRCWD, "", "/hello.txt", "/nope.txt"),
+    {OP_SHOT, 0, 0, 0, 300, "remote-files"},
+    // Open in editor there: a Terminal tab of its session, where its
+    // engine runs the editor its login shell's $VISUAL names (gui.py's
+    // fake mg, which far's own .profile sets, here only); once it saves
+    // and exits, Files has the file, read again there, with the focus
+    {OP_IFFARMG, 0, 14, 0, 0, ""},
+    {OP_CHECK, CHK_EDITROUTE, 1, 0, 0, "in a Terminal tab on r (here), in the editor $VISUAL or $EDITOR names there"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_TERM, 0, 0, 15000, "fake mg [+1]"},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*mg hello.txt"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "w hello by mg"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEFOCUS, 0, 0, 0, ""},
+    {OP_WAIT, W_FILEFRESH, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hello by mg"},
+    // A window editor that reaches the file there itself (gui.py's fake
+    // gvim, on [tools] path_prepend): Open in editor runs it here, with
+    // the file's scp:// address there; [ui] editor_remote's command in
+    // its place; an editor with no such address, a Terminal tab there
+    {OP_IFFARGVIM, 0, 16, 0, 0, ""},
+    {OP_EDITOR, 0, 0, 0, 300, "gvim -f"},
+    {OP_CHECK, CHK_EDITROUTE, 0, 0, 0, "which reaches r (here) by ssh itself: gvim -f +1 "},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_EDITJUMP, 1, 0, 0, "gvim -f +1 'scp://here//"},
+    {OP_CHECK, CHK_EDITJUMP, 1, 0, 0, "/hello.txt'"},
+    {OP_EDITOR, 0, 2, 0, 300, "gvim -f scp://{host}/{file}"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_EDITJUMP, 2, 0, 0, "gvim -f scp://'here'/'/"},
+    {OP_EDITOR, 0, 2, 0, 0, ""},
+    {OP_EDITOR, 0, 0, 0, 300, "code"},
+    {OP_CHECK, CHK_EDITROUTE, 1, 0, 0, "in a Terminal tab on r (here)"},
+    {OP_EDITOR, 0, 0, 0, 100, ""},
+    // Inline code naming the file there: a link once fs.stat there
+    // found it
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILELINK, 1, 0, 0, "hello.txt"},
+    {OP_MOVE, T_NAMED, 0, 0, 800, "codelink hello.txt"},
+    {OP_CHECK, CHK_LINKTIP, 1, 0, 0, "Files \xe2\x86\x92 hello.txt, on "},
+    // Edit plan on the plan there, in the same editor: Approve is held
+    // while it runs, then while the window reads the plan file again
+    // through its engine there (held here, to see it); then the ask
+    // shows it as the editor left it, which is approved, and the agent
+    // hears it was revised
+    {OP_IFFARGVIM, 0, 26, 0, 0, ""},
+    {OP_EDITOR, 0, 0, 0, 100, "gvim -f"},
+    {OP_PROMPT, 0, 0, 0, 100, "Plan the far change."},
+    {OP_WAIT, W_ASK, 0, 0, 30000, ""},
+    {OP_MOVE, T_ALLOW, 0, 0, 100, ""},  // Plan first
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 30000, "edit plan"},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLANASK, 0, 0, 0, ""},
+    {OP_HOLDREAD, 0, 1, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "edit plan"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PLANEDITING, 0, 0, 0, ""},
+    {OP_WAIT, W_PLANREAD, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_PLANREADING, 0, 0, 0, ""},
+    {OP_HOLDREAD, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_EDITED, 0, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLANEDITED, 1, 0, 0, "Revised by hand."},
+    {OP_MOVE, T_ALLOW, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SAID, 0, 0, 15000, "Done"},
+    {OP_CHECK, CHK_PLANREVISED, 0, 0, 0, ""},
+    {OP_EDITOR, 0, 0, 0, 100, ""},
+    // A far file a tool changes is checked there (fs.stat) and read
+    // again there (fs.read)
+    {OP_PROMPT, 0, 0, 0, 100, "Edit the far file."},
+    {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
+    {OP_WAIT, W_FILEFRESH, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hullo "},
+    {OP_CHECK, CHK_FILEHOST, 1, 0, 0, ""},
+    // A file there on a file system that stops responding (a test hook
+    // stalls its path there): Open file says so once its worker is
+    // stuck, then at once; a slow one opens all the same, and nothing
+    // else waited on either (fswork.cpp)
+    {OP_IFFSSTALL, 0, 41, 0, 0, ""},
+    CMDKEY(GKEY_O, 800),
+    {OP_TEXTRCWD, 0, 0, 0, 100, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/stalldead.txt"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEASKED, 0, 0, 12000, ""},
+    {OP_CHECK, CHK_FILEASKERR, 0, 0, 0, "The file system is not responding"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    CMDKEY(GKEY_O, 800),
+    {OP_TEXTRCWD, 0, 0, 0, 100, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/stalldead.txt"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEASKED, 0, 0, 2000, ""},
+    {OP_CHECK, CHK_FILEASKERR, 0, 0, 0, "The file system is not responding"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    CMDKEY(GKEY_O, 800),
+    {OP_TEXTRCWD, 0, 0, 0, 100, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/stallslow.txt"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEASKED, 0, 0, 8000, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 8000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "slow\n"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file tab 3"},
+    {OP_MDOWN, 0, 0, 0, 60, ""},
+    {OP_MUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "hello.txt|*nope.txt"},
+    // An image file there, read there whole, in parts
+    CMDKEY(GKEY_O, 800),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXTRCWD, 0, 0, 0, 100, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/pixels.png"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEHOST, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
+    {OP_SHOT, 0, 0, 0, 300, "remote-image"},
     // URL includes, fetched again from the settings window
     {OP_MOVE, T_SETTINGSTAB, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -17096,6 +21987,49 @@ static DriveOp remoteops[] = {
     {OP_SHOT, 0, 0, 0, 300, "remote-5-closed"},
     {OP_CHECK, CHK_NOSTALE, 0, 0, 0, ""},
     {OP_SYSTHEME, 0, -1, 0, 300, ""},
+    {OP_CLIPOWN, 0, 1, 0, 0, ""},
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
+// After a restart (--remote-again): the Files tabs of the session made
+// on r wait in the layout file, written back as read, until r is
+// connected again and lists it; then they are back as left, the front
+// image and hello.txt read there, and written as a live root once r is
+// closed again.
+static DriveOp remote2ops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, ",hr\nTab="},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "pixels.png\n"},
+    // Connected from the sidebar, whose place the restored layout keeps
+    // (the Hosts tab's moves as the tabs beside it are drawn), once its
+    // panes have settled: the first frames draw it elsewhere
+    {OP_WAIT, W_NAMEDSTILL, 0, 0, 10000, "connect r"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "connect r"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMEDUP, 0, 0, 90000, "r"},
+    {OP_WAIT, W_FILESKEPT, 0, 0, 30000, "r"},
+    {OP_FILESROOT, 0, 0, 0, 300, "r"},
+    {OP_WAIT, W_OPENED, 0, 0, 30000, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "hello.txt|nope.txt|*pixels.png"},
+    {OP_CHECK, CHK_FILEHOST, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FILEIMAGE, 40, 30, 0, "fit"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "file tab 1"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hullo "},
+    {OP_CHECK, CHK_FILEHOST, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "1-1"},
+    {OP_SHOT, 0, 0, 0, 300, "remote-files-restored"},
+    {OP_MOVE, T_NAMED, 0, 0, 300, "connect r"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMEDCLOSED, 0, 0, 15000, "r"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, ",hr\nTab="},  // live, its host down
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
@@ -17106,7 +22040,7 @@ static GuiCtr *ctrfirst(Gui *g)
     return g->ctrs;
 }
 
-static GuiSession *taskchild(Gui *, GuiSession *, ViewTool *);
+static GuiSession *taskchild(Gui *, Arena, GuiSession *, ViewTool *);
 
 // The shown session's task call whose subagent has a container of its
 // own (hostlink.cpp), and the window's host for it, if any.
@@ -17136,12 +22070,12 @@ static ViewTool *ctrtaskcall(Gui *g, GuiHost **h)
 // found the runtime, for its sessions after.
 static b32 pathendswith(Str, Str);
 
-static b32 ctrwait(Gui *g, Str what)
+static b32 ctrwait(Gui *g, Arena scratch, Str what)
 {
     GuiCtr *c = ctrfirst(g);
     if (what == "probed") {
         // As the engine caches it (farctrok)
-        Arena a = g->frame;
+        Arena a = scratch;
         Str   p = join(&a, join(&a, g->statedir, "containers"), "runtime");
         return os_stat(g->os, a, p).type != STAT_MISSING;
     } else if (what == "keptshown") {
@@ -17152,7 +22086,7 @@ static b32 ctrwait(Gui *g, Str what)
     } else if (what=="tasklive" || what=="taskkept") {
         GuiHost    *h = 0;
         ViewTool   *t = ctrtaskcall(g, &h);
-        GuiSession *k = t ? taskchild(g, g->sess, t) : 0;
+        GuiSession *k = t ? taskchild(g, scratch, g->sess, t) : 0;
         if (what == "tasklive") {
             return h && h->up && h->taskexec.len && k && k->host==h && k->view && t->opened;
         }
@@ -17166,7 +22100,7 @@ static b32 ctrwait(Gui *g, Str what)
     } else if (what == "connected") {
         return c && c->h && c->h->up && !c->job;
     } else if (what == "removed") {
-        Arena a = g->frame;
+        Arena a = scratch;
         Str   d = c ? ctrdir(&a, g->statedir, c->c.name) : Str{};
         return c && c->removed && !c->job && os_stat(g->os, a, d).type==STAT_MISSING;
     }
@@ -17184,16 +22118,16 @@ static b32 ctrwait(Gui *g, Str what)
 // is a subagent of the session, and its host is gone. Of the session
 // shown, "keptshown": that copy, titled (here, a subagent of a parent
 // in Build mode, it is no longer in Bypass).
-static b32 ctrcheck(Gui *g, Str what)
+static b32 ctrcheck(Gui *g, Arena scratch, Str what)
 {
     GuiCtr *c = ctrfirst(g);
     if (what == "keptshown") {
-        return ctrwait(g, what) && g->sess->title.len;
+        return ctrwait(g, scratch, what) && g->sess->title.len;
     } else if (what=="tasklive" || what=="taskkept") {
         GuiHost    *h = 0;
         ViewTool   *t = ctrtaskcall(g, &h);
-        GuiSession *k = t ? taskchild(g, g->sess, t) : 0;
-        if (!ctrwait(g, what)) {
+        GuiSession *k = t ? taskchild(g, scratch, g->sess, t) : 0;
+        if (!ctrwait(g, scratch, what)) {
             return 0;
         } else if (what == "tasklive") {
             return k->view->bypass && !hostready(g, h);
@@ -17210,7 +22144,7 @@ static b32 ctrcheck(Gui *g, Str what)
         }
     }
     if (what == "made") {
-        Arena a = g->frame;
+        Arena a = scratch;
         Str   d = ctrdir(&a, g->statedir, c->c.name);
         Read  r = os_read(g->os, &a, join(&a, d, "container.ini"), 1<<16);
         Ctr   k = r.err==READ_OK ? ctrparse(&a, c->c.name, r.data) : Ctr{};
@@ -17218,7 +22152,7 @@ static b32 ctrcheck(Gui *g, Str what)
                  g->driverwd.len && pathendswith(k.folder, g->driverwd);
         return ok;
     } else if (what == "nofolder") {
-        Arena a   = g->frame;
+        Arena a   = scratch;
         Str   why = {};
         if (!g->sess || g->sess->host!=c->h) {
             return 0;
@@ -17305,6 +22239,29 @@ static DriveOp ctrops[] = {
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "\ninside /work"},
     {OP_SHOT, 0, 0, 0, 300, "containers-terminal"},
+    // Its files, which its engine reads inside it (fs.read), as on a
+    // remote: Open file on its host, the keyboard first taken from the
+    // terminal, whose Ctrl+O is the shell's on Linux
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    REMOTEFILES(OP_TEXT, "/work", "/hello.txt", "/nope.txt"),
+    {OP_SHOT, 0, 0, 0, 300, "containers-files"},
+    // Open in editor on its file, only in the container: a Terminal tab
+    // there runs its own editor, with no editor set for it, busybox's
+    // vi, which quits with 0, and Files has the focus again
+    {OP_CHECK, CHK_EDITROUTE, 1, 0, 0, ", in the editor $VISUAL or $EDITOR names there, else vi"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_TERM, 0, 0, 20000, "hello world"},
+    {OP_CHECK, CHK_TERMCOUNT, 2, 0, 0, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "containers-editor"},
+    {OP_TEXT, 0, 0, 0, 100, ":q"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 1, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEFOCUS, 0, 0, 0, ""},
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, ""},  // untitled, the only one
     {OP_RDOWN, 0, 0, 0, 60, ""},
     {OP_RUP, 0, 0, 0, 500, ""},
@@ -17383,11 +22340,43 @@ static DriveOp ctrops[] = {
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 
+static ViewMsg *lastof(View *, i32 role);
+
+// The shown session's skill gnotes, which this window's engine shares
+// with r (tests/gui.py): "listed", from this computer, the user's alone;
+// "used", its fetch done, and the prompt that invoked it shown as typed,
+// the instructions it sent naming r's copy, from this computer.
+static b32 thinskill(Gui *g, Arena scratch, Str what)
+{
+    GuiSession *s = g->sess;
+    if (!s || !s->view || s->host->kind!=GH_REMOTE) {
+        return 0;
+    } else if (what == "listed") {
+        for (iz i = 0; i < s->skills.len; i++) {
+            if (s->skills[i].name == "gnotes") {
+                return s->skills[i].from==g->machine && s->skills[i].hidden;
+            }
+        }
+        return 0;
+    }
+    Arena    a    = scratch;
+    View    *v    = s->view;
+    ViewMsg *u    = lastof(v, VIEW_USER);
+    ViewMsg *n    = lastof(v, VIEW_NOTE);
+    b32      copy = n && (find(n->text, "/skills/gnotes/")>=0 ||
+                          find(n->text, "\\skills\\gnotes\\")>=0);
+    return !s->fetchid && u && u->text=="/gnotes the args" && copy &&
+           n->label=="To the agent: skill gnotes" &&
+           find(n->text, concat(&a, "copy of one from ", g->machine))>=0;
+}
+
 // A thin remote (--thin, tests/gui.py --mode thin): r's configuration
 // has no endpoint, so once up it is offered this window's models, and the
 // Hosts pane says so; a session there streams via this computer, which
-// the session bar names; its stream's link dropped mid-turn, the call is
-// lost and the turn goes on once r is back.
+// the session bar names, and lists the user's skills here, one of which,
+// the user's alone, /gnotes invokes, r fetching a copy first; its
+// stream's link dropped mid-turn, the call is lost and the turn goes on
+// once r is back.
 static DriveOp thinops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -17434,6 +22423,21 @@ static DriveOp thinops[] = {
     {OP_CHECK, CHK_VIA, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "thin-2-via"},
     {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    // The user's own skill here, theirs alone: /gnotes, typed and sent,
+    // has r fetch its copy before the prompt that invokes it
+    {OP_WAIT, W_THINSKILL, 0, 0, 30000, "listed"},
+    {OP_CHECK, CHK_THINSKILL, 0, 0, 0, "listed"},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 200, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/gnotes the args"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 300, ""},
+    {OP_WAIT, W_THINSKILL, 0, 0, 60000, "used"},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_THINSKILL, 0, 0, 0, "used"},
+    {OP_SHOT, 0, 0, 0, 300, "thin-3-skill"},
     // The link dropped mid-stream: r fails the call as lost, and the
     // turn goes on once r is back
     {OP_PROMPT, 0, 0, 0, 100, "Stream for the link."},
@@ -17444,7 +22448,134 @@ static DriveOp thinops[] = {
     {OP_WAIT, W_REMOTEUP, 0, 0, 60000, ""},
     {OP_WAIT, W_IDLE, 0, 0, 90000, ""},
     {OP_MARK, 0, 0, 0, 1000, ""},
-    {OP_SHOT, 0, 0, 0, 300, "thin-3-after"},
+    {OP_SHOT, 0, 0, 0, 300, "thin-4-after"},
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
+// The built-in model (--builtin, tests/gui.py --mode builtin), faked
+// (PROSPERO_TEST_BUILTIN=fake) as the window's own, its file a few MB
+// from the fake provider. With nothing set up, the first-run card offers
+// to download it: cancelled midway, then resumed, it ends with an
+// endpoint of kind builtin in the configuration, and the card gone. A
+// turn streams; a second session's waits in line behind it
+// (max_concurrent = 1), then runs; one cancelled while it streams ends
+// so, and the next runs as usual. A thin host, r, added then, runs a
+// session's turn on this window's model, its live record naming this
+// computer as the relay. With the file gone, a turn ends with the error
+// that says so.
+static DriveOp builtinops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 1500, ""},
+    FIRSTRUN(1),
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "builtin download"},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-1-card"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "builtin download"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "builtin progress"},
+    {OP_MARK, 0, 0, 0, 1200, ""},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-2-progress"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "builtin cancel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 10000, "builtin download"},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-3-resume"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "builtin download"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_CFGVAL, 0, 0, 60000, "endpoint builtin kind=builtin"},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-4-ready"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 300, "Say hello."},
+    {OP_WAIT, W_STREAMING, 0, 0, 15000, ""},
+    {OP_CHECK, CHK_MODEL, 0, 0, 0, "gemma-4-e2b"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Say hello too."},
+    {OP_WAIT, W_QUEUED, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_QUEUED, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-5-queued"},
+    {OP_WAIT, W_SAID, 0, 0, 30000, "Hello from the built-in model."},
+    // Cancelled while it streams, from the Transcript (from the box, the
+    // first Esc only leaves it)
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello again."},
+    {OP_WAIT, W_STREAMING, 0, 0, 15000, ""},
+    {OP_MOVE, T_TRANSCRIPTTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
+    {OP_CHECK, CHK_NOTED, 0, 0, 0, "Cancelled"},
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello once more."},
+    {OP_WAIT, W_SAID, 0, 0, 30000, "Hello from the built-in model."},
+    // A thin host, r, added and connected: its session's turn runs on
+    // this window's model, by way of this computer's engine (where
+    // gui.py made r: not with --host)
+    {OP_IFENV, 0, 56, 0, 0, "PROSPERO_TEST_R_SSH"},
+    {OP_CFGSET, 0, 0, 0, 0, "remote r path PROSPERO_TEST_R_PATH"},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 10000, ""},
+    {OP_CFGSET, 0, 0, 0, 0, "remote r state PROSPERO_TEST_R_STATE"},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 10000, ""},
+    {OP_CFGSET, 0, 0, 0, 0, "remote r config PROSPERO_TEST_R_CONFIG"},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 10000, ""},
+    {OP_CFGSET, 0, 0, 0, 0, "remote r ssh PROSPERO_TEST_R_SSH"},
+    {OP_WAIT, W_CONFIGSET, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    SHOWPANE("Hosts"),
+    {OP_MOVE, T_HOSTSTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 800, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "connect r"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_THIN, 0, 0, 90000, ""},
+    {OP_MARK, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_THIN, 0, 0, 0, ""},
+    {OP_MOVE, T_SESSMENU, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NEWBTN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_MOVE, T_HOSTCOMBO, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_HOSTITEM, 0, 0, 100, "r"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_NEWLISTED, 0, 0, 15000, ""},
+    {OP_MOVE, T_NEWCWD, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},  // selects it all, to be typed over
+    {OP_TEXTRCWD, 0, 0, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_MOVE, T_NEWCREATE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 30000, ""},
+    {OP_CHECK, CHK_REMOTESESSION, 0, 0, 0, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello from r."},
+    {OP_WAIT, W_VIA, 0, 0, 30000, ""},
+    {OP_CHECK, CHK_VIA, 0, 0, 0, ""},
+    {OP_CHECK, CHK_MODEL, 0, 0, 0, "gemma-4-e2b"},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-6-thin"},
+    {OP_WAIT, W_SAID, 0, 0, 60000, "Hello from the built-in model."},
+    {OP_MAIN, 0, 0, 0, 300, ""},
+    // Its file gone
+    {OP_RMMODEL, 0, 0, 0, 100, ""},
+    {OP_PROMPT, 0, 0, 0, 100, "Say hello without it."},
+    {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
+    {OP_CHECK, CHK_NOTED, 0, 0, 0, "The turn ended with an error.|not downloaded yet"},
+    {OP_SHOT, 0, 0, 0, 300, "builtin-7-missing"},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
@@ -17453,9 +22584,10 @@ static DriveOp thinops[] = {
 // the parent's engine, this window's, starts each on the remote far (the
 // Far stand-in), and the window reaches it there by the same name. One
 // that asks: opened here and nested under its parent, its ask answered
-// from its card. One that sleeps: far disconnected by the user stays so,
-// the task row saying so, until Open subagent connects again; its link
-// leads back. Closing the parent closes its subagents' views.
+// from its card, then closed from its row's menu. One that sleeps: far
+// disconnected by the user stays so, the task row saying so, until Open
+// subagent connects again; its link leads back. Closing the parent
+// closes its subagents' views.
 static DriveOp hosttaskops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
@@ -17483,6 +22615,14 @@ static DriveOp hosttaskops[] = {
     {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
     {OP_CHECK, CHK_FARREPORT, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "hosttask-3-report"},
+    // Closed from its row's menu, whose row is drawn on after the menu
+    {OP_MOVE, T_KIDROW, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "Close"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FARKIDCLOSED, 0, 0, 0, ""},
     // Disconnected by the user while one sleeps there
     {OP_PROMPT, 0, 0, 0, 0, "Start a slow subagent on far."},
     {OP_WAIT, W_FARKID, 0, 0, 60000, ""},
@@ -17529,6 +22669,9 @@ static DriveOp mcpops[] = {
     {OP_MARK, 0, 0, 0, 1000, ""},
     FIRSTRUN(0),
     SHOWPANE("Settings"),
+    // With the jobs, as Settings was docked before #67, so it shows
+    // beside the transcript, not as a tab over it
+    {OP_DOCKWITH, 0, 0, 0, 700, "Settings,Jobs"},
     {OP_MOVE, T_SETTINGSTAB, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
@@ -17563,7 +22706,8 @@ static DriveOp mcpops[] = {
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
     {OP_PROMPT, 0, 0, 0, 100, "Call the MCP server."},
-    {OP_WAIT, W_IDLE, 0, 0, 30000, ""},
+    // Its reply, not idle, which the session is before its turn begins
+    {OP_WAIT, W_SAID, 0, 0, 30000, "Called."},
     {OP_MARK, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_MCPCALL, 0, 0, 0, ""},
     {OP_WAIT, W_MCPSTATE, 0, 0, 10000, "web: running, "},
@@ -17642,8 +22786,10 @@ static DriveOp mcpops[] = {
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 
-// Plan mode (--plan): a new session in plan mode from its dialog, the
-// chip in its bar; the agent refused a change, asking to approve its
+// Plan mode (--plan): a new session in plan mode from its dialog, in a
+// role whose tools name plan mode's, the dialog's pick at first as the
+// configuration's default role (tests/gui.py sets both), the chip in
+// its bar; the agent refused a change, asking to approve its
 // plan, which the Plan window shows, its text selected and copied, the
 // file revealed (noted only), and revised by hand from the ask (Edit
 // plan, with [ui] editor a test script, where tests/gui.py sets one);
@@ -17667,6 +22813,7 @@ static DriveOp planops[] = {
     {OP_UP, 0, 0, 0, 1000, ""},
     {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
     {OP_TEXTCWD, 0, 0, 0, 300, ""},
+    // Plan mode's box is enabled only in a role with its tools
     {OP_MOVE, T_NAMED, 0, 0, 100, "new plan"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
@@ -17676,7 +22823,7 @@ static DriveOp planops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
     {OP_WAIT, W_NAMED, 0, 0, 10000, "session mode"},
-    {OP_CHECK, CHK_PLANMODE, 1, 0, 0, ""},
+    {OP_CHECK, CHK_PLANMODE, 1, 0, 0, "planner"},
     {OP_FOCUS, 0, 2, 0, 0, ""},
     {OP_TOASTMARK, 0, 0, 0, 0, ""},
     {OP_PROMPT, 0, 0, 0, 200, "Make inside.txt."},
@@ -17734,11 +22881,13 @@ static DriveOp planops[] = {
     {OP_WAIT, W_EDITED, 0, 0, 10000, ""},
     {OP_WAIT, W_PLAN, 0, 0, 10000, "Revised by hand."},
     {OP_CHECK, CHK_PLANEDITED, 0, 0, 0, "Revised by hand."},
-    // Keep planning, with a note: written again, asked again
+    // Keep planning, with what to change written in the Prompt, which
+    // the button gives the keyboard: sent, it answers the plan, and the
+    // agent reads it after; written again, asked again
     {OP_MOVE, T_DENY, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
-    {OP_CHECK, CHK_POPUP, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PANEFOCUS, 0, 0, 0, "Prompt"},
     {OP_TEXT, 0, 0, 0, 300, "Test it too."},
     {OP_SHOT, 0, 0, 0, 300, "plan-3-note"},
     {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
@@ -17751,6 +22900,26 @@ static DriveOp planops[] = {
     {OP_CHECK, CHK_PLANMODE, 1, 0, 0, ""},
     {OP_CHECK, CHK_PLANMODEL, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "plan-4-again"},
+    // Edit plan with a terminal [ui] editor, gui.py's fake mg: in a
+    // Terminal tab of the session, Approve held while it runs; saved,
+    // the tab closes back to the session, and the ask and the Plan
+    // window show the plan as mg wrote it. Then the test script again.
+    {OP_TERMEDITOR, 0, 16, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "edit plan"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "fake mg ["},
+    {OP_CHECK, CHK_PLANTAB, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "plan-terminal"},
+    {OP_TEXT, 0, 0, 0, 100, "w # Plan v3, typed in mg"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 0, 0, 5000, ""},
+    {OP_WAIT, W_PLAN, 0, 0, 10000, "typed in mg"},
+    {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLANEDITED, 0, 0, 0, "typed in mg"},
+    {OP_CHECK, CHK_PLANMODE, 1, 0, 0, ""},
+    {OP_TERMEDITOR, 0, 0, 1, 0, ""},
     // The Plan window's editor button, which while the plan waits is
     // its ask's Edit plan: the plan file out in the editor, Approve
     // held meanwhile, then the ask and the Plan window show it as
@@ -17765,13 +22934,23 @@ static DriveOp planops[] = {
     {OP_WAIT, W_PLAN, 0, 0, 10000, "Revised by hand."},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_PLANEDITED, 0, 0, 0, "Revised by hand."},
-    // Approved: plan mode ends, and the agent carries out the plan
+    // Approved with a message written in the Prompt (#46): the card's
+    // Approve sends it, then approves, so plan mode ends, the agent
+    // reads the message and carries out the plan, and the box is empty
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "With: tests first."},
+    {OP_MOVE, T_EMPTY, 0, 0, 300, ""},
+    {OP_SHOT, 0, 0, 0, 300, "plan-5-with"},
     {OP_MOVE, T_ALLOW, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
-    {OP_WAIT, W_SAID, 0, 0, 15000, "Done"},
+    {OP_WAIT, W_SAID, 0, 0, 15000, "Done. With: tests first."},
     {OP_WAIT, W_FILE, 0, 0, 5000, "inside.txt"},
     {OP_CHECK, CHK_PLANMODE, 0, 0, 0, ""},
+    {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "With: tests first."},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_SHOT, 0, 0, 0, 300, "plan-5-approved"},
     // With no plan waiting, the same button edits the file by hand:
@@ -17838,14 +23017,18 @@ static DriveOp planops[] = {
     {OP_WAIT, W_ASK, 0, 0, 30000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_PLANASK, 0, 0, 0, ""},
-    {OP_MOVE, T_ALLOW, 0, 0, 100, ""},
+    // Approved with a clean context (#109): the history gives way to
+    // the plan, a card saying so
+    {OP_MOVE, T_NAMED, 0, 0, 100, "approve clear"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_IDLE, 0, 0, 15000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PLANCLEARED, 0, 0, 0, ""},
     {OP_CHECK, CHK_PLANMODE, 0, 0, 0, ""},
     {OP_CHECK, CHK_BYPASS, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "plan-9-build"},
+    {OP_CLIPOWN, 0, 1, 0, 0, ""},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
@@ -17902,6 +23085,35 @@ static DriveOp termops[] = {
     {OP_TEXT, 0, 0, 0, 100, "echo after"},
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "\nafter"},
+#if !defined(_WIN32)
+    // A synchronized update (mode 2026) holds the screen drawn as it
+    // began, so a redraw (brew's progress bars) shows whole, until it
+    // ends (not checked through ConPTY, which need not pass it on)
+    {OP_TEXT, 0, 0, 0, 100, "printf 'pre%d\\033[?2026hpost%d' 6 7; sleep 3; printf '\\033[?2026l\\n'"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "pre6post7"},
+    {OP_CHECK, CHK_TERMHELD, 0, 0, 0, "pre6"},
+    {OP_CHECK, CHK_TERMHELD, 1, 0, 0, "post7"},
+    {OP_WAIT, W_TERM, 0, 0, 5000, "pre6post7\ntty$"},
+#endif
+#if !defined(__APPLE__)
+    // Alt+Left is the shell's while the terminal has the keyboard, not
+    // Back's (#58)
+    {OP_CHECK, CHK_NAVDEPTH, 0, 0, 0, "mark"},
+    {OP_TEXT, 0, 0, 0, 100, "cat -v"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_KEYDOWN, 0, GKEY_LEFT, KEY_ALT, 50, ""},
+    {OP_KEYUP, 0, GKEY_LEFT, KEY_ALT, 300, ""},
+    TERMKEY(GKEY_ENTER, 100),
+#if !defined(_WIN32)
+    // Windows' console reads a key in cooked mode as nothing, so there
+    // cat -v cannot show it: only that Back did not take it is checked
+    {OP_WAIT, W_TERM, 0, 0, 5000, "[1;3D"},
+#endif
+    CTRLKEY(GKEY_C, 300),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_NAVDEPTH, 0, 0, 0, "kept"},
+#endif
     {OP_SHOT, 0, 0, 0, 300, "terminal"},
     // A new size, which the shell hears of, shown over it as it changes
     {OP_RESIZE, 0, 1100, 700, 300, ""},
@@ -17927,6 +23139,23 @@ static DriveOp termops[] = {
     {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Terminal"},
     {OP_CHECK, CHK_TERMHOME, 1, 0, 0, ""},
     {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, ""},
+    // To an assistive tool: its tab's menu, and the grid, which it may
+    // give the keyboard as Ctrl+` does
+    {OP_A11Y, 0, 0, 0, 500, "on"},
+    {OP_A11Y, 0, 0, 0, 300, "menu tab " TERMSH},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Restart"},
+    TERMKEY(GKEY_ESCAPE, 300),
+    {OP_A11Y, 0, 0, 0, 300, "activate group Terminal"},
+    {OP_A11Y, 0, 0, 0, 0, "pending 0"},
+    {OP_A11Y, 0, 0, 0, 0, "focus group Terminal"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    // and its context menu, which gives the grid the keyboard back
+    {OP_A11Y, 0, 0, 0, 300, "menu group Terminal"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Select all"},
+    TERMKEY(GKEY_ESCAPE, 300),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, ""},
     CTRLKEY(GKEY_GRAVE, 500),
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     // Floating, hidden from the terminal, then back as it was, with the
@@ -17944,6 +23173,35 @@ static DriveOp termops[] = {
     {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Terminal"},
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     {OP_CHECK, CHK_TERMSCREEN, 0, 0, 0, "\nafter"},
+    // The keyboard's ways in: Enter on the grid as ImGui's item gives it
+    // the keyboard, never reaching the shell, which runs the line only
+    // on a key of its own; Shift+F10 on a tab, the transcript's text and
+    // the prompt opens each one's menu
+    {OP_TEXT, 0, 0, 0, 100, "echo nav$((6*7))"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_A11Y, 0, 0, 0, 300, "nav group Terminal"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "can focus,menu group Terminal"},
+    {OP_TEXT, 0, 0, 0, 100, "X"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\nnav42X"},
+    {OP_A11Y, 0, 0, 0, 300, "nav tab " TERMSH},
+    SHIFTKEY(GKEY_F10, 300),
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Restart"},
+    TERMKEY(GKEY_ESCAPE, 300),
+    {OP_A11Y, 0, 0, 0, 300, "nav group Transcript"},
+    SHIFTKEY(GKEY_F10, 300),
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Copy Message"},
+    TERMKEY(GKEY_ESCAPE, 300),
+    CTRLKEY(GKEY_GRAVE, 500),
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, ""},
+    SHIFTKEY(GKEY_F10, 300),
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Select all"},
+    TERMKEY(GKEY_ESCAPE, 300),
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     // vim: an edit, resized mid-edit, written and quit
     {OP_TEXT, 0, 0, 0, 100, "vim -u NONE -N notes.txt"},
     TERMKEY(GKEY_ENTER, 100),
@@ -18001,9 +23259,9 @@ static DriveOp termops[] = {
     {OP_SHOT, 0, 0, 0, 300, "terminal-tabs"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "term tab 2"},
     {OP_DOWN, 0, 0, 0, 100, ""},
-    {OP_MOVE, T_NAMED, -6, 0, 100, "term tab 2"},
-    {OP_MOVE, T_NAMED, -20, 0, 100, "term tab 1"},
-    {OP_MOVE, T_NAMED, -30, 0, 300, "term tab 1"},
+    {OP_MOVE, T_PRESSED, -6, 0, 100, "term tab 2"},
+    {OP_MOVE, T_PRESSED, -20, 0, 100, "term tab 1"},
+    {OP_MOVE, T_PRESSED, -30, 0, 300, "term tab 1"},
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*two|onetwo"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "term tab 2"},
@@ -18031,15 +23289,28 @@ static DriveOp termops[] = {
     {OP_WAIT, W_TERM, 0, 0, 5000, "\nkeyed"},
     {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "onetwo|*" TERMSH},
     // Each layout picked puts the terminal in its place, its tabs as they
-    // were, its size following: Compact under the prompt, as tall as it;
-    // Focus leaves it out, and Ctrl+` brings it back under the prompt;
-    // Standard beside Plan
+    // were, its size following: Compact as a tab behind the prompt, which
+    // Ctrl+` brings forward and goes back from, the tab staying; Focus
+    // leaves it out, and Ctrl+` brings it back under the prompt; Standard
+    // beside Plan
     LAYOUT("Compact"),
-    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Terminal"},
-    {OP_CHECK, CHK_TERMHOME, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Terminal"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "onetwo|*" TERMSH},
     {OP_CHECK, CHK_TERMSIZE, 0, 0, 1500, ""},
     {OP_SHOT, 0, 0, 0, 300, "terminal-compact"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
+    // Its dock tab clicked gives its shell the keyboard, as Ctrl+` does
+    {OP_MOVE, T_TERMINALTAB, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Terminal"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMHOME, 2, 0, 0, "Prompt"},
     LAYOUT("Focus"),
     {OP_CHECK, CHK_PANECLOSED, 0, 0, 0, "Terminal"},
     CTRLKEY(GKEY_GRAVE, 500),
@@ -18070,6 +23341,20 @@ static DriveOp termops[] = {
     {OP_TEXT, 0, 0, 0, 300, "x"},
     {OP_CHECK, CHK_TERMVIEW, 0, 0, 0, ""},
     TERMKEY(GKEY_BACKSPACE, 300),
+    // A drag-select past the grid's top scrolls back while held; a click
+    // clears the selection, and typing comes back to the bottom
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_TERMGRID, 0, -10, 100, ""},
+    {OP_MOVE, T_TERMTOP, 0, -6, 800, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMVIEW, 1, 0, 0, ""},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMSEL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "x"},
+    {OP_CHECK, CHK_TERMVIEW, 0, 0, 0, ""},
+    TERMKEY(GKEY_BACKSPACE, 300),
     // A double-click selects a word, a triple-click its line; a click
     // clears it. The drive's clicks come a few frames apart, too slow
     // for ImGui's double-click time, so it is longer meanwhile.
@@ -18097,6 +23382,41 @@ static DriveOp termops[] = {
     TERMPASTE(300),
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "\npasted:pick selword here"},
+    // The same by its context menu (#66), the grid keyed again once it
+    // closes: Copy, Paste, and Select all
+    {OP_MOVE, T_TERMTEXT, 2, 0, 1200, "selword here"},  // past a double-click
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMSEL, 0, 0, 0, "selword"},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 4|8, 4|8, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "terminal-menu"},
+    {OP_MOVE, T_CMCOPY, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_CLIPBOARD, 0, 0, 0, "selword"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "echo menu:"},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 8, 8, 0, ""},
+    {OP_MOVE, T_CMPASTE, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\nmenu:selword"},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMSEL, 0, 0, 1200, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 4, 0, 0, ""},
+    {OP_MOVE, T_CMSELALL, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""}, {OP_UP, 0, 0, 0, 300, ""},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_RDOWN, 0, 0, 0, 60, ""}, {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_CMENU, 4, 4, 0, ""},
+    TERMKEY(GKEY_ESCAPE, 300),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     // Lines selected, by a triple-click and a Shift+click, and pasted
     // where they aren't taken as a paste (cat's), ask first
     {OP_TEXT, 0, 0, 0, 100, "printf 'echo l1\\necho l2\\n'"},
@@ -18300,6 +23620,342 @@ static DriveOp termops[] = {
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     CTRLKEY(GKEY_C, 300),
     {OP_WAIT, W_TERMBUSY, 0, 0, 5000, "idle"},
+    // Open in editor, [ui] editor a terminal editor (gui.py's fake mg,
+    // which prints its arguments, then takes 'w TEXT' or 'q N'): a
+    // Terminal tab of the file's session runs it, named by it, with the
+    // keyboard, and draws nothing while it waits. The keyboard is first
+    // taken from the terminal, whose Ctrl+O is the shell's on Linux and
+    // Windows.
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "edit.txt:12"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_EDITROUTE, 1, 0, 0, "in mg, in a Terminal tab"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "fake mg [+12]"},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, TERMSH "|*mg edit.txt"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMCOUNT, 3, 0, 0, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 4500, ""},
+    {OP_MARK, 0, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_TERMQUIET, 0, 0, 0, ""},
+    // Again from Files, in front of the Terminal pane in their shared
+    // node: its tab is shown, not another opened
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "edit.txt"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_EDITROUTE, 1, 0, 0, "Show its Terminal tab, where mg has it open"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMCOUNT, 3, 0, 0, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, TERMSH "|*mg edit.txt"},
+    // Saved, the editor exits: its tab closes, and Files has the file,
+    // read again, with the focus
+    {OP_TEXT, 0, 0, 0, 100, "w edited by mg"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 2, 0, 5000, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
+    {OP_CHECK, CHK_FILEFOCUS, 0, 0, 0, ""},
+    {OP_WAIT, W_FILEFRESH, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "edited by mg"},
+    // A failing exit leaves its banner, naming it, and Enter (Restart)
+    // runs it again; quitting asks, counting it, and a clean exit closes
+    // it
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "fake mg ["},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "q 3"},
+    TERMKEY(GKEY_ENTER, 1000),
+    {OP_CHECK, CHK_TERMBANNER, 0, 0, 0, "mg exited with code 3"},
+    {OP_SHOT, 0, 0, 0, 300, "terminal-editor"},
+    TERMKEY(GKEY_ENTER, 500),
+    {OP_WAIT, W_TERM, 0, 0, 10000, "fake mg ["},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, TERMSH "|*mg edit.txt"},
+    {OP_CLOSE, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_CLOSEMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMCLOSE, 1, 0, 0, ""},
+    {OP_MOVE, T_CLOSECANCEL, 0, 0, 200, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 1000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    CTRLKEY(GKEY_GRAVE, 500),  // the dialog took the keyboard
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "q 0"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 2, 0, 5000, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
+    {OP_CHECK, CHK_FILEFOCUS, 0, 0, 0, ""},
+    // The Run button on a block of the agent's tagged with its shell
+    // (the fake provider's: sh, or powershell on Windows), shown while
+    // the mouse is over it, types it at the prompt of a tab of its
+    // shell's family waiting there with nothing running, else into a new
+    // tab of that shell; while it runs a click only shows its tab; the
+    // agent hears how it ended at its next request
+    {OP_PROMPT, 0, 0, 0, 0, "Give me commands to run."},
+    {OP_WAIT, W_SAID, 0, 0, 20000, "Run this:"},
+    {OP_SELRUN, 0, 0, 0, 0, ""},
+#if !defined(_WIN32)
+    // gui.py's bash is hooked: its marks say where its prompt waits. A
+    // line half typed keeps it; ^C there brings the prompt back
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMKIND, 1, 0, 0, "sh"},
+    // Its hooks' OSC 7 and marks give its folder and its command lines:
+    // a failing one's line, status and output. A restart once the shell
+    // ended starts where it was
+    {OP_TEXT, 0, 0, 0, 100, "mkdir -p cmdtest && cd cmdtest && sh -c 'echo out-4; exit 4'"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\nout-4"},
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "ready"},
+    {OP_CHECK, CHK_TERMCWD, 0, 0, 0, "/cmdtest"},
+    {OP_CHECK, CHK_TERMCMD, 0, 0, 0,
+     "mkdir -p cmdtest && cd cmdtest && sh -c 'echo out-4; exit 4'|4|out-4"},
+    // Ask about this: Cmd/Ctrl+Shift+L attaches the last command, its
+    // line, status and output, to the prompt; the grid's menu attaches
+    // the command whose lines were right-clicked, here its output's
+    CMDSHIFTKEY(GKEY_L, 500),
+    {OP_CHECK, CHK_ATTFILE, 1, 0, 0, "terminal-command.txt|/cmdtest, a command the user "
+     "ran:|$ mkdir -p cmdtest && cd cmdtest && sh -c 'echo out-4; exit 4'|"
+     "exited with code 4 after|Its output (1 line):\n\nout-4"},
+    {OP_ATTCLEAR, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_TERMTEXT, 0, 0, 100, "out-4"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CMASK, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ATTFILE, 1, 0, 0, "terminal-command.txt|exited with code 4|out-4"},
+    {OP_ATTCLEAR, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    // A path a command printed opens in Files by Cmd/Ctrl+click, at its
+    // line, from that command's folder though the shell has left it; so
+    // does an OSC 8 file link
+    {OP_TEXT, 0, 0, 0, 100, "printf '1\\n2\\n3\\n' >cl1.txt; printf 'a\\nb\\nc\\n' >cl2.txt; "
+     "echo see cl2.txt:3 ok; cd .."},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\nsee cl2.txt:3 ok"},
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "send"},
+    {OP_MOVE, T_TERMTEXT, 0, 0, 100, "cl2.txt:3 ok"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 100, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cmdtest/cl2.txt"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "3-3"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "printf '\\033]8;;file://%s/cmdtest/cl1.txt\\033\\\\LINKED"
+     "\\033]8;;\\033\\\\\\n' \"$PWD\""},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\nLINKED"},
+    {OP_MOVE, T_TERMTEXT, 0, 0, 100, "LINKED"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 100, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cmdtest/cl1.txt"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "cd cmdtest"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "ready"},
+    {OP_TEXT, 0, 0, 0, 100, "exit 5"},
+    TERMKEY(GKEY_ENTER, 1000),
+    {OP_CHECK, CHK_TERMBANNER, 0, 0, 0, "The shell exited with code 5"},
+    TERMKEY(GKEY_ENTER, 500),
+    {OP_WAIT, W_RUNTO, 0, 0, 10000, "ready"},
+    // Run takes no tab in another folder than the session's: a new one
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "new"},
+    {OP_CHECK, CHK_TERMCWD, 0, 0, 0, "/cmdtest"},
+    {OP_CHECK, CHK_TERMCMD, 0, 0, 0, "-"},
+    {OP_TEXT, 0, 0, 0, 100, "cd .."},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "send"},
+    {OP_CHECK, CHK_TERMCWD, 1, 0, 0, "/cmdtest"},
+    {OP_TEXT, 0, 0, 0, 300, "echo half"},
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "new"},
+    CTRLKEY(GKEY_C, 100),
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "send"},
+    {OP_SHOWCODE, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CODEBLOCK, 0, 0, 400, ""},
+    {OP_CHECK, CHK_RUNBTN, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "terminal-runbutton"},
+    {OP_MOVE, T_CODERUN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nrun-1"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMCOUNT, 2, 0, 0, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "show"},
+    {OP_SHOT, 0, 0, 0, 300, "terminal-run"},
+    {OP_SHOWCODE, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CODEBLOCK, 0, 0, 400, ""},
+    {OP_MOVE, T_CODERUN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nrun-end-1"},
+    {OP_CHECK, CHK_TERMSCREEN, 1, 0, 0, "\nrun-2"},  // not run again
+    {OP_CHECK, CHK_TERMCOUNT, 2, 0, 0, ""},
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "send"},
+    {OP_SHOWCODE, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CODEBLOCK, 0, 0, 400, ""},
+    {OP_MOVE, T_CODERUN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nrun-end-2"},
+    {OP_CHECK, CHK_TERMCOUNT, 2, 0, 0, ""},
+    {OP_WAIT, W_RUNTO, 0, 0, 10000, "send"},  // its prompt back: it ended
+    {OP_PROMPT, 0, 0, 0, 0, "Tell me how it ran."},
+    {OP_WAIT, W_SAID, 0, 0, 20000, "Heard: exited with code 3"},
+    // A quote left open: its continuation prompt, where no mark comes,
+    // is no place for a Run, until ^C; nor is a tab running a program,
+    // so a new one opens for it, with that shell, and has it. A click
+    // on the grid gives it the keyboard, wherever that was
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "echo \"unclosed"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\ntty>"},
+    {OP_MARK, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "new"},
+    CTRLKEY(GKEY_C, 100),
+    {OP_WAIT, W_RUNTO, 0, 0, 5000, "send"},
+    {OP_TEXT, 0, 0, 0, 100, "sleep 8"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERMBUSY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "new"},
+    {OP_SHOWCODE, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CODEBLOCK, 0, 0, 400, ""},
+    {OP_MOVE, T_CODERUN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_TERMCOUNT, 3, 0, 10000, ""},
+    {OP_WAIT, W_TERM, 0, 0, 15000, "\nrun-3"},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, TERMSH "|*" TERMSH},
+    {OP_CHECK, CHK_TERMKIND, 1, 0, 0, "sh"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nrun-end-3"},
+#else
+    // No PowerShell tab yet: a new one has it
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "new"},
+    {OP_SHOWCODE, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CODEBLOCK, 0, 0, 400, ""},
+    {OP_CHECK, CHK_RUNBTN, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "terminal-runbutton"},
+    {OP_MOVE, T_CODERUN, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_TERMCOUNT, 3, 0, 10000, ""},
+    {OP_WAIT, W_TERM, 0, 0, 20000, "\nrun-1"},
+    {OP_CHECK, CHK_TERMKIND, 1, 0, 0, "ps"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_SHOT, 0, 0, 0, 300, "terminal-run"},
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nrun-end-1"},
+    {OP_WAIT, W_RUNTO, 0, 0, 10000, "send"},  // its prompt back: it ended
+    {OP_PROMPT, 0, 0, 0, 0, "Tell me how it ran."},
+    {OP_WAIT, W_SAID, 0, 0, 20000, "Heard: exited with code 3"},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    // Its hooks' OSC 7 and marks give its folder and its command lines:
+    // a failing one's line, status and output
+    {OP_TEXT, 0, 0, 0, 100, "mkdir -Force cmdtest >$null; cd cmdtest; cmd /c \"echo out-4& exit 4\""},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nout-4"},
+    {OP_WAIT, W_RUNTO, 0, 0, 10000, "ready"},
+    {OP_CHECK, CHK_RUNTO, 0, 0, 0, "new"},  // in another folder than the session's
+    {OP_CHECK, CHK_TERMCWD, 0, 0, 0, "/cmdtest"},
+    {OP_CHECK, CHK_TERMCMD, 0, 0, 0,
+     "mkdir -Force cmdtest >$null; cd cmdtest; cmd /c \"echo out-4& exit 4\"|4|out-4"},
+    // Ask about this, by Ctrl+Shift+L and by the grid's menu
+    CMDSHIFTKEY(GKEY_L, 500),
+    {OP_CHECK, CHK_ATTFILE, 1, 0, 0, "terminal-command.txt|/cmdtest, a command the "
+     "user ran:|$ mkdir -Force cmdtest >$null; cd cmdtest; cmd /c \"echo out-4& exit 4\"|"
+     "exited with code 4 after|out-4"},
+    {OP_ATTCLEAR, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_TERMTEXT, 0, 0, 100, "out-4"},
+    {OP_RDOWN, 0, 0, 0, 60, ""},
+    {OP_RUP, 0, 0, 0, 500, ""},
+    {OP_MOVE, T_CMASK, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_ATTFILE, 1, 0, 0, "terminal-command.txt|exited with code 4|out-4"},
+    {OP_ATTCLEAR, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_TERMGRID, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    // Ctrl+click on a printed path, and on an OSC 8 file link, as above
+    {OP_TEXT, 0, 0, 0, 100, "Set-Content cl1.txt 1,2,3; Set-Content cl2.txt a,b,c; "
+     "echo 'see cl2.txt:3 ok'; cd .."},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nsee cl2.txt:3 ok"},
+    {OP_WAIT, W_RUNTO, 0, 0, 10000, "send"},
+    {OP_MOVE, T_TERMTEXT, 0, 0, 100, "cl2.txt:3 ok"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 100, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cmdtest/cl2.txt"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "3-3"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "$e=[char]27; [Console]::Write($e+']8;;file:///'+"
+     "(Get-Location).ProviderPath.Replace('\\','/')+'/cmdtest/cl1.txt'+$e+'\\LINKED'+"
+     "$e+']8;;'+$e+'\\'+[char]10)"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 10000, "\nLINKED"},
+    {OP_MOVE, T_TERMTEXT, 0, 0, 100, "LINKED"},
+    {OP_KEYDOWN, 0, GKEY_CMD, KEY_CMD, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 100, ""},
+    {OP_KEYUP, 0, GKEY_CMD, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEPATH, 0, 0, 0, "/cmdtest/cl1.txt"},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "cd cmdtest"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_RUNTO, 0, 0, 10000, "ready"},
+#endif
+    // Its shell's clean exit closes the new tab, the first one in front
+    // again, which says where it was (as the root's other checks below)
+    {OP_TEXT, 0, 0, 0, 100, "exit 0"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 2, 0, 10000, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
+    {OP_WAIT, W_TERMBUSY, 0, 0, 10000, "idle"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "echo rootthree"},
+    TERMKEY(GKEY_ENTER, 100),
+    {OP_WAIT, W_TERM, 0, 0, 5000, "\nrootthree"},
     // A session on a remote host (tests/gui.py's fake ssh, --rcwd its
     // folder) has its own tabs there, its shell run by that host's
     // engine: busy comes back through the host, a dropped link shows
@@ -18355,13 +24011,41 @@ static DriveOp termops[] = {
     {OP_WAIT, W_REMOTEUP, 0, 0, 60000, ""},
     {OP_WAIT, W_TERM, 0, 0, 10000, "\nlate\ntty$"},
     {OP_CHECK, CHK_TERMWAIT, 0, 0, 0, ""},
+    // Open in editor on its file: a tab there runs [ui] editor as
+    // written, a host of the same OS family; it exits at once, and Files
+    // has the focus, the shell's tab the front one again
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    CMDKEY(GKEY_O, 800),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_TEXTRCWD, 0, 0, 0, 100, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/hello.txt"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_FILEREADY, 0, 0, 20000, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_EDITROUTE, 1, 0, 0, "Open the file in mg, in a Terminal tab on r"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "file editor"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_WAIT, W_TERM, 0, 0, 15000, "fake mg [+1]"},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, TERMSH "|*mg hello.txt"},
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMCOUNT, 4, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 100, "q 0"},
+    TERMKEY(GKEY_ENTER, 300),
+    {OP_WAIT, W_TERMCOUNT, 3, 0, 10000, ""},
+    {OP_CHECK, CHK_FILEFOCUS, 0, 0, 0, ""},
+    {OP_CHECK, CHK_TERMTABS, 0, 0, 0, "*" TERMSH},
+    CTRLKEY(GKEY_GRAVE, 500),
+    {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     {OP_TEXT, 0, 0, 0, 100, "echo $$ >remote.pid; trap 'echo hup >hup-remote.txt; exit' HUP EXIT"},
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "EXIT\ntty$"},
     {OP_MOVE, T_SESSTITLE, 0, 0, 100, "Start subagents."},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
-    {OP_CHECK, CHK_TERMSCREEN, 0, 0, 0, "\nrootwo"},
+    {OP_CHECK, CHK_TERMSCREEN, 0, 0, 0, "\nrootthree"},
     CTRLKEY(GKEY_GRAVE, 500),
     {OP_CHECK, CHK_TERMFOCUS, 0, 0, 0, ""},
     // Quitting hangs up the shell, whose trap leaves a file (gui.py), but
@@ -18372,6 +24056,7 @@ static DriveOp termops[] = {
     {OP_TEXT, 0, 0, 0, 100, "echo $$ >shell.pid; trap 'echo hup >hup.txt; exit' HUP EXIT"},
     TERMKEY(GKEY_ENTER, 100),
     {OP_WAIT, W_TERM, 0, 0, 5000, "EXIT\ntty$"},  // set, at the next prompt
+    {OP_CLIPOWN, 0, 1, 0, 0, ""},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_CLOSE, 0, 0, 0, 0, ""},  // with nothing busy, it quits at once
 };
@@ -18407,6 +24092,21 @@ static DriveOp changesops[] = {
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_CHANGES, 0, 0, 0,
      "M hello.txt +1 -1; ? elsewhere.txt +1 -0; ? new.txt +2 -0"},
+    // A row clicked shows its file in Files (#128)
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "changes row hello.txt"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_FILESHOWN, 1, 0, 0, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "*hello.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETEXT, 0, 0, 0, "hello there\n"},
+    // Files went in front of Changes, in Plan's node (dockaddfiles), so
+    // the branch first brings Changes back, then hides it
+    {OP_MOVE, T_NAMED, 0, 0, 100, "git branch"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_PANEOPEN, 0, 0, 0, "Changes"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "git branch"},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -18543,11 +24243,33 @@ static DriveOp launchops[] = {
     {OP_CHECK, CHK_NOFOLDER, 0, 0, 0, ""},
     {OP_TEXT, 0, 0, 0, 300, "straight away"},
     {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, "straight away"},
+    // Its work/ is its folder: '@' indexes it, and Open file starts
+    // there, not at ~/ (#126)
+    {OP_TEXT, 0, 0, 0, 120, " "},
+    {OP_TEXT, 0, 0, 0, 120, "@"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_MENTIONKIND, 0, 0, 0, "index"},
+    {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 300, ""},
+    {OP_CHECK, CHK_NEWTYPED, 0, 0, 0, "straight away"},
+    CMDKEY(GKEY_O, 500),
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_FILEASKFIELD, 0, 0, 0, "/work/"},
+    // Cancel, as Esc first closes the field's list of work/
+    {OP_MOVE, T_NAMED, 0, 0, 100, "openfile cancel"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
     // The directory's completion, in a tree tests/gui.py made: a path
     // typed in part lists the folders it picks, not dot folders nor
     // files; Tab completes the first; Esc closes the list, not the
     // dialog; Down twice picks the second, which Enter completes; a
-    // click on a row completes it; and Enter then creates the session
+    // click on a row completes it; and Enter then creates the session.
+    // Each folder is listed on the window's file workers, waited for
     {OP_MOVE, T_SESSMENU, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 500, ""},
@@ -18557,6 +24279,7 @@ static DriveOp launchops[] = {
     {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
     // The field has the keyboard, its text all selected, to type over
     {OP_TEXTCWD, 0, 0, 0, 500, "/pick/al"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
     {OP_CHECK, CHK_PATHPICK, 2, 0, 0, "alpha"},
     {OP_SHOT, 0, 0, 0, 300, "launch-5-pathpick"},
     {OP_KEYDOWN, 0, GKEY_TAB, 0, 50, ""},
@@ -18564,6 +24287,7 @@ static DriveOp launchops[] = {
     {OP_CHECK, CHK_NEWCWD, 0, 0, 0, "/pick/alpha/"},
     {OP_CHECK, CHK_PATHPICK, 0, 0, 0, ""},
     {OP_TEXT, 0, 0, 0, 500, "t"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
     {OP_CHECK, CHK_PATHPICK, 2, 0, 0, "three"},
     {OP_KEYDOWN, 0, GKEY_ESCAPE, 0, 50, ""},
     {OP_KEYUP, 0, GKEY_ESCAPE, 0, 300, ""},
@@ -18580,6 +24304,7 @@ static DriveOp launchops[] = {
     {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
     // A click on a row accepts it too, the field keeping the keyboard
     {OP_TEXT, 0, 0, 0, 500, "d"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
     {OP_CHECK, CHK_PATHPICK, 1, 0, 0, "deep"},
     {OP_MOVE, T_NAMED, 0, 0, 100, "path pick"},
     {OP_DOWN, 0, 0, 0, 60, ""},
@@ -18601,6 +24326,17 @@ static DriveOp launchops[] = {
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 1000, ""},
     {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    // Opened again, the dialog is in front of its dropdown's window as
+    // ImGui orders them: a click on a row still reaches the row (#56)
+    {OP_TEXTCWD, 0, 0, 0, 500, "/pick/al"},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_PATHPICK, 2, 0, 0, "alpha"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "path pick"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 500, ""},
+    {OP_CHECK, CHK_NEWCWD, 0, 0, 0, "/pick/alpha/"},
+    {OP_CHECK, CHK_PATHPICK, 0, 0, 0, ""},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
     {OP_MOVE, T_NEWMODEL, 0, 0, 100, ""},
     {OP_DOWN, 0, 0, 0, 60, ""},
     {OP_UP, 0, 0, 0, 800, ""},
@@ -18616,6 +24352,7 @@ static DriveOp launchops[] = {
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 500, ""},
     {OP_CHECK, CHK_SESSPICKED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Models]\nRecent=fake/"},  // used
     {OP_SHOT, 0, 0, 0, 300, "launch-8-picked"},
     {OP_CHECK, CHK_NOSTALE, 0, 0, 0, ""},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
@@ -18651,6 +24388,11 @@ static DriveOp launchops[] = {
     {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_CMD|KEY_SHIFT, 50, ""}, \
     KEY(GKEY_V, KEY_CMD|KEY_SHIFT, 50), \
     {OP_KEYUP, 0, GKEY_SHIFT, KEY_CMD, 50, ""}, {OP_KEYUP, 0, GKEY_CMD, 0, 200, ""}
+// A new line in the box, which a bare Enter would send
+#define SHIFTENTER \
+    {OP_KEYDOWN, 0, GKEY_SHIFT, KEY_SHIFT, 50, ""}, \
+    KEY(GKEY_ENTER, KEY_SHIFT, 50), \
+    {OP_KEYUP, 0, GKEY_SHIFT, 0, 200, ""}
 // One character typed into the box: a mention's query goes in a
 // character at a time, since a burst of bytes is a paste to the box,
 // which dismisses the picker for that word (drawprompt)
@@ -18752,6 +24494,46 @@ static DriveOp composeops[] = {
     SELALL,
     SHIFTPASTE,
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Say hello again, please. Thanks.\nline two"},
+    // Pasted tabs are kept (#123), and with the slash picker open they
+    // are text, not a Tab that completes
+    {OP_CLIPTEXT, 0, 0, 0, 100, "a\tb\n\tc"},
+    SELALL,
+    CMDKEY(GKEY_V, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "a\tb\n\tc"},
+    SELALL,
+    TYPE1("/"),
+    CMDKEY(GKEY_V, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/a\tb\n\tc"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
+    SELALL,
+    SHIFTPASTE,
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Say hello again, please. Thanks.\nline two"},
+    // A drag from a double-click selects by words, either way, and from
+    // a triple-click by lines (#70); the double-click time longer, as
+    // for the terminal's
+    {OP_CHECK, CHK_DCLICKTIME, 1, 0, 0, ""},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "hello"},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "hello"},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "gain"},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "hello again"},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 1200, "gain"},  // past a double-click
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "ay"},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "Say hello again"},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 1200, "ine two"},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 30, ""}, {OP_UP, 0, 0, 0, 30, ""},
+    {OP_DOWN, 0, 0, 0, 100, ""},
+    {OP_MOVE, T_PROMPTTEXT, 0, 0, 100, "ank"},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "Say hello again, please. Thanks.\nline two"},
+    {OP_CHECK, CHK_DCLICKTIME, 0.3f, 0, 0, ""},
+    CLICK(T_PROMPT, "", 1200),
     // The editor, by Ctrl+G: read-only meanwhile, saying so, then the
     // draft as it saved it, kept at once
     CTRLG(300),
@@ -18813,6 +24595,20 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_SLASHSEL, 0, 0, 0, "/zzcheck"},
     KEY(GKEY_TAB, 0, 300),
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/zzcheck "},
+    // Esc closes the popup, and it stays closed while its word is there;
+    // Esc again leaves the box, the draft kept
+    CLICK(T_PROMPT, "", 200),
+    SELALL,
+    {OP_TEXT, 0, 0, 0, 300, "/rena"},
+    {OP_CHECK, CHK_SLASH, 1, 0, 0, ""},
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_CHECK, CHK_SLASH, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "m"},
+    {OP_CHECK, CHK_SLASH, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/renam"},
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_TEXT, 0, 0, 0, 300, "e"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "/renam"},
     // Not a command: a path is sent as text
     CLICK(T_PROMPT, "", 200),
     SELALL,
@@ -18839,6 +24635,8 @@ static DriveOp composeops[] = {
     CLICK(T_MODEL0, "", 300),
     {OP_WAIT, W_MARK, 0, 0, 10000, "Model"},
     {OP_CHECK, CHK_MARK, 0, 0, 0, "Model: "},
+    // The model switched to is the newest of Recent, for the layout file
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Models]\nRecent="},
     // /fork shows the new session, renamed here so that "Session A"
     // still names one; /export saves it as Markdown, as the menus do
     CLICK(T_PROMPT, "", 200),
@@ -18878,6 +24676,12 @@ static DriveOp composeops[] = {
     {OP_UP, 0, 0, 0, 500, ""},
     {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
     {OP_CHECK, CHK_PATHASK, 0, 0, 0, "Session-A.md"},
+    // A single-line field takes a pasted tab as a space (#123)
+    {OP_CLIPTEXT, 0, 0, 0, 100, "a\tb"},
+    SELALL,
+    CMDKEY(GKEY_V, 300),
+    {OP_CHECK, CHK_PATHASK, 0, 0, 0, "a b"},
+    {OP_CLIPBACK, 0, 0, 0, 100, ""},
     // A dot file, which the '@' picker below leaves out
     SELALL,
     {OP_TEXTCWD, 0, 0, 0, 300, "/.typed.md"},
@@ -18939,15 +24743,19 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "Late steer"},
     {OP_CHECK, CHK_QUEUESHOWN, 0, 0, 0, ""},
     {OP_CHECK, CHK_QUEUEKEPT, 1, 0, 0, ""},
-    // E: images attached by dropping two files, a PNG and a JPEG, and
-    // pasting a third, the pasted one removed by its x, the others sent
+    // E: images attached by dropping two files, a PNG and a JPEG (the
+    // second on the box, routed as a drop at a point is, not on Files),
+    // and pasting a third, the first one removed by its x, the others sent
     // with the prompt and counted by the agent, their thumbnails decoded
-    // in the box and in the transcript; a thumbnail there opens whole
+    // in the box and in the transcript; a thumbnail there opens whole.
+    // The first, so that the two after it move down, their bytes still
+    // theirs: a move once re-pointed each one's arena, and ASan then
+    // found the bytes sent poisoned
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
     {OP_DROP, 0, 96, 64, 800, "dropped-a.png"},
     {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
-    {OP_DROP, 0, 40, 120, 800, "dropped-b.jpg"},
+    {OP_DROP, T_PROMPT, 40, 120, 800, "dropped-b.jpg"},  // at a point, not Files
     {OP_CHECK, CHK_ATTACHED, 2, 0, 0, ""},
     {OP_CLIPPNG, 0, 80, 80, 200, ""},
     CLICK(T_PROMPT, "", 200),
@@ -18961,7 +24769,7 @@ static DriveOp composeops[] = {
     {OP_CLIPRACE, 0, 0, 0, 300, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "compose-attached"},
-    CLICK(T_NAMED, "attach remove", 600),
+    CLICK(T_NAMED, "attach first remove", 600),
     {OP_CHECK, CHK_ATTACHED, 2, 0, 0, ""},
     CLICK(T_PROMPT, "", 200),
     {OP_TEXT, 0, 0, 0, 200, "Describe the images."},
@@ -19011,6 +24819,39 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
     {OP_CHECK, CHK_USERIMAGES, 0, 0, 0, "I see 4 lines, 0 lost."},
     {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Attached: dropped.pdf"},
+    // E4: files dropped together attach together or not at all: three
+    // with room for two attach none, one note saying how many fit, as
+    // one past the message's ten says why
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_DROP, T_PROMPT, 0, 2, 800, "m1.txt,m2.txt,m3.txt,m4.txt,m5.txt,m6.txt,m7.txt,m8.txt"},
+    {OP_CHECK, CHK_ATTACHED, 8, 0, 0, ""},
+    // Dragged first, where the platform says how many: refused, the card
+    // saying why
+    {OP_IFDRAGLOAD, 0, 3, 0, 0, ""},
+    {OP_DRAG, T_PROMPT, 1, 0, 600, "m9.txt,m10.txt,m11.txt"},
+    {OP_CHECK, CHK_DRAGTO, 1, 0, 0, "attach|Not attached|Room for 2 more in this message"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    {OP_DROP, T_PROMPT, 0, 2, 800, "m9.txt,m10.txt,m11.txt"},
+    {OP_CHECK, CHK_ATTACHED, 8, 0, 0, ""},
+    {OP_CHECK, CHK_NOTE, 0, 0, 0, "not attached: Room for 2 more in this message"},
+    {OP_DROP, T_PROMPT, 0, 2, 800, "m9.txt,m10.txt"},
+    {OP_CHECK, CHK_ATTACHED, 10, 0, 0, ""},
+    // A drag with the message full says why in amber, whatever it holds
+    {OP_DRAG, T_PROMPT, 1, 0, 600, "m11.txt"},
+    {OP_CHECK, CHK_DRAGTO, 5, 0, 0, "attach|Not attached|At most 10 files go in a message"},
+    {OP_SHOT, 0, 0, 0, 300, "compose-dragrefused"},
+    {OP_DRAG, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_DRAGTO, 0, 0, 0, "off"},
+    {OP_DROP, T_PROMPT, 0, 2, 800, "m11.txt"},
+    {OP_CHECK, CHK_ATTACHED, 10, 0, 0, ""},
+    {OP_CHECK, CHK_NOTE, 0, 0, 0, "not attached: At most 10 files go in a message"},
+    CLICK(T_PROMPT, "", 200),
+    {OP_TEXT, 0, 0, 0, 200, "Describe the files."},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_WAIT, W_TURNS, 1, 0, 10000, ""},
+    {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
+    {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},  // sent: no draft left behind
     // Mentions: '@' at a word's start opens the picker of the session
     // folder's files and folders, which typing narrows, Up/Down pick in,
     // and Tab or a bare Enter insert without sending, a file's text
@@ -19024,6 +24865,7 @@ static DriveOp composeops[] = {
     {OP_TOUCH, 0, 0, 0, 300, "mention-send.txt"},
     CLICK(T_PROMPT, "", 300),
     TYPE1("@"),
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},  // the walk, on the window's file pool
     {OP_CHECK, CHK_MENTION, 0, 0, 0, ""},  // dx 0: one row or more
     {OP_SHOT, 0, 0, 0, 300, "compose-mention"},
     TYPE1("m"), TYPE1("e"), TYPE1("n"), TYPE1("t"), TYPE1("i"), TYPE1("o"),
@@ -19077,6 +24919,27 @@ static DriveOp composeops[] = {
     TYPE1("x"),
     {OP_CHECK, CHK_MENTION, -1, 0, 0, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hi @mention-a.txt @mentionx"},
+    // On a middle line, Up and Down are the picker's, not the caret's,
+    // though there is a line for the caret to go to either way (#69)
+    SELALL,
+    {OP_TEXT, 0, 0, 0, 300, "one"},
+    SHIFTENTER, SHIFTENTER,
+    {OP_TEXT, 0, 0, 0, 300, "three"},
+    KEY(GKEY_UP, 0, 300),
+    TYPE1("@"),
+    TYPE1("m"), TYPE1("e"), TYPE1("n"), TYPE1("t"), TYPE1("i"), TYPE1("o"),
+    TYPE1("n"),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "one\n@mention\nthree"},
+    {OP_CHECK, CHK_MENTION, 3, 0, 0, ""},
+    {OP_CHECK, CHK_MENTIONSEL, 0, 0, 0, "mention-a.txt"},
+    KEY(GKEY_DOWN, 0, 300),
+    {OP_CHECK, CHK_MENTION, 3, 0, 0, ""},
+    {OP_CHECK, CHK_MENTIONSEL, 0, 0, 0, "mention-b.txt"},
+    KEY(GKEY_UP, 0, 300),
+    {OP_CHECK, CHK_MENTION, 3, 0, 0, ""},
+    {OP_CHECK, CHK_MENTIONSEL, 0, 0, 0, "mention-a.txt"},
+    KEY(GKEY_ESCAPE, 0, 400),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "one\n@mention\nthree"},
     // Mid-text: the pick replaces the token alone, the words after it
     // staying. They are typed first, since Up is the only key here that
     // moves the caret to the start of the line; the token brings a
@@ -19104,6 +24967,7 @@ static DriveOp composeops[] = {
     // one-folder listing standing in for it would draw just as well
     CLICK(T_PROMPT, "", 300),
     TYPE1("@"),
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
     {OP_CHECK, CHK_MENTION, 0, 0, 0, ""},  // dx 0: one row or more
     {OP_CHECK, CHK_MENTIONKIND, 0, 0, 0, "index"},
     // A query that matches nothing leaves the popup up, its one line
@@ -19198,15 +25062,17 @@ static DriveOp composeops[] = {
     // Left as the steps after expect: no text, no attachment
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
-    // The folder listing that stands in for the index while a tree too big
-    // for one frame is walked, on this machine: the tree above is walked
-    // in the frame that opens the picker, so it never gets here. Held, the
-    // walk stays at its start, and the picker lists the folder; a pick
-    // from it attaches as the index's does, and a folder typed is listed
-    // in its turn
+    // The folder listing that stands in for the index while its walk goes
+    // on, on this machine: the tree above is walked by a worker in a few
+    // milliseconds, so it is seldom seen. Held, the walk is set up but
+    // not put on the window's pool, and the picker lists the folder; a
+    // pick from it attaches as the index's does, and a folder typed is
+    // listed in its turn. Let go, the walk is put, and W_FSIDLE waits
+    // for it
     {OP_MENTIONHOLD, 0, 1, 0, 300, ""},
     CLICK(T_PROMPT, "", 300),
     TYPE1("@"),
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},  // the folder's listing
     {OP_CHECK, CHK_MENTIONKIND, 0, 0, 0, "list"},
     {OP_CHECK, CHK_MENTION, 0, 0, 0, ""},  // dx 0: one row or more
     TYPE1("m"), TYPE1("e"), TYPE1("n"), TYPE1("t"), TYPE1("i"), TYPE1("o"),
@@ -19218,6 +25084,7 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_ATTACHED, 1, 0, 0, ""},
     TYPE1("@"), TYPE1("."), TYPE1("c"), TYPE1("l"), TYPE1("a"), TYPE1("u"),
     TYPE1("d"), TYPE1("e"), TYPE1("/"),
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},  // .claude's listing
     {OP_CHECK, CHK_MENTIONKIND, 0, 0, 0, "list"},
     {OP_CHECK, CHK_MENTIONSEL, 0, 0, 0, ".claude/skills"},
     {OP_SHOT, 0, 0, 0, 300, "compose-mention-list"},
@@ -19230,6 +25097,7 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_ATTACHED, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
     {OP_MENTIONHOLD, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FSIDLE, 0, 0, 5000, ""},
     // A file whose contents cannot come, a binary one (gui.py writes it):
     // its token goes in with a path-only chip, and a note that typing
     // leaves; the message, with that chip alone, goes as its text, the
@@ -19272,6 +25140,20 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_LASTUSER, 0, 0, 0, "@\"Session A\" say hi"},
     {OP_CHECK, CHK_USERFILES, 0, 0, 0, "Mentioned: Session A"},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // An assistive tool's press on a row picks it, as Tab does
+    {OP_A11Y, 0, 0, 0, 500, "on"},
+    CLICK(T_PROMPT, "", 300),
+    TYPE1("@"),
+    TYPE1("s"), TYPE1("e"), TYPE1("s"), TYPE1("s"), TYPE1("a"),
+    {OP_CHECK, CHK_MENTION, 2, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "is selected listitem Session-A.md"},
+    {OP_A11Y, 0, 0, 0, 0, "is !selected listitem Session A"},
+    {OP_A11Y, 0, 0, 0, 600, "press listitem Session A"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "@\"Session A\" "},
+    SELALL,
+    RCLICK(500),
+    PICK(T_CMCUT),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     // [ui] mentions = false: '@' is plain text, and no picker opens
     {OP_MENTIONS, 0, 0, 0, 300, ""},
     CLICK(T_PROMPT, "", 300),
@@ -19285,6 +25167,25 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     {OP_MOVE, T_EMPTY, 0, 0, 600, ""},
     {OP_MENTIONS, 0, 1, 0, 300, ""},
+    // Pause mid-stream lets the reply and its command finish, then holds
+    // the turn, and Resume, in its place, goes on; after Stop, the
+    // Transcript's Continue goes on with no message
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Stream into a command."},
+    {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},
+    CLICK(T_NAMED, "pause", 300),
+    {OP_WAIT, W_PAUSED, 0, 0, 10000, ""},
+    {OP_SHOT, 0, 0, 0, 300, "compose-paused"},
+    CLICK(T_NAMED, "pause", 300),
+    {OP_WAIT, W_STREAMING, 0, 0, 10000, ""},
+    CLICK(T_NAMED, "stop", 300),
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    {OP_WAIT, W_NAMED, 0, 0, 5000, "continue"},
+    {OP_SHOT, 0, 0, 0, 300, "compose-continue"},
+    CLICK(T_NAMED, "continue", 300),
+    {OP_WAIT, W_TURNS, 2, 0, 20000, ""},
+    {OP_CHECK, CHK_CONTINUED, 0, 0, 0, ""},
     // C: enough of a conversation for /compact, with a focus
     {OP_NEWSESSION, 0, 0, 0, 0, ""},
     {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
@@ -19301,6 +25202,40 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_COMPACTED, 0, 0, 0, "keep the API"},
     {OP_CHECK, CHK_WRAPBLANK, 0, 0, 0, ""},
     {OP_SHOT, 0, 0, 0, 300, "compose-compacted"},
+    // C's Files tabs, kept in the layout file for the restart: Markdown
+    // at a heading, Markdown turned off there, unwrapped (Wrap's last
+    // choice, then, for new tabs), and banded lines in front; then the
+    // window's own, with no session shown
+    {OP_OPENFILE, 0, 0, 0, 300, "files/guide.md#middle"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_CHECK, CHK_FILETOP, 203, 0, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/manual.md#middle"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    CLICK(T_NAMED, "file markdown", 800),
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, ""},
+    {OP_CHECK, CHK_FILETOP, 203, 0, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/long.txt:150"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    CLICK(T_NAMED, "file wrap", 800),
+    {OP_CHECK, CHK_FILEROWS, 100, 1, 0, "hbar"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/lines.txt:1500-1504"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILELINE, 1500, 1504, 0, "centered"},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "guide.md|manual.md|long.txt|*lines.txt"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Files]\nWrap=0\n"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "Root=here,u"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "Tab=m,o0,t"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, ",b1500-1504,p"},
+    {OP_NOSESS, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, ""},
+    {OP_OPENFILE, 0, 0, 0, 300, "hello.txt"},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "*hello.txt"},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "Root=none,u"},
+    CLICK(T_SESSTITLE, "Answer at length.", 300),
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
     // Quitting keeps a draft typed just before
     CLICK(T_PROMPT, "", 200),
     {OP_TEXT, 0, 0, 0, 100, "Draft for C"},
@@ -19310,19 +25245,55 @@ static DriveOp composeops[] = {
     {OP_CHECK, CHK_MAXIMIZED, 1, 0, 0, ""},
     {OP_MAXIMIZE, 0, 0, 0, 1500, ""},
     {OP_CHECK, CHK_MAXIMIZED, 0, 0, 0, ""},
+    {OP_CLIPOWN, 0, 1, 0, 0, ""},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 
-// After a restart: each draft back from its engine, as typed.
+// After a restart: the Files tabs back, each read only once shown, as
+// they were (gui.py appended records of a session deleted, of a remote
+// not known here, and a second of the window's own, which the first
+// wins over); and each draft back from its engine, as typed.
 static DriveOp compose2ops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
     {OP_CHECK, CHK_MAXIMIZED, 0, 0, 0, ""},
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, "[Prospero][Models]\nRecent="},  // read back
+    {OP_CHECK, CHK_FILESHOWN, 1, 0, 0, ""},
+    {OP_SHOWFILES, 0, 0, 0, 300, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "*hello.txt"},
+    {OP_CHECK, CHK_FILEBODIES, 1, 1, 0, ""},  // the one shown, alone
+    CLICK(T_SESSTITLE, "Answer at length.", 300),
+    {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILETABS, 0, 0, 0, "guide.md|manual.md|long.txt|*lines.txt"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "1500-1504"},
+    {OP_CHECK, CHK_FILELINE, 1500, 1504, 0, ""},
+    {OP_CHECK, CHK_FILEBODIES, 2, 2, 0, ""},
+    {OP_CHECK, CHK_NOINI, 0, 0, 0, "s20200101-000000-dead"},  // dropped once listed
+    {OP_CHECK, CHK_SIDEINI, 0, 0, 0, ",hnowhere\n"},  // kept for its host
+    CLICK(T_NAMED, "file tab 1", 300),
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_MARKDOWN, 0, 0, ""},
+    {OP_CHECK, CHK_FILETOP, 203, 0, 0, ""},
+    CLICK(T_NAMED, "file tab 2", 300),
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEMODE, FMODE_TEXT, 0, 0, ""},
+    {OP_CHECK, CHK_FILETOP, 203, 0, 0, ""},
+    CLICK(T_NAMED, "file tab 3", 300),
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEROWS, 100, 1, 0, "hbar"},
+    {OP_CHECK, CHK_FILEBAND, 1, 0, 0, "150-150"},
+    {OP_OPENFILE, 0, 0, 0, 300, "files/wide.txt:150"},  // new tabs unwrapped
+    {OP_WAIT, W_FILEREADY, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_FILEROWS, 100, 1, 0, "hbar"},
+    {OP_SHOT, 0, 0, 0, 300, "compose-files"},
     {OP_MOVE, T_EMPTY, 0, 0, 1000, ""},
     CLICK(T_SESSTITLE, "Session A", 300),
     {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Kept across a restart"},
+    {OP_CHECK, CHK_RECENTROWS, 0, 0, 0, ""},  // the first run's /model pick
     CLICK(T_SESSTITLE, "Session B", 300),
     {OP_WAIT, W_OPENED, 0, 0, 10000, ""},
     {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Draft for B"},
@@ -19338,17 +25309,835 @@ static DriveOp compose2ops[] = {
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 // A first run with nothing configured, on a display too small for the
-// first size (--display): maximized, Help in front with Settings and
-// Hosts, which the Standard layout puts with the jobs.
+// first size (--display): maximized, Help in front with Settings, which
+// the Standard layout puts with the jobs and behind the transcript,
+// closed. The empty transcript offers to set up a model, whose button
+// opens the Add endpoint dialog over Settings, shown wide (#67).
 static DriveOp firstops[] = {
     {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
     {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
     {OP_MARK, 0, 0, 0, 1500, ""},
     FIRSTRUN(1),
     {OP_SHOT, 0, 0, 0, 300, "firstrun-reset"},
+    {OP_CHECK, CHK_NOMODAL, 0, 0, 0, ""},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "setup model"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 700, ""},
+    {OP_CHECK, CHK_MODAL, 0, 0, 0, ""},
+    {OP_CHECK, CHK_PANEWIDE, 0, 0, 0, "Settings"},  // beside the transcript, or floating
+    {OP_SHOT, 0, 0, 0, 300, "firstrun-setup"},
     {OP_SUMMARY, 0, 0, 0, 0, ""},
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
+// Accessibility (--a11y): the tree an assistive tool sees, with a
+// session's prompt focused.
+static DriveOp a11yops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MARKSESS, 0, 0, 0, 0, ""},
+    LAYOUT("Standard"),  // first run's Help docked, off the prompt
+    CLICK(T_PROMPT, "", 300),
+#ifdef __APPLE__
+    // A tool's first question starts the tree: a bare root at once (unless
+    // --a11y-lint had it on), the tree from the next frame, AppKit told
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_A11Y, 0, 0, 0, 500, "ns start"},
+    {OP_A11Y, 0, 0, 0, 0, "ns started"},
+#endif
+    {OP_A11Y, 0, 0, 0, 500, "on"},
+    {OP_A11Y, 0, 0, 0, 0, "dump"},
+    {OP_A11Y, 0, 0, 0, 0, "has menubar"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Session"},
+    {OP_A11Y, 0, 0, 0, 0, "has group Transcript"},
+    {OP_A11Y, 0, 0, 0, 0, "has button Send"},
+    {OP_A11Y, 0, 0, 0, 0, "help button Send"},
+    // The sidebar's sessions, a list of their own, as Voice Access
+    // numbers a list's items only in one
+    {OP_A11Y, 0, 0, 0, 0, "has group Session list"},
+#ifdef _WIN32
+    // UI Automation's: the root as WM_GETOBJECT gives it to a client,
+    // and the tree under it through the providers' own methods, named,
+    // with control types and patterns, at its place on the screen
+    {OP_A11Y, 0, 0, 0, 300, "uia start"},
+    {OP_A11Y, 0, 0, 0, 0, "uia has Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia focus Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia hit Edit Prompt"},
+    // The prompt's text through the Value pattern, which Voice Access
+    // needs to see the field at all: set, then read back
+    {OP_A11Y, 0, 0, 0, 0, "uia can Value,!Invoke Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 300, "uia setvalue voice Edit Prompt"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "voice"},
+    {OP_A11Y, 0, 0, 0, 0, "uia value voice Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "logged SetValue \"voice\" -> ok"},
+    {OP_A11Y, 0, 0, 0, 300, "uia setvalue - Edit Prompt"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "uia can !Value Button Send"},
+    // and through the Text pattern, which Voice Access asks a field for
+    // before it gives it a number: its text, by units, and a selection
+    // made through it, which ImGui takes
+    {OP_TEXT, 0, 0, 0, 300, "one two three"},
+    {OP_A11Y, 0, 0, 0, 0, "uia can Text,Text2 Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia can !Text Button Send"},
+    {OP_A11Y, 0, 0, 0, 0, "uia textis one_two_three Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia textunit w,1,two_ Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia textunit w,2,three Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia textunit c,4,t Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia textunit l,0,one_two_three Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia textunit d,0,one_two_three Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 300, "uia textsel 4,7 Edit Prompt"},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "two"},
+    {OP_A11Y, 0, 0, 0, 0, "uia selis 4,7 Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "logged Select 4,7 -> ok"},
+    {OP_A11Y, 0, 0, 0, 300, "uia setvalue - Edit Prompt"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "uia has Button Send"},
+    {OP_A11Y, 0, 0, 0, 0, "uia can Invoke,!Toggle,!ExpandCollapse Button Send"},
+    {OP_A11Y, 0, 0, 0, 0, "uia hit Button Send"},
+    {OP_A11Y, 0, 0, 0, 0, "uia has Group Transcript"},
+    {OP_A11Y, 0, 0, 0, 0, "uia has Group Session list"},
+    {OP_A11Y, 0, 0, 0, 0, "uia parent Group ListItem (untitled)"},
+    {OP_A11Y, 0, 0, 0, 0, "uia parent MenuBar MenuItem Help"},
+    // Dictation's "new line": an Enter just after its commit is a new
+    // line, not a send
+    {OP_TEXT, 0, 0, 0, 300, "spoken"},
+    {OP_A11Y, 0, 0, 0, 300, "uia newline"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "spoken\n"},
+    {OP_A11Y, 0, 0, 0, 0, "logged Enter just after a commit: a new line, not sent"},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // And as Voice Access's comes with the TSF store: a root ask, no commit
+    {OP_TEXT, 0, 0, 0, 300, "spoken"},
+    {OP_A11Y, 0, 0, 0, 300, "uia newlineuia"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "spoken\n"},
+    {OP_A11Y, 0, 0, 0, 0, "logged Enter just after a UI Automation ask: a new line, not sent"},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // Reconversion, through which an input method edits text already
+    // there ("delete that"): the text with its selection offered, a part
+    // of it settled on and selected, and an empty commit that deletes it
+    {OP_TEXT, 0, 0, 0, 300, "delete me now"},
+    {OP_A11Y, 0, 0, 0, 300, "uia textsel 7,10 Edit Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "uia reconvert 7,10"},
+    {OP_A11Y, 0, 0, 0, 300, "uia confirm 0,7"},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "delete "},
+    {OP_A11Y, 0, 0, 0, 300, "uia emptycommit"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "me now"},
+    {OP_A11Y, 0, 0, 0, 0, "logged IME empty commit 0,7 -> deleted, reconverted"},
+    {OP_A11Y, 0, 0, 0, 300, "uia emptycommit"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "me now"},
+    {OP_A11Y, 0, 0, 0, 0, "logged IME empty commit -> nothing selected"},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // The TSF store, as Voice Access edits through it, the checklist a
+    // text service: typing told to TSF, the text and selection read
+    // through it, a word selected and deleted ("delete that"), text put
+    // in by a composition, and where text is
+    {OP_A11Y, 0, 0, 0, 0, "uia tsf"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfedits"},
+    {OP_TEXT, 0, 0, 0, 300, "delete me now"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfedits"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfread delete me now"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfselis 13,13"},
+    {OP_A11Y, 0, 0, 0, 300, "uia tsfsel 7,10"},
+    {OP_CHECK, CHK_PROMPTSEL, 0, 0, 0, "me "},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfselis 7,10"},
+    {OP_A11Y, 0, 0, 0, 300, "uia tsfset 7,10"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "delete now"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfselis 7,7"},
+    {OP_A11Y, 0, 0, 0, 0, "logged TSF edit 7,10 \"\" -> ok"},
+    {OP_A11Y, 0, 0, 0, 300, "uia tsfcompose 7,7 right "},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "delete right now"},
+    {OP_A11Y, 0, 0, 0, 0, "logged TSF composition ends"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfread delete right now"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfext 0,6"},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfext 6,6"},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "uia tsfread "},
+    // Send, invoked through its provider: the press reaches the app
+    {OP_TEXT, 0, 0, 0, 300, "UIA"},
+    {OP_A11Y, 0, 0, 0, 500, "uia press Button Send"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    // A menu of the bar, opened by a client's Invoke: its items under it,
+    // where they are drawn, and one does what it says (Select all, now
+    // that there are messages to select)
+    {OP_A11Y, 0, 0, 0, 300, "uia press MenuItem Edit"},
+    {OP_A11Y, 0, 0, 0, 0, "uia parent Menu MenuItem Select all"},
+    {OP_A11Y, 0, 0, 0, 0, "uia hit MenuItem Select all"},
+    {OP_A11Y, 0, 0, 0, 300, "uia press MenuItem Select all"},
+    {OP_CHECK, CHK_SELECTED, 0, 0, 0, ""},
+    // which let go of the prompt: a click lets go of the selection, and
+    // the prompt takes the keyboard again
+    CLICK(T_TRANSCRIPT, "", 300),
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    // From another process, through UI Automation, as Voice Access asks:
+    // gui.py runs tests/uiaprobe.ps1 once this is ready, which finds the
+    // prompt focused and invokes Send, or says why it can't
+    {OP_TEXT, 0, 0, 0, 300, "pressed from another process"},
+    {OP_TOUCH, 0, 0, 0, 0, "uiaprobe-ready"},
+    {OP_WAIT, W_FILE, 0, 0, 120000, "uiaprobe-done"},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},  // Send is Steer while the turn runs
+    {OP_A11Y, 0, 0, 0, 0, "has button Send"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    // A new session for what follows, whose rows are named for the
+    // first prompt sent below, not for these
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_MARKSESS, 0, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+#endif
+    {OP_A11Y, 0, 0, 0, 0, "focus textarea Prompt"},
+    // What is typed is the field's value, each frame
+    {OP_TEXT, 0, 0, 0, 300, "hello there"},
+    {OP_A11Y, 0, 0, 0, 0, "value hello there"},
+
+    // A tool's edit: a newline, which doesn't send
+    {OP_A11Y, 0, 0, 0, 300, "edit 11 11 \nsecond"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello there\nsecond"},
+    {OP_A11Y, 0, 0, 0, 0, "value hello there\nsecond"},
+    {OP_A11Y, 0, 0, 0, 0, "queued 0"},
+    // Each edit undoes as one
+    {OP_A11Y, 0, 0, 0, 300, "edit 0 5 HELLO"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "HELLO there\nsecond"},
+    RCLICK(500),
+    PICK(T_CMUNDO),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello there\nsecond"},
+    RCLICK(500),
+    PICK(T_CMUNDO),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello there"},
+    {OP_A11Y, 0, 0, 0, 0, "text hello there"},
+
+    // A key typed before the edit lands changes what it replaces: it is
+    // refused, and the text is ImGui's again
+    SELALL,
+    {OP_TEXT, 0, 0, 0, 300, "abcdef"},
+    {OP_A11Y, 0, 0, 0, 0, "edit 0 6 XYZ"},
+    {OP_A11Y, 0, 0, 0, 0, "text XYZ"},
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "abcde"},
+    {OP_A11Y, 0, 0, 0, 0, "queued 0"},
+    {OP_A11Y, 0, 0, 0, 0, "text abcde"},
+
+    // Not focused, no edits; focused by the tool, its caret kept, then
+    // edited, and the draft kept
+    CLICK(T_TRANSCRIPT, "", 300),
+    {OP_A11Y, 0, 0, 0, 0, "noedit 0 0 x"},
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "pending 0"},
+    {OP_A11Y, 0, 0, 0, 0, "focus textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 300, "edit 5 5 !"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "abcde!"},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_WAIT, W_DRAFTS, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_DRAFTFILE, 0, 0, 0, "abcde!"},
+
+    // Send, pressed by the tool
+    {OP_A11Y, 0, 0, 0, 500, "press button Send"},
+    {OP_A11Y, 0, 0, 0, 0, "pending 0"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+
+    // A tool's call comes while the loop waits, which may be long after
+    // it last read the clock: nothing drawn, no caret blinking with a
+    // selection up. Its edit and press are as old as the call, not
+    // dropped as stale by the frame after (the M1 trial lost three of
+    // Voice Control's inserts and its "View" presses so).
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 300, "edit 0 0 Delete"},
+    {OP_A11Y, 0, 0, 0, 300, "select 0 6"},
+    {OP_A11Y, 0, 0, 0, 300, "late 6000 edit 0 6 Write a hello world program"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Write a hello world program"},
+    // One that does wait too long for a frame is dropped, as the shadow
+    // is, and the log says so: it showed when made
+    {OP_A11Y, 0, 0, 0, 300, "aged 6000 edit 0 0 Lost"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "Write a hello world program"},
+    {OP_A11Y, 0, 0, 0, 0, "text Write a hello world program"},
+    {OP_A11Y, 0, 0, 0, 0, "logged queued edits dropped: 1 waited too long"},
+    {OP_A11Y, 0, 0, 0, 300, "late 6000 press menuitem View"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Go to..."},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Back"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Forward"},
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+
+#ifdef __APPLE__
+    // Dictation's calls, through AppKit's NSTextInputClient, each logged
+    // and answered from the text model (a11y_macos.cpp), not from a key:
+    // the text goes through the edit queue, window key or not
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_NSTEXT, 0, 1, 0, 100, "dictat"},
+    {OP_NSTEXT, 0, 3, 0, 100, ""},
+    {OP_A11Y, 0, 0, 0, 0, "logged hasMarkedText -> YES"},
+    {OP_A11Y, 0, 0, 0, 0, "logged markedRange -> {0,6}"},
+    {OP_A11Y, 0, 0, 0, 0, "logged selectedRange -> {6,0}"},
+    {OP_NSTEXT, 0, 0, 0, 100, "dictated"},
+    {OP_A11Y, 0, 0, 0, 0, "logged hasMarkedText -> YES"},  // SDL's, inside
+    {OP_A11Y, 0, 0, 0, 0, "logged unmarkText"},
+    {OP_NSTEXT, 0, 1, 0, 100, "\xc3\xa9t\xc3\xa9 \xf0\x9f\x8e\x99"},
+    {OP_A11Y, 0, 0, 0, 0, "logged \"\xc3\xa9t\xc3\xa9 \xf0\x9f\x8e\x99\"#6 {6,0}"},
+    {OP_NSTEXT, 0, 2, 0, 100, ""},  // unmarkText commits it
+    {OP_NSTEXT, 0, 3, 0, 300, ""},
+    {OP_A11Y, 0, 0, 0, 0, "logged hasMarkedText -> NO"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "dictated\xc3\xa9t\xc3\xa9 \xf0\x9f\x8e\x99"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 14,0"},
+
+    // A correction as Dictation sends it: marked text over a replacement
+    // range, which stays until the final text over the marked text's
+    // range replaces it
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none hello wrld"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello wrld"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti mark 3,0 6,4 wor"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti marked 6,3"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sel 9,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 1"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti sub 0,99 0,9 hello wor"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello wrld"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti insert 6,3 world"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti marked none"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello world"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 11,0"},
+    // Voice Control's insertText over the selection, its call late in
+    // the loop's wait (as "late 6000 edit" above)
+    {OP_A11Y, 0, 0, 0, 300, "select 6 11"},
+    {OP_A11Y, 0, 0, 0, 300, "late 6000 ns ti insert none earth"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello earth"},
+    {OP_A11Y, 0, 0, 0, 300, "select 6 11"},
+    {OP_A11Y, 0, 0, 0, 300, "aged 6000 ns ti insert none planet"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello earth"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXValue hello earth"},
+    {OP_A11Y, 0, 0, 0, 0, "logged queued edits dropped: 1 waited too long"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert 6,5 world"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello world"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 11,0"},
+    // Voice Control's end to words it took for a command: its marked
+    // text emptied, then SDL's own unmarkText; none of it is kept, as in
+    // NSTextView (the M1 trial, at 269.118 and 326.928)
+    {OP_A11Y, 0, 0, 0, 300, "ns ti mark 10,0 none  Hugo from"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti marked 11,10"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti mark 0,0 none "},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello world"},
+
+    // A newline from no key is one, not a send; so is insertNewline:
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none \n"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello world\n"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti cmd insertNewline:"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello world\n\n"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti cmd deleteBackward:"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti cmd deleteBackward:"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "hello world"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti cmd moveWordLeft:"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sel 6,0"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti cmd deleteWordBackward:"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "world"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 0,0"},
+
+    // A replacement in the middle, past an emoji: ranges in UTF-16
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 300, "ns ti ainsert none \xf0\x9f\x98\x80 one two three"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert 7,3 2"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "\xf0\x9f\x98\x80 one 2 three"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 8,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sel 8,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sub 7,1 7,1 2"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sub 1,3 0,4 \xf0\x9f\x98\x80 o"},  // half a pair: all of it
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sub 99,1 nil"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti round 3"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti round 0"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert 99,1 !"},  // a range not in it: at the caret
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "\xf0\x9f\x98\x80 one 2! three"},
+
+    // A key's calls, as inside its key down's dispatch: its commands are
+    // SDL's (the key itself goes out after), as is its plain text, which
+    // SDL drops here (the window isn't key); a replacement range, or an
+    // edit still queued, puts its text through the queue, in order
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none cafe"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti key insert 3,1 \xc3\xa9"},  // press-and-hold
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "caf\xc3\xa9"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti key cmd insertNewline:"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "caf\xc3\xa9"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none a ; key insert none b"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "caf\xc3\xa9" "ab"},
+    // A key during Dictation's composition commits it ahead of the key.
+    // An edit still queued (w) puts it through the queue: through SDL it
+    // would land only while the window is key, which a run can't control
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none w ; mark 1,0 none x ; has 1 ; key cmd moveLeft:"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_A11Y, 0, 0, 0, 0, "logged a key commits Dictation's marked text"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none c ; mark 1,0 none y ; key insert none d"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "caf\xc3\xa9" "abwxcyd"},
+
+    // A trace replayed: tests/a11y_dictation.trace, made by hand in the
+    // format of PROSPERO_AXTRACE's, as a user's will be
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 500, "ns replay dictation.trace"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "a quick brown fox\nleapsjumps"},
+
+    // Ranges out of reach, from Dictation and Voice Control alike (an
+    // NSRange's are unsigned: -1 is past I64MAX, NSNotFound is I64MAX):
+    // refused, or cut to the text, never ranged past it
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none hello"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sub none nil"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sub -1,2 nil"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti sub 3,-1 3,2 lo"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti mark 99,99 -1,3 xy"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti marked 5,2"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti unmark"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "helloxy"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti insert 9223372036854775807,3 !"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert 2,-1 ?"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "helloxy!?"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStringForRange -1,2 "},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStringForRange 2,-1 "},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStringForRange 9223372036854775807,0 "},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXAttributedStringForRange 9,0 "},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXRangeForLine -1 0,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXLineForIndex -5 0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXRangeForIndex -3 0,1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStyleRangeForIndex -1 0,9"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tset AXSelectedTextRange -1,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tset AXSelectedTextRanges 9223372036854775807,0"},
+    {OP_A11Y, 0, 0, 0, 300, "ns tset AXSelectedTextRange 4,-1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 9,0"},
+    {OP_A11Y, 0, 0, 0, 0, "logged AXSelectedTextRange= {-1,0} -> NO"},
+
+    // Text put in the box from outside, a draft reloaded, over Dictation's
+    // composition: that is dropped, and the input method told; over an
+    // edit queued and not yet taken, of as many bytes: that is dropped too
+    {OP_A11Y, 0, 0, 0, 300, "ns ti mark 9,0 none spoken"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 1"},
+    {OP_A11Y, 0, 0, 0, 0, "marked spoken"},
+    {OP_A11Y, 0, 0, 0, 300, "put reloaded"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "reloaded"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_A11Y, 0, 0, 0, 0, "marked "},
+    {OP_A11Y, 0, 0, 0, 0, "logged the composition is dropped"},
+    {OP_A11Y, 0, 0, 0, 0, "edit 8 8 X"},
+    {OP_A11Y, 0, 0, 0, 300, "put RELOADED"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "RELOADED"},
+    {OP_A11Y, 0, 0, 0, 0, "queued 0"},
+    {OP_A11Y, 0, 0, 0, 0, "text RELOADED"},
+    // An edit before the frame that shows a put is made against the put
+    {OP_A11Y, 0, 0, 0, 0, "put abcd"},
+    {OP_A11Y, 0, 0, 0, 300, "edit 4 4 Q"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "abcdQ"},
+    {OP_A11Y, 0, 0, 0, 0, "text abcdQ"},
+    // Send over a composition: what was typed goes, the composition not
+    {OP_A11Y, 0, 0, 0, 300, "ns ti mark 8,0 none more"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 1"},
+    {OP_A11Y, 0, 0, 0, 500, "press button Send"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_A11Y, 0, 0, 0, 0, "marked "},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    // Another session shown over one: the composition stays behind, and
+    // goes; the session it was in keeps its text without it
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti insert none kept"},
+    {OP_A11Y, 0, 0, 0, 300, "ns ti mark 4,0 none away"},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 1"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_A11Y, 0, 0, 0, 300, "marked "},
+    {OP_A11Y, 0, 0, 0, 0, "ns ti has 0"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 600, "press listitem abcde!"},
+    {OP_A11Y, 0, 0, 0, 0, "is selected listitem abcde!"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "kept"},
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "marked "},
+
+    // Text input as it was, if Dictation's calls started it
+    {OP_NSTEXT, 0, 4, 0, 100, ""},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+
+    // Voice Control's, through NSAccessibility: logged by the methods
+    // added to SDL's classes, and answered by AppKit's as before
+    {OP_NSTEXT, 0, 5, 0, 100, ""},
+
+    // The tree as AppKit gives it to a tool in this process: under the
+    // window, named, with roles and actions, at its place on the screen
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns focus AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXRole AXTextArea AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXFocused 1 AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns can AXShowMenu,!AXPress AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXButton Send"},
+    {OP_A11Y, 0, 0, 0, 0, "ns can AXPress,!AXShowMenu AXButton Send"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXEnabled 1 AXButton Send"},
+    {OP_A11Y, 0, 0, 0, 0, "ns hit AXButton Send"},
+    {OP_A11Y, 0, 0, 0, 0, "ns hit AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXGroup Transcript"},
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXMenuBar "},
+    // A menu of the bar, opened by a tool's press, as Voice Control's
+    // "Click Help" in the M1 trial (331.340). AppKit is told it opened:
+    // a tool looks in an AXMenu only then, as AppKit keeps its own menus
+    // in the tree while closed, so Voice Control never asked the trial's
+    // for its items. It hangs from its menu bar item, as AppKit's, its
+    // items show where they are drawn, and its first has the focus,
+    // which the window gives though no field is active (the trial's
+    // answered itself from then on).
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXMenuBarItem Help"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXSelected 0 AXMenuBarItem Help"},
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_A11Y, 0, 0, 0, 300, "ns press AXMenuBarItem Help"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXMenuOpened 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns parent AXMenuBarItem AXMenu Help"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXSelected 1 AXMenuBarItem Help"},
+    {OP_A11Y, 0, 0, 0, 0, "ns parent AXMenu AXMenuItem About Prospero"},
+    {OP_A11Y, 0, 0, 0, 0, "ns can AXPress AXMenuItem About Prospero"},
+    {OP_A11Y, 0, 0, 0, 0, "ns hit AXMenuItem About Prospero"},
+    {OP_A11Y, 0, 0, 0, 0, "ns focus AXMenuItem Help"},
+    {OP_A11Y, 0, 0, 0, 0, "logged Window accessibilityFocusedUIElement -> <ProsperoAxElement"},
+    // Then "Click View", as the trial's next: Help's closes and View's
+    // opens, each its own element, though ImGui draws both in one window
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_A11Y, 0, 0, 0, 300, "ns press AXMenuBarItem View"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXMenuClosed 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXMenuOpened 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXUIElementDestroyed"},
+    {OP_A11Y, 0, 0, 0, 0, "ns parent AXMenuBarItem AXMenu View"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXSelected 0 AXMenuBarItem Help"},
+    {OP_A11Y, 0, 0, 0, 0, "logged told AXMenuOpened \"View\""},
+    // Edit's, and an item of it pressed by name: it does what it says,
+    // and the menu closes
+    {OP_A11Y, 0, 0, 0, 300, "ns press AXMenuBarItem Edit"},
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_A11Y, 0, 0, 0, 300, "ns press AXMenuItem Select all"},
+    {OP_CHECK, CHK_SELECTED, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXMenuClosed 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXSelected 0 AXMenuBarItem Edit"},
+    CLICK(T_TRANSCRIPT, "", 300),
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns focus AXTextArea Prompt"},
+    // While the window isn't the user's, nothing has the focus
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_FOCUS, 0, 2, 0, 300, ""},
+    {OP_A11Y, 0, 0, 0, 0, "ns nofocus"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXFocused 0 AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXFocusedUIElementChanged 0"},
+    {OP_FOCUS, 0, 1, 0, 300, ""},
+    {OP_A11Y, 0, 0, 0, 0, "ns focus AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXFocused 1 AXTextArea Prompt"},
+    // A live resize draws from its nested loop, each frame a new layout:
+    // told at most every 250 ms, and what is held told after. Its frames
+    // come paced from one injection, as SDL's timer sends the exposes it
+    // draws from, with no frame of the main loop between them.
+    {OP_A11Y, 0, 0, 0, 0, "ns resizing 1"},
+    {OP_MODALSIZE, 0, 24, 0, 500, ""},  // the next step not inside it
+    {OP_A11Y, 0, 0, 0, 600, "ns resizing 0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns throttled"},
+    {OP_A11Y, 0, 0, 0, 0, "ns owed 0"},
+    // What changes is told, of elements a tool has
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_TEXT, 0, 0, 0, 300, "AppKit"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXValue AppKit AXTextArea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXValueChanged"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXSelectedTextChanged"},
+    // Send, pressed through AppKit: the press reaches the app
+    {OP_A11Y, 0, 0, 0, 500, "ns press AXButton Send"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+    {OP_A11Y, 0, 0, 0, 0, "logged AXPress button \"Send\" -> YES"},
+    {OP_A11Y, 0, 0, 0, 0, "logged asked role "},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+
+    // From another process, through the Accessibility API, as Voice
+    // Control asks: gui.py runs tests/axapp.py once this is ready, which
+    // finds the prompt focused and presses Send, or says why it can't
+    {OP_TEXT, 0, 0, 0, 300, "pressed from another process"},
+    {OP_TOUCH, 0, 0, 0, 0, "axapp-ready"},
+    {OP_WAIT, W_FILE, 0, 0, 120000, "axapp-done"},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+    // Its last press, Edit's Select all, left the transcript selected
+    // and the prompt let go: a click lets go of the one
+    CLICK(T_TRANSCRIPT, "", 300),
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    SELALL,  // what is left if it couldn't
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+
+    // The prompt as a text area, through AppKit as Voice Control asks:
+    // ranges in UTF-16 units, the emoji two, each CJK character one
+    {OP_TEXT, 0, 0, 0, 300, "a\xf0\x9f\x98\x80 \xe6\x97\xa5\xe6\x9c\xac tail"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXNumberOfCharacters 11"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 11,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXInsertionPointLineNumber 0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXVisibleCharacterRange 0,11"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tsettable AXValue,AXSelectedText,AXSelectedTextRange"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStringForRange 1,2 \xf0\x9f\x98\x80"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStringForRange 4,2 \xe6\x97\xa5\xe6\x9c\xac"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXAttributedStringForRange 7,4 tail"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStringForRange 10,5 "},  // not all in it
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXRangeForIndex 2 1,2"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXRangeForIndex 99 11,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXLineForIndex 9 0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXRangeForLine 0 0,11"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXStyleRangeForIndex 3 0,11"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tround 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tround 4"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tround 8"},
+    // Selected, then replaced: read back at once (the shadow), and after
+    // a frame, ImGui's; a range past the text refused
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tset AXSelectedTextRange 7,4"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedText tail"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tset AXSelectedTextRange 9,9"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 7,4"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tset AXSelectedText TAIL!"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXValue a\xf0\x9f\x98\x80 \xe6\x97\xa5\xe6\x9c\xac TAIL!"},
+    {OP_A11Y, 0, 0, 0, 300, "ns tget AXSelectedTextRange 12,0"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "a\xf0\x9f\x98\x80 \xe6\x97\xa5\xe6\x9c\xac TAIL!"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXValue a\xf0\x9f\x98\x80 \xe6\x97\xa5\xe6\x9c\xac TAIL!"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRange 12,0"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXValueChanged"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXSelectedTextChanged"},
+    {OP_A11Y, 0, 0, 0, 0, "ns seltype 0"},  // an edit: read it again
+    {OP_A11Y, 0, 0, 0, 0, "logged AXSelectedTextRange= {7,4} -> YES"},
+    {OP_A11Y, 0, 0, 0, 0, "logged AXSelectedTextRange= {9,9} -> NO"},
+    {OP_A11Y, 0, 0, 0, 0, "logged AXSelectedText= \"TAIL!\"#5 -> YES"},
+    {OP_A11Y, 0, 0, 0, 0, "logged AXStringForRange {1,2} -> \"\xf0\x9f\x98\x80\"#2"},
+    {OP_A11Y, 0, 0, 0, 0, "logged AXBoundsForRange {4,1} -> {"},
+    // Undone in one
+    CMDKEY(GKEY_Z, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "a\xf0\x9f\x98\x80 \xe6\x97\xa5\xe6\x9c\xac tail"},
+    // The whole value replaced, a newline in it, and the draft kept
+    {OP_A11Y, 0, 0, 0, 0, "ns tset AXValue all of it\nreplaced"},
+    {OP_A11Y, 0, 0, 0, 300, "ns tget AXValue all of it\nreplaced"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "all of it\nreplaced"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXInsertionPointLineNumber 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXLineForIndex 12 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tparam AXRangeForLine 1 10,8"},
+    {OP_MOVE, T_EMPTY, 0, 0, 1500, ""},
+    {OP_WAIT, W_DRAFTS, 0, 0, 5000, ""},
+    {OP_CHECK, CHK_DRAFTFILE, 0, 0, 0, "all of it\nreplaced"},
+    CMDKEY(GKEY_Z, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "a\xf0\x9f\x98\x80 \xe6\x97\xa5\xe6\x9c\xac tail"},
+    // A selection moved alone is told as a move
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+    {OP_A11Y, 0, 0, 0, 300, "ns tset AXSelectedTextRanges 1,2"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedTextRanges 1,2"},
+    {OP_A11Y, 0, 0, 0, 0, "ns tget AXSelectedText \xf0\x9f\x98\x80"},
+    {OP_A11Y, 0, 0, 0, 0, "ns seltype 2"},
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+#endif
+
+    // Where the caret is, in the text model and to the IME
+    {OP_TEXT, 0, 0, 0, 300, "say "},
+    {OP_A11Y, 0, 0, 0, 0, "caret"},
+#ifndef _WIN32  // Windows' input methods draw their own
+    // An input method's composition: over the prompt, not in it, marked
+    // text to a tool, and the IME at its clause; keys that leak through
+    // while it lasts don't send; committed, it is typed text
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+#endif
+    {OP_EDITING, 0, 2, 2, 300, "にほんご"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "say "},
+    {OP_A11Y, 0, 0, 0, 0, "marked にほんご"},
+    {OP_A11Y, 0, 0, 0, 0, "doc say にほんご"},
+    {OP_A11Y, 0, 0, 0, 0, "ime"},
+#ifdef __APPLE__
+    // To a tool, the document changed: an edit, though the text didn't;
+    // the IME at another clause of the same text, a move
+    {OP_A11Y, 0, 0, 0, 0, "ns seltype 0"},
+    {OP_EDITING, 0, 0, 2, 300, "にほんご"},
+    {OP_A11Y, 0, 0, 0, 0, "ns seltype 2"},
+    {OP_EDITING, 0, 2, 2, 300, "にほんご"},
+#endif
+    {OP_SHOT, 0, 0, 0, 300, "a11y-preedit"},
+    KEY(GKEY_ENTER, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "say "},
+    {OP_EDITING, 0, 0, 0, 0, ""},
+    {OP_TEXT, 0, 0, 0, 300, "日本語"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "say 日本語"},
+    {OP_A11Y, 0, 0, 0, 0, "marked "},
+    {OP_A11Y, 0, 0, 0, 0, "caret"},
+    // In place of a selection, it goes where the selection starts
+    {OP_A11Y, 0, 0, 0, 300, "select 0 3"},
+    {OP_EDITING, 0, 0, 2, 300, "かな"},
+    {OP_A11Y, 0, 0, 0, 0, "doc かな 日本語"},
+    {OP_A11Y, 0, 0, 0, 0, "ime"},
+    {OP_EDITING, 0, 0, 0, 300, ""},
+    {OP_A11Y, 0, 0, 0, 0, "marked "},
+    // Too long for its line, it wraps, the IME at its clause
+    {OP_EDITING, 0, 90, 2, 300, "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんあいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"},
+    {OP_A11Y, 0, 0, 0, 0, "ime"},
+    {OP_SHOT, 0, 0, 0, 300, "a11y-preedit-wrap"},
+    {OP_EDITING, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "say 日本語"},
+    // One left when the prompt loses the keyboard ends
+    {OP_EDITING, 0, -1, 0, 300, "かな"},
+    {OP_A11Y, 0, 0, 0, 0, "marked かな"},
+    CLICK(T_TRANSCRIPT, "", 300),
+    {OP_A11Y, 0, 0, 0, 300, "activate textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "marked "},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "say 日本語"},
+#endif
+    SELALL,
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
+
+    // The transcript's text, a group named for it beside the pane of
+    // that name, and its menu, asked for by the tool, on no message: its
+    // menu all it offers, made a button though it is
+    {OP_A11Y, 0, 0, 0, 0, "can menu group Transcript"},
+    {OP_A11Y, 0, 0, 0, 0, "can press button Send"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+#endif
+    {OP_A11Y, 0, 0, 0, 300, "menu group Transcript"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Copy Message"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Select All"},
+#ifdef __APPLE__
+    // Its items to AppKit, told it opened, and that they're gone, and
+    // it closed, once it does: a context menu as a menu bar's
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXMenuOpened 1"},
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXMenuItem Copy Message"},
+    {OP_A11Y, 0, 0, 0, 0, "ns has AXMenu "},
+    {OP_A11Y, 0, 0, 0, 0, "ns keep AXMenuItem Copy Message"},
+    {OP_A11Y, 0, 0, 0, 0, "ns mark"},
+#endif
+    KEY(GKEY_ESCAPE, 0, 300),
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXUIElementDestroyed"},
+    {OP_A11Y, 0, 0, 0, 0, "ns posted AXMenuClosed 1"},
+    // One a tool kept answers as nothing, and every element let go is
+    {OP_A11Y, 0, 0, 0, 0, "ns kept"},
+    {OP_A11Y, 0, 0, 0, 300, "ns alive"},
+#endif
+    // Asked for late in the loop's wait, it opens all the same
+    {OP_A11Y, 0, 0, 0, 300, "late 6000 menu group Transcript"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Copy Message"},
+    KEY(GKEY_ESCAPE, 0, 300),
+    // The prompt's, likewise
+    {OP_A11Y, 0, 0, 0, 300, "menu textarea Prompt"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Select all"},
+    KEY(GKEY_ESCAPE, 0, 300),
+    // A session's row in the sidebar, named for its title, and its menu
+    {OP_A11Y, 0, 0, 0, 300, "menu listitem abcde!"},
+    {OP_A11Y, 0, 0, 0, 0, "has menuitem Copy session ID"},
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 0, "has treeitem This computer"},
+    {OP_A11Y, 0, 0, 0, 0, "is selected listitem abcde!"},
+    {OP_A11Y, 0, 0, 0, 0, "has button New session on This computer"},
+    // Its renaming dialog's field, named for what it holds
+    {OP_A11Y, 0, 0, 0, 300, "menu listitem abcde!"},
+    {OP_A11Y, 0, 0, 0, 0, "press menuitem Rename..."},
+    {OP_WAIT, W_NAMEDSTILL, 0, 0, 5000, "name field"},  // slow frames: a fixed wait missed it
+    {OP_A11Y, 0, 0, 0, 0, "has textfield Session name"},
+    KEY(GKEY_ESCAPE, 0, 300),
+
+    // The agent's questions: radios for one choice, checkboxes for many,
+    // named with each question's header, checked as picked
+    {OP_PROMPT, 0, 0, 0, 100, "Ask me questions."},
+    {OP_WAIT, W_ASK, 0, 0, 10000, ""},
+    {OP_A11Y, 0, 0, 0, 500, "is checked radio Database: PostgreSQL"},
+    {OP_A11Y, 0, 0, 0, 0, "is !checked radio Database: SQLite"},
+    {OP_A11Y, 0, 0, 0, 0, "is checked checkbox Features: Auth"},
+    {OP_A11Y, 0, 0, 0, 0, "is !checked checkbox Features: Other"},
+    {OP_A11Y, 0, 0, 0, 0, "can toggle checkbox Features: Export"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXValue 0 AXRadioButton Database: SQLite"},
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXValue 1 AXCheckBox Features: Auth"},
+#endif
+    {OP_A11Y, 0, 0, 0, 300, "press radio Database: SQLite"},
+    {OP_A11Y, 0, 0, 0, 0, "is checked radio Database: SQLite"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXValue 1 AXRadioButton Database: SQLite"},
+#endif
+    {OP_A11Y, 0, 0, 0, 0, "is !checked radio Database: PostgreSQL"},
+    {OP_A11Y, 0, 0, 0, 300, "press checkbox Features: Export"},
+    {OP_A11Y, 0, 0, 0, 0, "is checked checkbox Features: Export"},
+    {OP_A11Y, 0, 0, 0, 300, "press button Submit answers"},
+    {OP_WAIT, W_IDLE, 0, 0, 10000, ""},
+
+    // While a turn runs, Send steers it
+    {OP_PROMPT, 0, 0, 0, 100, "Steer me: run a slow command, then answer."},
+    {OP_WAIT, W_TOOL, 0, 0, 10000, ""},
+    {OP_A11Y, 0, 0, 0, 0, "has button Steer"},
+    {OP_WAIT, W_IDLE, 0, 0, 20000, ""},
+    {OP_A11Y, 0, 0, 0, 300, "has button Send"},
+    // A tool row's header folds it, named for the tool and what it ran
+    {OP_A11Y, 0, 0, 0, 0, "is expanded treeitem shell: sleep 3"},
+#ifdef __APPLE__
+    // To AppKit, a disclosure triangle, pressed there
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXValue 1 AXDisclosureTriangle shell: sleep 3"},
+    {OP_A11Y, 0, 0, 0, 300, "ns press AXDisclosureTriangle shell: sleep 3"},
+#else
+    {OP_A11Y, 0, 0, 0, 300, "press treeitem shell: sleep 3"},
+#endif
+    {OP_A11Y, 0, 0, 0, 0, "is !expanded treeitem shell: sleep 3"},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns attr AXExpanded 0 AXDisclosureTriangle shell: sleep 3"},
+#endif
+
+    // A combo, Settings' pages while it is narrow: pressed, it opens on
+    // its choices, the page shown selected
+    SHOWPANE("Settings"),
+    // With the jobs, as Settings was docked before #67, so it shows
+    // beside the transcript, not as a tab over it
+    {OP_DOCKWITH, 0, 0, 0, 700, "Settings,Jobs"},
+    {OP_WAIT, W_CONFIG, 0, 0, 5000, ""},
+    {OP_A11Y, 0, 0, 0, 300, "is !expanded combo Page"},
+    {OP_A11Y, 0, 0, 0, 300, "press combo Page"},
+    {OP_A11Y, 0, 0, 0, 0, "is expanded combo Page"},
+    {OP_A11Y, 0, 0, 0, 0, "is selected listitem Defaults"},
+    KEY(GKEY_ESCAPE, 0, 300),
+    {OP_A11Y, 0, 0, 0, 0, "is !expanded combo Page"},
+
+    // Then quiet: nothing pending asks for frames
+    {OP_MARK, 0, 0, 0, 11000, ""},
+    {OP_MARK, 0, 0, 0, 3000, ""},
+    {OP_CHECK, CHK_COMPOSEQUIET, 0, 0, 0, ""},
+#ifdef __APPLE__
+    {OP_A11Y, 0, 0, 0, 0, "ns alive"},
+#endif
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
+// [ui] accessibility = off (--a11y-off, after --a11y): no tree, nothing
+// installed for the OS's tools, and typing as ever
+static DriveOp a11yoffops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    CLICK(T_PROMPT, "", 300),
+    SELALL,  // keys from the desktop, if the window got them first
+    KEY(GKEY_BACKSPACE, 0, 300),
+    {OP_TEXT, 0, 0, 0, 300, "typed"},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, "typed"},
+    {OP_A11Y, 0, 0, 0, 300, "off"},
+    {OP_A11Y, 0, 0, 0, 300, "on"},  // as a tool's asking would: still off
+    {OP_A11Y, 0, 0, 0, 0, "off"},
+    {OP_SUMMARY, 0, 0, 0, 0, ""},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
 #undef KEY
 #undef CLICK
 #undef RCLICK
@@ -19398,6 +26187,53 @@ static DriveOp m3streamops[] = {
     {OP_QUIT, 0, 0, 0, 0, ""},
 };
 
+// Memory over a long run (#124), PROSPERO_MEMLOG to record it: each
+// round a session reads big files, another answers at length thrice and
+// compacts, a file opens in Files, every session so far is shown and
+// scrolled in turn, and the window resizes. Then a minute idle.
+static DriveOp memsoakops[] = {
+    {OP_WAIT, W_ENGINE, 0, 0, 10000, ""},
+    {OP_WAIT, W_CONFIG, 0, 0, 10000, ""},
+    // A round
+    {OP_NEWSESSION, 0, 0, 0, 0, "prune"},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Read the big files."},
+    {OP_WAIT, W_SAID, 0, 0, 60000, "Pruned and done."},
+    {OP_OPENFILE, 0, 0, 0, 1000, "big-f3.txt"},
+    {OP_NEWSESSION, 0, 0, 0, 0, ""},
+    {OP_WAIT, W_SESSION, 0, 0, 10000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Answer at length."},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Answer at length."},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_PROMPT, 0, 0, 0, 0, "Answer at length."},
+    {OP_WAIT, W_IDLE, 0, 0, 60000, ""},
+    {OP_MOVE, T_PROMPT, 0, 0, 100, ""},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_TEXT, 0, 0, 0, 300, "/compact"},
+    {OP_KEYDOWN, 0, GKEY_ENTER, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_ENTER, 0, 100, ""},
+    {OP_WAIT, W_COMPACTED, 0, 0, 60000, ""},
+    // The sessions so far, three shown and scrolled
+    {OP_MOVE, T_TRANSCRIPT, 0, 0, 100, ""},
+    {OP_NEXTSESS, 0, 0, 0, 500, ""},
+    {OP_WHEEL, 0, 0, 20, 200, ""},
+    {OP_WHEEL, 0, 0, -20, 200, ""},
+    {OP_NEXTSESS, 0, 0, 0, 500, ""},
+    {OP_WHEEL, 0, 0, 20, 200, ""},
+    {OP_WHEEL, 0, 0, -20, 200, ""},
+    {OP_NEXTSESS, 0, 0, 0, 500, ""},
+    {OP_WHEEL, 0, 0, 20, 200, ""},
+    {OP_WHEEL, 0, 0, -20, 200, ""},
+    {OP_RESIZE, 0, 1100, 700, 800, ""},
+    {OP_RESIZE, 0, 0, 0, 800, ""},
+    {OP_REPEAT, 0, 32, 40, 0, ""},  // back to the round's first
+    {OP_MARK, 0, 0, 0, 60000, "idle"},
+    {OP_RATES, 0, 0, 0, 3000, "idle 60 s after the rounds"},
+    {OP_QUIT, 0, 0, 0, 0, ""},
+};
+
 static ImVec2 rectcenter(Rect r)
 {
     return v2((r.x0+r.x1)/2, (r.y0+r.y1)/2);
@@ -19432,7 +26268,60 @@ static ImGuiDockNode *rootsplit(Gui *g)
     return n && n->ChildNodes[0] ? n : 0;
 }
 
-static ImVec2 targetpos(Gui *g, i32 t)
+// The center of the item whose name (itemnamed) starts with text.
+// Where the item named text, or the first whose name begins with it, is.
+// One drawn last frame wins over one gone since (its rect left as it
+// was), then an exact name over a longer one: "connect r" is not the
+// stale "connect rw", nor the Hosts pane's after it was hidden.
+static ImVec2 namedpos(Gui *g, Str text)
+{
+    i32    now  = ImGui::GetFrameCount();
+    Named *best = 0;
+    i32    rank = 0;
+    for (i32 i = 0; i < g->nnamed; i++) {
+        Named *n    = &g->named[i];
+        Str    name = Str{n->name, n->len};
+        if (startswith(name, text)) {
+            i32 r = 1 + 2*(n->frame>=now-1) + (name==text);
+            if (r > rank) {
+                best = n;
+                rank = r;
+            }
+        }
+    }
+    return best ? rectcenter(best->r) : v2(-1, -1);
+}
+
+static GuiSession *drivekid(Gui *, b32);
+static Str         promptstr(Gui *);
+
+// The middle of the first character of text in the compose box, as
+// drawn by lines with no wrap or scroll, so a short draft's.
+static ImVec2 prompttextat(Gui *g, Str text)
+{
+    Str  d  = promptstr(g);
+    iz   at = find(d, text);
+    Rect r  = g->rects[RECT_PROMPT];
+    if (at<0 || !text.len || r.x1<=r.x0) {
+        return v2(-1, -1);
+    }
+    iz bol  = 0;
+    i32 row = 0;
+    for (iz i = 0; i < at; i++) {
+        if (d[i] == '\n') {
+            bol = i + 1;
+            row++;
+        }
+    }
+    ImGuiStyle &st = ImGui::GetStyle();
+    f32 fs = ImGui::GetFontSize();
+    f32 x  = ImGui::CalcTextSize(d.cdata+bol, d.cdata+at).x;
+    f32 w  = ImGui::CalcTextSize(d.cdata+at, d.cdata+at+1).x;
+    return v2(r.x0 + st.FramePadding.x + x + w/2,
+              r.y0 + st.FramePadding.y + ((f32)row + 0.5f)*fs);
+}
+
+static ImVec2 targetpos(Gui *g, Arena scratch, i32 t)
 {
     switch (t) {
     case T_PROMPTBTN:   return rectcenter(g->rects[RECT_PROMPTBTN]);
@@ -19457,12 +26346,23 @@ static ImVec2 targetpos(Gui *g, i32 t)
     case T_CLOSESTOP:   return rectcenter(g->rects[RECT_CLOSESTOP]);
     case T_CLOSECANCEL: return rectcenter(g->rects[RECT_CLOSECANCEL]);
     case T_OTHERSESS:   return rectcenter(g->rects[RECT_OTHERSESS]);
+    case T_SHOWNSESS:   return g->sess ? rectcenter(g->sess->row) : v2(-1, -1);
+    case T_KIDROW: {
+        GuiSession *k = drivekid(g, 0);
+        return k ? rectcenter(k->row) : v2(-1, -1);
+    }
     case T_THEMECOMBO:  return rectcenter(g->rects[RECT_THEMECOMBO]);
     case T_LONGFIELD:   return rectcenter(g->rects[RECT_LONGFIELD]);
     case T_TASKLINK:    return rectcenter(g->rects[RECT_TASKLINK]);
     case T_PARENTLINK:  return rectcenter(g->rects[RECT_PARENTLINK]);
     case T_MSGLINK:     return rectcenter(g->rects[RECT_MSGLINK]);
     case T_UNDO:        return rectcenter(g->rects[RECT_UNDO]);
+    case T_TOOLPATH:    return rectcenter(g->rects[RECT_TOOLPATH]);
+    case T_FILESPANE:   return rectcenter(g->rects[RECT_FILESPANE]);
+    case T_TOOLHEAD: {
+        Rect r = g->rects[RECT_TOOLPATH];
+        return r.x1>r.x0 ? v2(r.x0 - 24*g->scale, (r.y0+r.y1)/2) : v2(-1, -1);
+    }
     case T_HOLD:        return rectcenter(g->rects[RECT_HOLD]);
     case T_REWINDTURN:  return rectcenter(g->rects[RECT_REWINDTURN]);
     case T_REWINDOK:    return rectcenter(g->rects[RECT_REWINDOK]);
@@ -19488,10 +26388,16 @@ static ImVec2 targetpos(Gui *g, i32 t)
         return v2((r.x0+r.x1)/2, r.y0 + 24*g->scale);
     }
     case T_TERMTEXT:
-        return termtextat(g, g->ops[g->drivepc-1].text);
+        return termtextat(g, scratch, g->ops[g->drivepc-1].text);
+    case T_PROMPTTEXT:
+        return prompttextat(g, g->ops[g->drivepc-1].text);
     case T_TERMGRID: {
         ImRect r = g->termgrid;
         return r.Max.x>r.Min.x ? v2((r.Min.x+r.Max.x)/2, (r.Min.y+r.Max.y)/2) : v2(-1, -1);
+    }
+    case T_TERMTOP: {
+        ImRect r = g->termgrid;
+        return r.Max.x>r.Min.x ? v2((r.Min.x+r.Max.x)/2, r.Min.y) : v2(-1, -1);
     }
     case T_EMPTY: {
         Rect r = g->rects[RECT_TOOLBAR];
@@ -19511,12 +26417,18 @@ static ImVec2 targetpos(Gui *g, i32 t)
     case T_REFRESHINC:    return rectcenter(g->rects[RECT_REFRESHINC]);
     case T_THUMB:         return rectcenter(g->rects[RECT_THUMB]);
     case T_SHOTCLOSE:     return rectcenter(g->rects[RECT_SHOTCLOSE]);
+    case T_OUTCLOSE:      return rectcenter(g->rects[RECT_OUTCLOSE]);
     case T_THINKHDR:      return rectcenter(g->rects[RECT_THINKHDR]);
     case T_RAIL:          return rectcenter(g->rects[RECT_RAIL]);
     case T_USERMSG:       return rectcenter(g->rects[RECT_USERMSG]);
+    case T_FILETEXT: {
+        Int n = parseint(g->ops[g->drivepc-1].text);
+        return n.ok ? filelineat(g, (i32)n.val, 2*g->scale) : v2(-1, -1);
+    }
     case T_SIDELINK:      return rectcenter(g->rects[RECT_SIDELINK]);
     case T_CODEBLOCK:     return rectcenter(g->rects[RECT_CODEBLOCK]);
     case T_CODECOPY:      return rectcenter(g->rects[RECT_CODECOPY]);
+    case T_CODERUN:       return rectcenter(g->rects[RECT_CODERUN]);
     case T_SHELLBTN:      return rectcenter(g->rects[RECT_SHELLBTN]);
     case T_TOOLSBTN:      return rectcenter(g->rects[RECT_TOOLSBTN]);
     case T_THINKBTN:      return rectcenter(g->rects[RECT_THINKBTN]);
@@ -19530,7 +26442,7 @@ static ImVec2 targetpos(Gui *g, i32 t)
     case T_CFGFIND:       return rectcenter(g->rects[RECT_CFGFIND]);
     case T_CFGCLEAR:      return rectcenter(g->rects[RECT_CFGCLEAR]);
     case T_NOTIFY:        return rectcenter(g->rects[RECT_NOTIFY]);
-    case T_SPLITFROM:     return v2(g->splitx, targetpos(g, T_SPLITTER).y);
+    case T_SPLITFROM:     return v2(g->splitx, targetpos(g, scratch, T_SPLITTER).y);
     case T_PAGEITEM:
     case T_ADDOPEN: {
         Str text = g->ops[g->drivepc-1].text;
@@ -19544,13 +26456,14 @@ static ImVec2 targetpos(Gui *g, i32 t)
                 if (!jsonint(jsonget(k, "named"), 0)) {
                     continue;
                 } else if (jsonstr(jsonget(k, "kind")) == text) {
-                    return n<6 ? rectcenter(g->rects[RECT_ADDOPEN+n]) : v2(-1, -1);
+                    return n<RECT_ADDOPENS ? rectcenter(g->rects[RECT_ADDOPEN+n])
+                                           : v2(-1, -1);
                 }
                 n++;
             }
             return v2(-1, -1);
         }
-        Arena a = g->frame;
+        Arena a = scratch;
         for (iz i = 0; i < g->cfgrows.len; i++) {
             CfgRow *r = &g->cfgrows[i];
             if (cfgpagekey(&a, r->kind, r->name) == text) {
@@ -19567,21 +26480,21 @@ static ImVec2 targetpos(Gui *g, i32 t)
     case T_CMCOPY:        return rectcenter(g->rects[RECT_CMCOPY]);
     case T_CMPASTE:       return rectcenter(g->rects[RECT_CMPASTE]);
     case T_CMSELALL:      return rectcenter(g->rects[RECT_CMSELALL]);
+    case T_CMASK:         return rectcenter(g->rects[RECT_CMASK]);
     case T_CMEDITOR:      return rectcenter(g->rects[RECT_CMEDITOR]);
     case T_EDITCANCEL:    return rectcenter(g->rects[RECT_EDITCANCEL]);
     case T_MODEL0:        return rectcenter(g->rects[RECT_MODEL0]);
     case T_NEWMODEL:      return rectcenter(g->rects[RECT_NEWMODEL]);
     case T_NEWPICK:       return rectcenter(g->rects[RECT_NEWPICK]);
-    case T_NAMED: {
-        Str text = g->ops[g->drivepc-1].text;
-        for (i32 i = 0; i < g->nnamed; i++) {
-            Named *n = &g->named[i];
-            if (startswith(Str{n->name, n->len}, text)) {
-                return rectcenter(n->r);
+    case T_NAMED:
+        return namedpos(g, g->ops[g->drivepc-1].text);
+    case T_PRESSED:
+        for (i32 i = 0; i < g->npress; i++) {
+            if (g->pressop[i] == g->drivepc-1) {
+                return g->pressat[i];
             }
         }
         return v2(-1, -1);
-    }
     case T_PANEITEM:
         for (i32 i = 0; i < PANE_COUNT; i++) {
             if (g->ops[g->drivepc-1].text == inistr(panenames[i])) {
@@ -19600,9 +26513,11 @@ static ImVec2 targetpos(Gui *g, i32 t)
     case T_HOSTSTAB:      return tabcenter("Hosts");
     case T_HELPTAB:       return tabcenter("Help");
     case T_TRANSCRIPTTAB: return tabcenter("Transcript");
+    case T_TERMINALTAB:   return tabcenter("Terminal");
     case T_SETTINGSTAB:   return tabcenter("Settings");
     case T_JOBSTAB:       return tabcenter("Jobs");
     case T_LOGTAB:        return tabcenter("Log");
+    case T_POINTER:       return v2(g->drivex, g->drivey);
     case T_BELOW: {
         Rect r = g->rects[RECT_TRANSCRIPT];
         return v2((r.x0+r.x1)/2, r.y1);
@@ -19638,6 +26553,39 @@ static b32 tabselected(char const *name)
 {
     ImGuiWindow *w = ImGui::FindWindowByName(name);
     return w && w->DockTabIsVisible;
+}
+
+// CHK_UNREAD: the panes marked changed (beginpane) are just those the
+// comma-separated names say, each one's dock tab drawn with its dot.
+static b32 unreadcheck(Gui *g, Arena scratch, Str names)
+{
+    u32 want = 0;
+    for (Cut c = {names, names, names.len>0}; c.ok;) {
+        c = cut(c.tail, ',');
+        for (i32 i = 0; i < PANE_COUNT; i++) {
+            want |= (u32)(c.head == inistr(panenames[i])) << i;
+        }
+    }
+    b32 ok = g->paneunread == want;
+    for (i32 i = 0; ok && i < PANE_COUNT; i++) {
+        ImGuiWindow  *w   = ImGui::FindWindowByName(panenames[i]);
+        ImGuiTabBar  *b   = w && w->DockNode ? w->DockNode->TabBar : 0;
+        ImGuiTabItem *t   = b ? ImGui::TabBarFindTabByID(b, w->TabId) : 0;
+        b32           dot = t && (t->Flags & ImGuiTabItemFlags_UnsavedDocument);
+        ok = dot == (b32)(want>>i & 1);
+    }
+    if (!ok) {
+        Buf b(&scratch, 256);
+        print(&b, "drive: tabs marked changed:");
+        for (i32 i = 0; i < PANE_COUNT; i++) {
+            if (g->paneunread>>i & 1) {
+                putbyte(&b, ' ');
+                print(&b, inistr(panenames[i]));
+            }
+        }
+        guilog(g, finish(&b));
+    }
+    return ok;
 }
 
 // The dock node a pane is in, or is to join when shown.
@@ -19703,8 +26651,24 @@ static b32 firstsizecheck(Gui *g)
     return now.ok && !now.max && dx>-1.5f && dx<1.5f && dy>-1.5f && dy<1.5f;
 }
 
+// Help undocked alone: a loose window of its own, its title bar ImGui's,
+// as any other pane's alone, not a floating node with a tab bar.
+static b32 helploose(Gui *g)
+{
+    ImGuiWindow *h = ImGui::FindWindowByName("Help");
+    if (!h || !h->Active) {
+        guilog(g, "drive: Help is not shown");
+        return 0;
+    } else if (h->DockIsActive || (h->Flags & ImGuiWindowFlags_NoTitleBar)) {
+        guilog(g, "drive: Help is in a dock node, not a loose window");
+        return 0;
+    }
+    return 1;
+}
+
 // A first run's pane: Help's floating node, centered on the dock space,
-// Help selected, with Settings and Hosts in it if extras, else closed.
+// Help selected, with Settings in it if extras, else closed; Hosts closed,
+// and the Terminal shown.
 static b32 firstruncheck(Gui *g, b32 extras)
 {
     ImGuiWindow   *h    = ImGui::FindWindowByName("Help");
@@ -19737,12 +26701,10 @@ static b32 firstruncheck(Gui *g, b32 extras)
     f32 dx = nc.x - c.x;
     f32 dy = nc.y - c.y;
     b32 ok = dx>-2 && dx<2 && dy>-2 && dy<2 && tabselected("Help") &&
-             n->Windows.Size==(extras ? 3 : 1);
-    i32 more[] = {PANE_SETTINGS, PANE_HOSTS};
-    for (i32 i = 0; i < countof(more); i++) {
-        ok &= g->panes[more[i]] == extras;
-        ok &= (panedock(more[i]) == n->ID) == extras;
-    }
+             n->Windows.Size==(extras ? 2 : 1) && !g->panes[PANE_HOSTS];
+    ok &= g->panes[PANE_SETTINGS] == extras;
+    ok &= (panedock(PANE_SETTINGS) == n->ID) == extras;
+    ok &= g->panes[PANE_TERMINAL] != 0;  // as Standard has it, beside Plan
     // In front of the docked panes
     ImGuiWindow *front = 0;
     ImGuiContext &ctx = *GImGui;
@@ -19791,7 +26753,8 @@ static b32 dockshowncheck(Gui *g, u32 mask)
 }
 
 // The Standard layout, as applied: the shares of each split, the panes
-// in their places, Help, Settings and Hosts with the jobs, Jobs selected.
+// in their places, Help and Hosts with the jobs, Settings behind the
+// transcript, Jobs selected.
 static b32 docktreecheck(Gui *g)
 {
     ImGuiDockNode *root = ImGui::DockBuilderGetNode(g->dockspace);
@@ -19834,8 +26797,10 @@ static b32 docktreecheck(Gui *g)
         {PANE_PLAN,       right->ChildNodes[1]},
         {PANE_TERMINAL,   right->ChildNodes[1]},
         {PANE_CHANGES,    right->ChildNodes[1]},
+        {PANE_FILES,      right->ChildNodes[1]},
+        {PANE_PERMISSIONS, right->ChildNodes[1]},
         {PANE_HELP,       rtop},
-        {PANE_SETTINGS,   rtop},
+        {PANE_SETTINGS,   center->ChildNodes[0]},
         {PANE_HOSTS,      rtop},
     };
     return dockplacescheck(g, places, countof(places)) &&
@@ -19845,7 +26810,7 @@ static b32 docktreecheck(Gui *g)
 
 // The layout saved under the name text, back as it was saved: the same
 // tree, panes and fronts, its shares within a little for the rounding.
-static b32 layoutbackcheck(Gui *g, Str name)
+static b32 layoutbackcheck(Gui *g, Arena scratch, Str name)
 {
     DockLayout *want = 0;
     for (iz i = 0; i < g->layouts.len; i++) {
@@ -19868,7 +26833,7 @@ static b32 layoutbackcheck(Gui *g, Str name)
         }
     }
     if (!ok) {
-        Arena a = g->frame;
+        Arena a = scratch;
         Buf   b(&a, 4096);
         print(&b, "drive: the layout now:\n");
         dockwrite(&b, &got);
@@ -19882,23 +26847,23 @@ static b32 layoutbackcheck(Gui *g, Str name)
 }
 
 // The Compact layout, as applied: Standard's left column at its width,
-// over the jobs; the center with Plan and the extras as tabs; no right.
+// over the jobs; the center with Plan and the extras as tabs, over
+// Prompt with Terminal a tab behind it, its tab bar shown; no right.
 static b32 compactcheck(Gui *g)
 {
     ImGuiDockNode *root = ImGui::DockBuilderGetNode(g->dockspace);
     ImGuiDockNode *left = root ? root->ChildNodes[0] : 0;
     ImGuiDockNode *center = root ? root->ChildNodes[1] : 0;
     ImGuiDockNode *top = center ? center->ChildNodes[0] : 0;
-    ImGuiDockNode *foot = center ? center->ChildNodes[1] : 0;  // Prompt over Terminal
-    if (!left || !top || !foot || !foot->ChildNodes[0] || !foot->ChildNodes[1]) {
+    ImGuiDockNode *foot = center ? center->ChildNodes[1] : 0;  // Prompt and Terminal
+    if (!left || !top || !foot || !foot->IsLeafNode()) {
         guilog(g, "drive: the dock space is not split in two columns");
         return 0;
     }
     if (!dockshare(root, ImGuiAxis_X, 0, dockcapped(LAYOUT_LEFT*(1-LAYOUT_RIGHT),
                                                     LAYOUT_LEFTMAX, root->Size.x, g->scale)) ||
         !dockshare(left, ImGuiAxis_Y, 1, LAYOUT_TODO) ||
-        !dockshare(center, ImGuiAxis_Y, 1, 2*LAYOUT_PROMPT) ||
-        !dockshare(foot, ImGuiAxis_Y, 0, 0.5f)) {
+        !dockshare(center, ImGuiAxis_Y, 1, LAYOUT_PROMPT)) {
         guilog(g, "drive: the compact layout's splits are not in their shares");
         return 0;
     }
@@ -19910,17 +26875,19 @@ static b32 compactcheck(Gui *g)
         {PANE_TRANSCRIPT, top},
         {PANE_PLAN,       top},
         {PANE_CHANGES,    top},
+        {PANE_FILES,      top},
+        {PANE_PERMISSIONS, top},
         {PANE_HELP,       top},
         {PANE_SETTINGS,   top},
         {PANE_HOSTS,      top},
-        {PANE_PROMPT,     foot->ChildNodes[0]},
-        {PANE_TERMINAL,   foot->ChildNodes[1]},
+        {PANE_PROMPT,     foot},
+        {PANE_TERMINAL,   foot},
     };
     return dockplacescheck(g, places, countof(places)) &&
            top->IsCentralNode() && tabselected("Todo") &&
            tabselected("Transcript") && g->panes[PANE_JOBS] &&
            g->panes[PANE_PLAN] && !g->panes[PANE_LOG] && g->panes[PANE_TERMINAL] &&
-           foot->ChildNodes[0]->IsHiddenTabBar();
+           tabselected("Prompt") && !foot->IsHiddenTabBar();
 }
 
 // The Focus layout, as applied: Transcript, Todo and Plan as tabs in
@@ -20071,7 +27038,7 @@ static b32 shellas(View *v)
         if (m->role!=VIEW_TOOL || m->chosen || m->prov) {
             continue;
         }
-        b32 shell = m->tool->name == "shell";
+        b32 shell = toolshellish(m->tool);
         opened += shell && !toolauto(m);
         if (m->collapsed != (shell ? 1 : toolauto(m))) {
             return 0;
@@ -20100,6 +27067,32 @@ static b32 thinkas(View *v, b32 want)
 
 // Whether the current find hit's row is open, with its line in the
 // transcript's window.
+// Whether the transcript's find bar drew its count as its search has
+// it, "N of M", "+" after while it still searches: what was drawn, so
+// that a count written over before it was drawn is caught.
+static b32 findcountshown(Gui *g)
+{
+    ViewSearch *s = g->search;
+    Arena       a = g->frame;
+    Buf         b(&a, 64);
+    print(&b, (i64)(s->cur>=0 ? s->cur+1 : 0));
+    print(&b, " of ");
+    print(&b, (i64)s->hits.len);
+    Str want  = finish(&b);
+    Str drawn = {g->findshown, g->findshownlen};
+    b32 ok    = drawn==want || drawn==concat(&a, want, "+");
+    if (!ok) {
+        Buf m(&a, 128);
+        print(&m, "drive: the find bar's count drawn as \"");
+        print(&m, drawn);
+        print(&m, "\", not \"");
+        print(&m, want);
+        print(&m, "\"");
+        guilog(g, finish(&m));
+    }
+    return ok;
+}
+
 static b32 hitshown(Gui *g)
 {
     ViewSearch *s  = g->search;
@@ -20121,13 +27114,53 @@ static b32 hitshown(Gui *g)
 
 // Frames since the mark: the probe's, a deadline's frame and its
 // settling, and the overlay's numbers if shown.
-static b32 drivequiet(Gui *g, Str what, i64 allow)
+// What made the frames since the mark, for a quiet check that failed:
+// the loop's wakes by kind, the deadlines by source, and the frames by
+// the reasons they gave to go on.
+static void quietwhy(Gui *g, Buf *b)
+{
+    static Str wakes[] = {
+        "input", "mail", "deadline", "probe", "force", "pace", "other",
+    };
+    static_assert(countof(wakes) == WAKE_COUNT);
+    print(b, " (wakes:");
+    for (i32 i = 0; i < WAKE_COUNT; i++) {
+        i64 n = g->total.wakes[i] - g->markcounts.wakes[i];
+        if (n) {
+            print(b, " ");
+            print(b, wakes[i]);
+            print(b, " ");
+            print(b, n);
+        }
+    }
+    print(b, "; deadlines:");
+    for (i32 i = 0; i < DUE_COUNT; i++) {
+        if (g->markdue[i]) {
+            print(b, " ");
+            print(b, duenames[i]);
+            print(b, " ");
+            print(b, g->markdue[i]);
+        }
+    }
+    print(b, "; busy:");
+    for (i32 i = 0; i < BUSY_COUNT; i++) {
+        if (g->markbusy[i]) {
+            print(b, " ");
+            print(b, busynames[i]);
+            print(b, " ");
+            print(b, g->markbusy[i]);
+        }
+    }
+    print(b, ")");
+}
+
+static b32 drivequiet(Gui *g, Arena scratch, Str what, i64 allow)
 {
     i64   n     = g->total.frames - g->driveframes;
     i64   us    = g->sched.now - g->markat;
     i64   other = (g->metricsshown ? 4*us/1000000 : 0) + allow;
-    Arena a     = g->frame;
-    Buf   b(&a, 128);
+    Arena a     = scratch;
+    Buf   b(&a, 512);
     print(&b, "drive: frames ");
     print(&b, what);
     print(&b, ": ");
@@ -20135,6 +27168,9 @@ static b32 drivequiet(Gui *g, Str what, i64 allow)
     print(&b, " in ");
     printfloat(&b, (f64)us/1e6, 1);
     print(&b, " s");
+    if (n > other) {
+        quietwhy(g, &b);
+    }
     guilog(g, finish(&b));
     return n <= other;
 }
@@ -20226,6 +27262,38 @@ static Str lastmark(Gui *g, Arena *a)
 }
 
 // Terminals open, in every session.
+// Whether Run in Terminal takes the block OP_SELRUN aimed at as want
+// says: none, show, send or new (termroute), logged with log.
+static b32 driverunto(Gui *g, Arena scratch, Str want, b32 log)
+{
+    Arena a = scratch;
+    if (!g->sess || !g->view || g->drivecodemsg<0 || g->drivecodemsg>=g->view->msgs.len) {
+        guilog(g, "drive: no block aimed at to run");
+        return 0;
+    }
+    CodeRun cr = coderun(g, g->view, &a, g->drivecodemsg, g->drivecodeblk);
+    if (want == Str("ready")) {
+        // The front tab could take it, whatever its folder
+        TermTab  *tt = termfront(g);
+        TermState st = tt ? termstate(tt) : TermState{};
+        return cr.kind && tt && termavail(&st, cr.kind, os_ticks(g->os));
+    }
+    TermRoute r   = cr.kind ? termroute(g, g->sess, cr.kind, cr.key) : TermRoute{};
+    Str       got = r.how==TROUTE_SHOW ? Str("show") : r.how==TROUTE_SEND ? Str("send") :
+                    r.how==TROUTE_NEW  ? Str("new")  : Str("none");
+    if (log) {
+        Buf b(&a, 128 + r.why.len);
+        print(&b, "drive: Run in Terminal would ");
+        print(&b, got);
+        if (r.why.len) {
+            print(&b, ": ");
+            print(&b, r.why);
+        }
+        guilog(g, finish(&b));
+    }
+    return got == want;
+}
+
 static i64 drivetermcount(Gui *g)
 {
     i64 n = 0;
@@ -20235,6 +27303,461 @@ static i64 drivetermcount(Gui *g)
         }
     }
     return n;
+}
+
+// The Files pane, for the checklist: the front tab read and drawn, at
+// its cited lines if any, else at its place restored, and no check of it
+// in flight or due, where its check can go (filewatch): here, or on a
+// host that is up. A check answers in a later frame than it is asked.
+static b32 drivefileready(Gui *g)
+{
+    // Not while Open file's check, or the file it found, is on its way:
+    // the front tab is still the one before
+    FileTab *ft = filefront(g);
+    if (g->fask.statid || g->fask.opening) {
+        return 0;
+    } else if (!ft || !g->filesdrawn || ft->state==FTAB_UNREAD || ft->state==FTAB_READING) {
+        return 0;
+    } else if (g->fnotesserial!=ft->serial || g->fnotesstate!=ft->state ||
+               g->fnotesbody!=ft->body) {
+        // Read, or failed, since the pane was drawn (a worker's answer
+        // comes between frames): its notes are still the frame before's
+        return 0;
+    }
+    FileWatch *w    = &ft->watch;
+    b32        acts = !ft->host || !filehostwhy(filehost(g, ft->host)).len;
+    if (w->id || (ft->state==FTAB_READ && (w->stale || w->force) && acts)) {
+        return 0;
+    }
+    // A jump scrolls the frame after it is made, and only then is the
+    // view's top line recorded: not ready until a frame later still
+    b32 jumped = ft->jumped && g->total.frames>ft->jumpedat+1;
+    return ft->state==FTAB_FAILED || g->fshowing!=ft ||
+           (!g->flines.restore && (!ft->jump || jumped || ft->mode!=FMODE_TEXT));
+}
+
+// Whether s ends with end, a '/' there matching either separator.
+static b32 driveendsep(Str s, Str end)
+{
+    if (s.len < end.len) {
+        return 0;
+    }
+    Str tail = cuthead(s, s.len-end.len);
+    for (iz i = 0; i < end.len; i++) {
+        b32 sep = end[i]=='/' && (tail[i]=='/' || tail[i]=='\\');
+        if (!sep && tail[i]!=end[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The Files pane's checks (CHK_FILE*), and links to files', logging
+// what was found.
+static b32 drivefilecheck(Gui *g, i32 chk)
+{
+    DriveOp   *op = &g->ops[g->drivepc-1];
+    FileShown *fs = &g->fshown;
+    FileTab   *ft = filefront(g);
+    Arena      a  = g->frame;
+    Buf        b(&a, 1024);
+    b32        ok = 0;
+    switch (chk) {
+    case CHK_FILELINE: {
+        // Line dx, to dy, is in view; or centered there; or the last's
+        // whole row in view ("whole"); or the top line remembered
+        // ("mark"), the same again ("kept"); or out of view
+        i32 n0 = (i32)op->dx;
+        i32 n1 = op->dy>0 ? (i32)op->dy : n0;
+        if (op->text == Str("mark")) {
+            g->fmarktop = ft ? ft->top : -1;
+            print(&b, "drive: the top line is ");
+            print(&b, (i64)g->fmarktop + 1);
+            ok = ft != 0;
+            break;
+        } else if (op->text == Str("kept")) {
+            print(&b, "drive: the top line is ");
+            print(&b, ft ? (i64)ft->top + 1 : 0);
+            print(&b, ", was ");
+            print(&b, (i64)g->fmarktop + 1);
+            ok = ft && ft->top==g->fmarktop;
+            break;
+        }
+        ImVec2 p0 = filelineat(g, n0, 0);
+        ImVec2 p1 = filelineat(g, n1, 0);
+        f32    lh = fontmetrics(&g->fonts, STYLE_CODE).lineh;
+        f32    top = fs->wpos.y, bot = fs->wpos.y + fs->winh;
+        b32    in  = fs->v && p0.y>=top && p1.y<=bot;
+        f32    mid = (p0.y + p1.y)/2;
+        f32    off = mid - (top + bot)/2;
+        print(&b, "drive: lines ");
+        print(&b, (i64)n0);
+        print(&b, "-");
+        print(&b, (i64)n1);
+        print(&b, " at ");
+        print(&b, (i64)(p0.y - top));
+        print(&b, "-");
+        print(&b, (i64)(p1.y - top));
+        print(&b, " in a view ");
+        print(&b, (i64)fs->winh);
+        print(&b, " tall");
+        if (op->text == Str("centered")) {
+            // Centered if the lines fit, wrapped as laid out, else the
+            // first a third of the way down, as the jump puts them
+            i32 rows = filelinerows(g, n1);
+            f32 y0   = p0.y - lh/2;
+            f32 y1   = p1.y - lh/2 + (f32)(rows>0 ? rows : 1)*lh;
+            if (y1-y0 > fs->winh - 2*fs->pad) {
+                f32 third = y0 - (top + fs->winh/3);
+                print(&b, ", too tall to center");
+                ok = fs->v && third<1.5f*lh && third>-1.5f*lh;
+            } else {
+                off = (y0 + y1)/2 - (top + bot)/2;
+                ok  = in && off<1.5f*lh && off>-1.5f*lh;
+            }
+        } else if (op->text == Str("whole")) {
+            ok = in && p1.y+lh/2<=bot;
+        } else if (op->text == Str("away")) {
+            ok = fs->v && !(p0.y>=top && p0.y<=bot);
+        } else {
+            ok = in;
+        }
+    } break;
+    case CHK_FILEBAND: {
+        // Drawn (dx 1) or not, over the lines text says if any
+        print(&b, "drive: the band is ");
+        print(&b, fs->band ? Str("drawn, ") : Str("not drawn, "));
+        print(&b, ft ? (i64)ft->band0 : 0);
+        print(&b, "-");
+        print(&b, ft ? (i64)ft->band1 : 0);
+        Buf want(&a, 32);
+        if (ft) {
+            print(&want, (i64)fileclamp(ft->band0, ft->body ? ft->body->lines : 0));
+            print(&want, "-");
+            print(&want, (i64)fileclamp(ft->band1, ft->body ? ft->body->lines : 0));
+        }
+        ok = ft && fs->v && fs->band==(op->dx!=0) &&
+             (!op->text.len || finish(&want)==op->text);
+    } break;
+    case CHK_FILEROWS: {
+        // Line dx takes dy rows, or more than one with dy 0, and the view
+        // has a horizontal scrollbar ("hbar") or not ("nohbar")
+        i32 rows = filelinerows(g, (i32)op->dx);
+        print(&b, "drive: line ");
+        print(&b, (i64)op->dx);
+        print(&b, " takes ");
+        print(&b, (i64)rows);
+        print(&b, fs->hbar ? Str(" rows, scrolled sideways") : Str(" rows"));
+        ok = fs->v && (op->dy>0 ? rows==(i32)op->dy : rows>1);
+        ok &= op->text!=Str("hbar")   || fs->hbar;
+        ok &= op->text!=Str("nohbar") || !fs->hbar;
+    } break;
+    case CHK_FILETABS: {
+        GuiSession *root = filesroot(g);
+        FileSet    *set  = &root->files;
+        Str        *hosts = alloc<Str>(&a, set->n);
+        Measure     m = {};
+        m.advance = widgetadvance;
+        Str *labels = filelabels(&a, set, hosts, 0, &m);  // uncut: no font here
+        Buf  t(&a, 512);
+        for (i32 i = 0; i < set->n; i++) {
+            print(&t, i ? Str("|") : Str(""));
+            print(&t, i==set->front ? Str("*") : Str(""));
+            print(&t, labels[i]);
+        }
+        Str got = finish(&t);
+        print(&b, "drive: the file tabs are ");
+        print(&b, got);
+        ok = got == op->text;
+    } break;
+    case CHK_FILEMODE:
+        print(&b, "drive: the front file is in mode ");
+        print(&b, ft ? (i64)ft->mode : -1);
+        ok = ft && g->fshowing==ft && ft->mode==(i32)op->dx;
+        break;
+    case CHK_FILENOTE: {
+        Str notes = {g->fnotes, g->fnoteslen};
+        print(&b, "drive: the file's notes: ");
+        print(&b, notes);
+        ok = g->filesdrawn && (op->dx==1   ? find(notes, op->text)<0  :
+                               op->text.len ? find(notes, op->text)>=0 : !notes.len);
+    } break;
+    case CHK_FILEASKERR:
+        print(&b, "drive: Open file says ");
+        print(&b, g->fask.p.err);
+        ok = g->fask.p.shown && g->fask.p.err==op->text;
+        break;
+    case CHK_FILEASKFIELD: {
+        Str f = {(u8 *)g->fask.p.buf, (iz)__builtin_strlen(g->fask.p.buf)};
+        print(&b, "drive: Open file's field is ");
+        print(&b, f);
+        ok = g->fask.p.shown && driveendsep(f, op->text);
+    } break;
+    case CHK_FILESHOWN: {
+        // dx 0 hidden, 1 shown, 2 shown in the central node
+        ImGuiWindow   *w = ImGui::FindWindowByName(panenames[PANE_FILES]);
+        ImGuiDockNode *n = w ? w->DockNode : 0;
+        print(&b, "drive: Files is ");
+        print(&b, g->panes[PANE_FILES] ? Str("shown") : Str("hidden"));
+        print(&b, n && n->IsCentralNode() ? Str(", central") : Str(""));
+        ok = op->dx==0 ? !g->panes[PANE_FILES] :
+             op->dx==1 ? g->panes[PANE_FILES] != 0 :
+             g->panes[PANE_FILES] && n && n->IsCentralNode();
+    } break;
+    case CHK_FILEBODIES: {
+        // Within the budget, dx at least read since the start, and dy
+        // at most if dy > 0: counted once per read, as its result is
+        // made a body (fetchmade), here and on other hosts alike
+        i32 n     = 0;
+        iz  bytes = filebytes(g, &n);
+        print(&b, "drive: file bodies ");
+        print(&b, (i64)n);
+        print(&b, ", ");
+        print(&b, (i64)(bytes>>10));
+        print(&b, " KiB; read ");
+        print(&b, g->fileloads);
+        ok = bytes<=FILES_BUDGET && n>0 && g->fileloads>=(i64)op->dx &&
+             (op->dy<=0 || g->fileloads<=(i64)op->dy);
+    } break;
+    case CHK_FILEQUIET:
+        return g->panes[PANE_FILES] && drivequiet(g, a, "idle with a file shown", 2);
+    case CHK_FILELINK: {
+        LinkFrom  from = filelinkfrom(g->sess, g->view->cwd);
+        Str       name = concat(&a, "codelink ", op->text);
+        CodeLink *e    = codelinkget(g, a, &from, op->text);
+        b32       rect = 0;
+        for (i32 i = 0; i < g->nnamed; i++) {
+            rect |= Str{g->named[i].name, g->named[i].len} == name;
+        }
+        Str states[] = {"not asked about", "being asked about", "a file", "no file"};
+        b32 linked   = e && e->linked;
+        print(&b, "drive: `");
+        print(&b, op->text);
+        print(&b, "` is ");
+        print(&b, e ? states[e->state] : Str("no path it may check"));
+        print(&b, linked ? Str(" (a link on its way, not followed)") : Str(""));
+        print(&b, rect ? Str(", drawn as a link") : Str(", never drawn as a link"));
+        ok = op->dx==1 ? e && e->state==CODE_FILE && rect
+                       : e && e->state==CODE_MISS && !rect;
+        #ifndef _WIN32
+        ok &= op->dx!=2 || linked;  // the fixture's symlinks: POSIX only
+        #endif
+    } break;
+    case CHK_FILEIMAGE: {
+        // Its size, and fit, as the Screenshot window's (CHK_SHOTFIT), or
+        // at its own size in the screen's pixels
+        FileBody *fb  = ft ? ft->body : 0;
+        b32       img = fb && fb->kind==FBODY_IMAGE && fb->tex;
+        b32       fit = op->text == Str("fit");
+        f32       sc  = ImGui::GetIO().DisplayFramebufferScale.x;
+        ImVec2    z   = g->fimgsize, r = g->fimgroom;
+        sc = sc>0 ? sc : 1;
+        print(&b, "drive: the front file is ");
+        print(&b, img ? Str("an image of ") : Str("no image"));
+        if (img) {
+            print(&b, (i64)fb->w);
+            putbyte(&b, 'x');
+            print(&b, (i64)fb->h);
+            print(&b, ft->fit ? Str(", fit") : Str(", unfit"));
+            print(&b, g->fimgshown ? Str(", drawn at ") : Str(", not drawn"));
+        }
+        if (img && g->fimgshown) {
+            print(&b, (i64)z.x);
+            putbyte(&b, 'x');
+            print(&b, (i64)z.y);
+            print(&b, " in ");
+            print(&b, (i64)r.x);
+            putbyte(&b, 'x');
+            print(&b, (i64)r.y);
+        }
+        ok = img && g->fimgshown && fb->w==(i32)op->dx && fb->h==(i32)op->dy &&
+             ft->fit==fit;
+        if (fit) {
+            f32 dx = z.x - r.x, dy = z.y - r.y;
+            ok &= dx<1 && dy<1 && ((dx>-1 && dx<1) || (dy>-1 && dy<1));
+        } else {
+            f32 dx = z.x - (f32)fb->w/sc, dy = z.y - (f32)fb->h/sc;
+            ok &= dx>-0.5f && dx<0.5f && dy>-0.5f && dy<0.5f;
+        }
+    } break;
+    case CHK_LINKTIP: {
+        Str tip = {g->linktipped, g->linktippedlen};
+        print(&b, "drive: the link's tooltip was ");
+        print(&b, tip);
+        ok = op->dx!=0 ? startswith(tip, op->text) : tip==op->text;
+    } break;
+    case CHK_TOOLPATHFOLD: {
+        View *v = g->view;
+        i32   i = g->toolpathmsg;
+        b32   c = i>=0 && i<v->msgs.len && v->msgs[i].collapsed;
+        print(&b, "drive: the tool row's ");
+        print(&b, c ? Str("folded") : Str("open"));
+        ok = i>=0 && i<v->msgs.len && c==(op->dx!=0);
+    } break;
+    case CHK_FILEPATH: {
+        Str path = ft ? ft->path : Str{};
+        print(&b, "drive: the front file is ");
+        print(&b, path);
+        ok = ft && driveendsep(path, op->text);
+    } break;
+    case CHK_FILEHOST: {
+        u64 want = g->sess ? g->sess->host->uid : 0;
+        u64 got  = op->dx==2 ? g->fask.host : ft ? ft->host : 0;
+        b32 far  = op->dx==2 ? g->fask.stated :
+                   op->dx==1 ? ft && ft->body && ft->body->fetched : 1;
+        print(&b, "drive: the ");
+        print(&b, op->dx==2 ? Str("asked path's") : Str("front file's"));
+        print(&b, " host is ");
+        print(&b, (i64)got);
+        print(&b, ", the session's ");
+        print(&b, (i64)want);
+        print(&b, far ? Str(", read there") : Str(", not read there"));
+        ok = (op->dx==2 || ft) && got && got==want && far;
+    } break;
+    case CHK_FILETEXT: {
+        Str text = ft && ft->body ? ft->body->body : Str{};
+        print(&b, "drive: the front file's text begins ");
+        print(&b, takehead(text, text.len<64 ? text.len : 64));
+        ok = text.len>=op->text.len && takehead(text, op->text.len)==op->text;
+    } break;
+    case CHK_CLIPEND: {
+        char const *c   = ImGui::GetClipboardText();
+        Str         got = c ? Str{(u8 *)c, (iz)__builtin_strlen(c)} : Str{};
+        if (!driveendsep(got, op->text) && (os_guilimits(g->os) & GUI_NOSERIAL)) {
+            got = g->driveclip;  // as driveclipboard explains
+        }
+        print(&b, "drive: the clipboard holds ");
+        print(&b, got);
+        ok = driveendsep(got, op->text);
+    } break;
+    case CHK_EDITJUMP: {
+        // Its separators as '/' and its quotes as sh's, as on Windows
+        // cmd.exe has them '\\' and '"'
+        Str line = clone(&a, g->editjump);
+        for (iz i = 0; i < line.len; i++) {
+            line.data[i] = line[i]=='\\' ? '/' : line[i]=='"' ? '\'' : line[i];
+        }
+        print(&b, "drive: Open in editor ran ");
+        print(&b, g->editjumps);
+        print(&b, ", the latest ");
+        print(&b, g->editjump);
+        ok = g->editjumps==(i64)op->dx;
+        if (op->dy == 1) {
+            Str rest = g->editjump;
+            Str prog = cmdword(&rest);
+            Str name = basename(prog);
+            if (HOST_WINDOWS) {
+                Cut c = cut(name, '.');
+                ok = ok && g->editjump.len && g->editjump[0]=='"' && pathroot(prog, 1) &&
+                     c.ok && equalfold(c.head, op->text);
+            } else {
+                ok = ok && prog==op->text;
+            }
+        } else {
+            ok = ok && find(line, op->text)>=0;
+        }
+    } break;
+    case CHK_EDITWHY: {
+        Str why = {g->fjumpwhy, g->fjumpwhylen};
+        print(&b, "drive: Open in editor's why is ");
+        print(&b, why);
+        ok = ft && why==op->text;
+    } break;
+    case CHK_REVEALED:
+        print(&b, "drive: revealed ");
+        print(&b, g->revealed);
+        ok = g->revealed.len && driveendsep(g->revealed, op->text);
+        break;
+    case CHK_FILEFIND: {
+        FileFindBar *fb    = &g->ffind;
+        Str          count = {fb->shown, fb->shownlen};
+        i32          dx    = (i32)op->dx;
+        print(&b, "drive: the Files find bar is ");
+        print(&b, !fb->drawn ? Str("not drawn") : fb->active ? Str("active, ")
+                                                             : Str("inactive, "));
+        print(&b, fb->drawn && fb->mode==FBAR_LINE ? Str("in line mode, ") : Str(""));
+        print(&b, fb->drawn ? count : Str(""));
+        if (dx == 4) {
+            Str why = filefindwhy(g);
+            print(&b, "; Find in file's why: ");
+            print(&b, why);
+            ok = why == op->text;
+        } else if (dx == 0) {
+            ok = !fb->drawn;
+        } else if (dx == 3) {
+            ok = fb->drawn && fb->open && fb->mode==FBAR_LINE &&
+                 count.len>=op->text.len && cuthead(count, count.len-op->text.len)==op->text;
+        } else {
+            ok = fb->drawn && fb->open && fb->mode==FBAR_FIND && fb->active==(dx==1) &&
+                 count.len>=op->text.len && cuthead(count, count.len-op->text.len)==op->text;
+        }
+    } break;
+    case CHK_FILESPOT: {
+        // Its row's top below the bar, its foot above the view's, and
+        // unwrapped its x within the text shown
+        i32    line = (i32)op->dx;
+        i32    col  = (i32)op->dy;
+        f32    h    = 0;
+        ImVec2 p    = filespotat(g, line, col, &h);
+        f32    top  = fs->wpos.y + g->ffind.barh;
+        f32    bot  = fs->wpos.y + fs->winh;
+        f32    left = fs->wpos.x + fs->pad + fs->gutter;
+        f32    rgt  = fs->wpos.x + fs->winw;
+        ok = fs->v && p.y>=top && p.y+h<=bot && p.x>=left && p.x<=rgt;
+        print(&b, "drive: line ");
+        print(&b, (i64)line);
+        print(&b, ", column ");
+        print(&b, (i64)col);
+        print(&b, " at ");
+        print(&b, (i64)(p.x - left));
+        print(&b, ", ");
+        print(&b, (i64)(p.y - fs->wpos.y));
+        print(&b, " in a view ");
+        print(&b, (i64)(rgt - left));
+        print(&b, " by ");
+        print(&b, (i64)fs->winh);
+        print(&b, ", the bar ");
+        print(&b, (i64)g->ffind.barh);
+        print(&b, " tall");
+        if (find(op->text, "hit") >= 0) {
+            i32 hl = 0, hc = 0;
+            b32 at = filefindcur(g, ft, &hl, &hc);
+            print(&b, "; the current match at ");
+            print(&b, (i64)hl);
+            putbyte(&b, ':');
+            print(&b, (i64)hc);
+            ok &= at && hl==line && hc==col;
+        }
+        if (find(op->text, "carry") >= 0) {
+            print(&b, fs->carried ? Str("; a hit drawn carried") : Str("; none carried"));
+            ok &= fs->carried;
+        }
+    } break;
+    case CHK_FILETOP: {
+        // A heading scrolled to may sit a line below the top, past the pad
+        i32 top = ft ? ft->top+1 : 0;
+        print(&b, "drive: the front file's top line is ");
+        print(&b, (i64)top);
+        ok = ft && g->fshowing==ft && (top==(i32)op->dx || top+1==(i32)op->dx);
+    } break;
+    }
+    guilog(g, finish(&b));
+    return ok;
+}
+
+// Whether a setting, text "KIND NAME KEY=VALUE", has that value.
+static b32 checkcfgval(Gui *g, Str text)
+{
+    Cut kind = cut(text, ' ');
+    Cut name = cut(kind.tail, ' ');
+    Cut key  = cut(name.tail, '=');
+    for (iz i = 0; i < g->cfgrows.len; i++) {
+        CfgRow *r = &g->cfgrows[i];
+        if (r->kind==kind.head && r->name==name.head && r->key==key.head) {
+            return r->value == key.tail;
+        }
+    }
+    return 0;
 }
 
 static b32 drivewaitdone(Gui *g)
@@ -20249,14 +27772,36 @@ static b32 drivewaitdone(Gui *g)
         return g->img.view.state==IMG_READY || g->img.view.state==IMG_FAILED;
     case W_STREAMING:
         return g->sess && v->state==LIVE_STREAMING && v->deltas>0;
+    case W_PAUSED:
+        return g->sess && v->busy && v->paused && v->state==LIVE_PAUSED;
+    case W_FILEASKED:
+        return !g->fask.statid && (!g->fask.p.shown || g->fask.p.err.len);
+    case W_FSIDLE: {
+        CodeLinks *c    = &g->codelinks;
+        b32        idle = !(g->fs && fspending(g->fs)) && !c->local.n && !c->local.id &&
+                          !c->waiting;
+        for (i32 i = 0; i < CODELINK_HOSTS; i++) {
+            idle &= !c->asks[i].host;
+        }
+        for (i32 i = 0; i < DIRLISTS; i++) {
+            idle &= !g->pc.lists[i].id;
+        }
+        return idle;
+    }
     case W_THINKING:
         return g->sess && thinking(v) && (v->thinking==THINK_HIDE || g->thinkcount>0);
     case W_THINKSTALL:
         return g->sess && thinking(v) && os_time(g->os)-v->lastdata>=700;
+    case W_TOOLENDED: {
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        return g->sess && m && m->tool->ended;
+    }
     case W_TURNS:
         return g->sess && !v->busy && v->turn>=(i32)g->ops[g->drivepc-1].dx;
     case W_EDITED:
-        return !g->edproc;
+        return !g->edproc && !g->planread.s;
+    case W_PLANREAD:
+        return !g->edproc && g->planread.s && !g->planread.id;
     case W_NOTE:
         return g->sess && g->sess->note.len;
     case W_MARK: {
@@ -20272,6 +27817,18 @@ static b32 drivewaitdone(Gui *g)
         return g->imp.imports && g->imp.state==IMP_IDLE;
     case W_EXPORTED:
         return g->exp.saves && g->exp.state==EXP_IDLE && !g->exp.want;
+    case W_NAMEDSTILL:
+        // A restored layout moves its panes for some frames after the
+        // first, so an item drawn then is not yet where it will stay
+        for (i32 i = 0; i < g->nnamed; i++) {
+            Named *n   = &g->named[i];
+            i32    now = ImGui::GetFrameCount();
+            if (Str{n->name, n->len}==g->ops[g->drivepc-1].text &&
+                    n->frame>=now-1 && n->frame-n->moved>=3) {
+                return 1;
+            }
+        }
+        return 0;
     case W_NAMED:
         for (i32 i = 0; i < g->nnamed; i++) {
             Named *n = &g->named[i];
@@ -20305,6 +27862,8 @@ static b32 drivewaitdone(Gui *g)
         return g->wsllists > 0;
     case W_WSLSECTION:
         return cfghas(g, "remote", "Deb");
+    case W_CFGVAL:
+        return checkcfgval(g, g->ops[g->drivepc-1].text);
     case W_NEWLISTED:
         return g->newhost && g->newhost->listgot;
     case W_NAMEDUP: {
@@ -20391,11 +27950,15 @@ static b32 drivewaitdone(Gui *g)
         return h && h->up && h->thin;
     }
     case W_CTR:
-        return ctrwait(g, g->ops[g->drivepc-1].text);
+        return ctrwait(g, g->frame, g->ops[g->drivepc-1].text);
+    case W_THINSKILL:
+        return thinskill(g, g->frame, g->ops[g->drivepc-1].text);
     case W_TERM: {
         Arena a = g->frame;
         return find(termscreen(g, &a), g->ops[g->drivepc-1].text) >= 0;
     }
+    case W_RUNTO:
+        return driverunto(g, g->frame, g->ops[g->drivepc-1].text, 0);
     case W_TERMBUSY: {
         TermTab *tt   = termfront(g);
         b32      idle = g->ops[g->drivepc-1].text == Str("idle");
@@ -20403,6 +27966,33 @@ static b32 drivewaitdone(Gui *g)
     }
     case W_TERMCOUNT:
         return (f32)drivetermcount(g) == g->ops[g->drivepc-1].dx;
+    case W_TERMRAN:
+        // A session here waits for its shell's environment (termopen)
+        return (f32)g->terms >= g->ops[g->drivepc-1].dx;
+    case W_FILEREADY:
+        return drivefileready(g);
+    case W_FILEFRESH: {
+        FileTab   *ft = filefront(g);
+        FileWatch *w  = ft ? &ft->watch : 0;
+        return drivefileready(g) && ft->body && !w->stale && !w->force && !w->id &&
+               g->ffetch.ft!=ft;
+    }
+    case W_FILESKEPT: {
+        Str name = g->ops[g->drivepc-1].text;
+        for (i32 i = 0; i < g->fkeep.n; i++) {
+            FileKeep *k = &g->fkeep.keeps[i];
+            if (k->kind==FKEEP_REMOTE && k->host==name && !k->done) {
+                return 0;
+            }
+        }
+        return 1;
+    }
+    case W_FILEFOUND: {
+        FileTab     *ft = filefront(g);
+        FileFindBar *fb = &g->ffind;
+        return ft && fb->drawn && fb->done && fb->body==ft->body && fb->bmode==ft->mode &&
+               !fb->reveal;  // and the match it went to in view
+    }
     case W_VIA:
         return g->sess && v->state==LIVE_STREAMING && v->relaylen>0 && v->deltas>0;
     case W_PLAN: {
@@ -20602,7 +28192,8 @@ static b32 checksetting(Gui *g)
 static b32 themeshown(Gui *g, Palette *p)
 {
     ImVec4 bg = ImGui::GetStyle().Colors[ImGuiCol_WindowBg];
-    return g->pal==p && ImGui::ColorConvertFloat4ToU32(bg)==p->panel;
+    return g->pal && !__builtin_memcmp(g->pal, p, sizeof(*p)) &&
+           ImGui::ColorConvertFloat4ToU32(bg)==p->panel;
 }
 
 // The settings row whose value is longer than a field's slack, or null.
@@ -20647,14 +28238,59 @@ static b32 pathendswith(Str path, Str tail)
 static Gui  *clipgui;
 static void (*clipset)(ImGuiContext *, char const *);
 
+// Every copy a checklist makes, bracketed by the change counts of its
+// own pasteboard and the real one (macOS, hands off: GEV_CLIPOWN), which
+// shows that copies stay off the user's clipboard. Only its own moved:
+// counted. Both moved: not counted, as the user may have copied
+// meanwhile. Its own did not move: the copy went elsewhere, a failure.
+// Counts, not contents, which may be left behind, and whose reading
+// may ask the user for paste access. Elsewhere nothing is marked.
+static b32 clipownmark(Gui *g)
+{
+    GuiEvent e = {};
+    e.kind = GEV_CLIPOWN;
+    os_guiinject(g->os, &e);
+    return e.x >= 0;
+}
+
+static void clipownafter(Gui *g, Arena scratch, Str what)
+{
+    GuiEvent e = {};
+    e.kind = GEV_CLIPOWN;
+    e.down = 1;
+    os_guiinject(g->os, &e);
+    if (e.x < 0) {
+        return;
+    } else if (e.x == 0) {
+        // In perm: scratch may be a copy of the frame taken mid-frame
+        // (ImGui's clipboard setter), the base of which is in use
+        Buf b(&g->perm, what.len + 64);
+        print(&b, "drive: FAIL ");
+        print(&b, what);
+        print(&b, " did not reach the checklist's own pasteboard");
+        guilog(g, finish(&b));
+        g->drivechecks++;
+        g->drivefails++;
+    } else if (e.y != 0) {
+        g->clipshared++;
+    } else {
+        g->clipowned++;
+    }
+}
+
+// arenalint: frame ok, as text is done with before clipownafter's scratch
 static void driveclipset(ImGuiContext *c, char const *text)
 {
     Gui *g = clipgui;
     if (g) {
         g->driveclip = clone(&g->perm, Str{(u8 *)text, (iz)__builtin_strlen(text)});
     }
+    b32 mark = g && clipownmark(g);
     if (clipset) {
         clipset(c, text);
+    }
+    if (mark) {
+        clipownafter(g, g->frame, "a copied text");
     }
 }
 
@@ -20734,6 +28370,16 @@ static b32 composecheck(Gui *g, i32 chk, DriveOp *op)
         ImGuiInputTextState *st = ImGui::GetInputTextState(s->draftid);
         iz n = promptstr(g).len;
         ok = st && n>0 && st->GetSelectionStart()==0 && st->GetSelectionEnd()==n;
+    } break;
+    case CHK_PROMPTSEL: {
+        ImGuiInputTextState *st = ImGui::GetInputTextState(s->draftid);
+        Str text = promptstr(g);
+        if (st) {
+            iz lo = ImMin(st->GetSelectionStart(), st->GetSelectionEnd());
+            iz hi = ImMax(st->GetSelectionStart(), st->GetSelectionEnd());
+            got = hi<=text.len ? cuthead(cuttail(text, text.len-hi), lo) : Str{};
+        }
+        ok = st && got==want;
     } break;
     case CHK_CLIPBOARD:
         got = driveclipboard(g, want);
@@ -20859,6 +28505,157 @@ static b32 drivecheck(Gui *g, i32 chk)
                ImGui::FindWindowByName("Screenshot") &&
                ImGui::FindWindowByName("Screenshot")->Active;
     }
+    case CHK_OUTCLOSED: {
+        ImGuiWindow *w = ImGui::FindWindowByName("Output");
+        return !g->outopen && (!w || !w->Active);
+    }
+    case CHK_DRAGTO: {
+        DriveOp  *op     = &g->ops[g->drivepc-1];
+        DragOver *d      = &g->drag;
+        i32       dx     = (i32)op->dx;
+        Str       label  = {(u8 *)d->label, (iz)__builtin_strlen(d->label)};
+        Str       detail = {(u8 *)d->detail, (iz)__builtin_strlen(d->detail)};
+        Rect      place  = d->place[DROPTO_NEWSESSION];
+        Rect      field  = g->rects[RECT_NEWCWD];
+        Arena     a      = g->frame;
+        Buf       b(&a, 512);
+        print(&b, "drive: the drag is ");
+        if (!d->on) {
+            print(&b, "off");
+        } else {
+            print(&b, droptoname(d->to));
+            putbyte(&b, '|');
+            print(&b, label);
+            putbyte(&b, '|');
+            print(&b, detail);
+            print(&b, d->refused ? Str(", refused") : Str(""));
+            print(&b, d->shown ? Str("") : Str(", not drawn"));
+        }
+        guilog(g, finish(&b));
+        if (op->text == Str("off")) {
+            return !d->on;
+        }
+        // The words and the verdict where the platform says what the
+        // drag holds, and so the counts; its answer, where it gives one
+        Cut  to    = cut(op->text, '|');
+        Cut  words = cut(to.tail, '|');
+        b32  known = !(os_guilimits(g->os) & GUI_NODRAGLOAD);
+        b32  ok    = d->on && d->shown && droptoname(d->to)==to.head;
+        if (to.ok && (known || dx&4)) {
+            ok &= label == words.head;
+            ok &= !words.ok || startswith(detail, words.tail);
+        }
+        if (known && g->drivedragfx>=0) {
+            ok &= d->refused == ((dx&1) != 0);
+            ok &= (g->drivedragfx == 0) == ((dx&1) != 0);
+        }
+        if (dx & 2) {
+            ok &= place.x0==field.x0 && place.y0==field.y0 && place.x1==field.x1 &&
+                  place.y1==field.y1 && place.x1>place.x0;
+        }
+        return ok;
+    }
+    case CHK_DRAGQUIET:
+        if (g->ops[g->drivepc-1].dx == 0) {
+            return g->drag.on && drivequiet(g, g->frame, "with a drag resting over the window", 2);
+        }
+        return !g->drag.on && drivequiet(g, g->frame, "after a drag", 2);
+    case CHK_FILEFOCUS:
+        return g->panes[PANE_FILES] && g->filesfocus;
+    case CHK_PANEFOCUS: {
+        // From ImGui's focus, not navtrack's record of it
+        Arena a   = g->frame;
+        Str   got = "no pane";
+        for (ImGuiWindow *w = GImGui->NavWindow; w; w = w->ParentWindow) {
+            i32 p = 0;
+            for (; p<PANE_COUNT && w->ID!=ImHashStr(panenames[p]); p++) {}
+            if (p < PANE_COUNT) {
+                got = navpanename(p);
+                break;
+            }
+        }
+        b32 ok = got == g->ops[g->drivepc-1].text;
+        if (!ok) {
+            guilog(g, concat(&a, "drive: the focus is in ", got));
+        }
+        return ok;
+    }
+    case CHK_NAVDEPTH: {
+        DriveOp *op      = &g->ops[g->drivepc-1];
+        Nav     *n       = &g->nav;
+        NavSpot  now     = navnow(g);
+        b32      pending = n->hold && !navsame(&n->held, &now);
+        i32      back    = n->nback + (pending ? 1 : 0);
+        i32      fwd     = pending ? 0 : n->nfwd;
+        if (op->text == Str("mark")) {
+            g->navmarkback = back;
+            g->navmarkfwd  = fwd;
+            return 1;
+        }
+        b32 kept = op->text == Str("kept");
+        i32 wb   = kept ? g->navmarkback : (i32)op->dx;
+        i32 wf   = kept ? g->navmarkfwd : (i32)op->dy;
+        b32 ok   = back==wb && fwd==wf;
+        if (!ok) {
+            Arena a = g->frame;
+            Buf   b(&a, 64);
+            print(&b, "drive: Back reaches ");
+            print(&b, (i64)back);
+            print(&b, ", Forward ");
+            print(&b, (i64)fwd);
+            guilog(g, finish(&b));
+        }
+        return ok;
+    }
+    case CHK_NAVPLACE: {
+        Str     t = g->ops[g->drivepc-1].text;
+        NavSpot s = {};
+        navplace(g, &s);
+        Arena a = g->frame;
+        Buf   b(&a, 64);
+        print(&b, "drive: the transcript's place: ");
+        if (s.stick) {
+            print(&b, "its end");
+        } else {
+            print(&b, (i64)s.msg);
+            putbyte(&b, ':');
+            print(&b, (i64)s.off);
+        }
+        guilog(g, finish(&b));
+        if (t == "mark") {
+            g->navmark = s;
+            return !s.stick;
+        } else if (t == "stuck") {
+            return s.stick;
+        }
+        NavSpot *m = &g->navmark;
+        return !s.stick && s.view==m->view && s.msg==m->msg && s.off==m->off;
+    }
+    case CHK_MARKSHOWN:
+        return g->drivesess && g->sess==g->drivesess;
+    case CHK_TERMBANNER: {
+        TermTab *tt  = termfront(g);
+        Arena    a   = g->frame;
+        b32      end = tt && (tt->state==TT_ENDED || tt->state==TT_FAILED);
+        Str      got = end ? termbannertext(&a, tt) : Str("no banner");
+        guilog(g, concat(&a, "drive: the terminal's banner: ", got));
+        return end && startswith(got, g->ops[g->drivepc-1].text);
+    }
+    case CHK_EDITROUTE: {
+        DriveOp *op  = &g->ops[g->drivepc-1];
+        Str      tip = {g->fedittip, g->fedittiplen};
+        Arena    a   = g->frame;
+        Buf      b(&a, 128 + tip.len);
+        print(&b, "drive: Open in editor opens ");
+        print(&b, g->fedithow==FE_WINDOW ? Str("a window") :
+                  g->fedithow==FE_WHY    ? Str("nothing") : Str("a tab"));
+        print(&b, ", saying ");
+        print(&b, tip);
+        guilog(g, finish(&b));
+        b32 tab = g->fedithow==FE_TAB || g->fedithow==FE_SHOW;
+        b32 how = op->dx!=0 ? tab : g->fedithow==FE_WINDOW;
+        return filefront(g) && how && find(tip, op->text)>=0;
+    }
     case CHK_SHOTCLOSED: {
         ImGuiWindow *w = ImGui::FindWindowByName("Screenshot");
         return !g->img.view.open && !g->img.view.tex && !g->img.dying && (!w || !w->Active);
@@ -20941,6 +28738,77 @@ static b32 drivecheck(Gui *g, i32 chk)
         ViewMsg *m = lastthink(v);
         return m && !m->prov && !v->busy && !m->collapsed && !m->chosen && g->thinkrows>0;
     }
+    case CHK_THINKTAIL: {
+        // Its header with its count, and under it a window of tail_lines,
+        // full, cut from more than it holds
+        ViewMsg *m = lastthink(v);
+        b32      ok = m && m->prov && m->collapsed && m->peek && m->measured &&
+                      m->layout.h>m->h && m->h>0 && m->h<=v->peekh+0.5f &&
+                      g->tailsdrawn>0 && g->tailh==m->h && g->thinkrows>0 &&
+                      g->thinkcount==thinkcount(g, m);
+        Arena    a = g->frame;
+        Buf      b(&a, 96);
+        print(&b, "drive: reasoning's tail: ");
+        print(&b, (i64)(m ? m->h : -1));
+        print(&b, " of ");
+        print(&b, (i64)(m ? m->layout.h : -1));
+        print(&b, " px, window ");
+        print(&b, (i64)v->peekh);
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_TAILHELD: {
+        // Committed, its fold waiting, still the window it was
+        ViewMsg *m  = lastthink(v);
+        i64      in = m && m->holdto ? os_time(g->os) - (m->holdto - FOLD_HOLD) : -1;
+        b32      ok = m && !m->prov && !v->busy && m->collapsed && m->peek && m->holdto &&
+                      m->measured && m->h>0 && m->h==m->holdh && m->h>v->peekh-0.5f &&
+                      m->h<=v->peekh+0.5f && g->tailsdrawn>0 && g->tailh==m->h;
+        Arena    a = g->frame;
+        Buf      b(&a, 96);
+        print(&b, "drive: reasoning's waiting fold: ");
+        print(&b, (i64)(m ? m->h : -1));
+        print(&b, " px, ");
+        print(&b, in);
+        print(&b, " ms in");
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_CMDOPEN: {
+        // All 30 lines while it's quiet, the command's line before them,
+        // taller than a tail
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        return m && m->tool->name=="shell" && m->tool->status==VTOOL_RUNNING &&
+               !m->collapsed && m->nl>30 && m->measured && m->h>v->peekh;
+    }
+    case CHK_CMDHELD: {
+        // Folded, but still as tall as it was open: taller than a tail
+        ViewMsg *m  = lastof(v, VIEW_TOOL);
+        i64      in = m && m->holdto ? os_time(g->os) - (m->holdto - FOLD_HOLD) : -1;
+        b32      ok = m && m->tool->ended && m->collapsed && m->peek && m->holdto &&
+                      m->measured && m->h==m->holdh && m->h>v->peekh &&
+                      m->layout.h>=m->h && g->tailsdrawn>0;
+        Arena    a = g->frame;
+        Buf      b(&a, 96);
+        print(&b, "drive: a command's waiting fold: ");
+        print(&b, (i64)(m ? m->h : -1));
+        print(&b, " of ");
+        print(&b, (i64)(m ? m->layout.h : -1));
+        print(&b, " px, ");
+        print(&b, in);
+        print(&b, " ms in");
+        guilog(g, finish(&b));
+        return ok;
+    }
+    case CHK_CMDFOLDED: {
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        return m && m->tool->ended && m->collapsed && !m->peek && !m->holdto && m->h==0;
+    }
+    case CHK_TAILDONE: {
+        ViewMsg *m = lastthink(v);
+        return m && !m->prov && !v->busy && m->collapsed && !m->peek && !m->chosen &&
+               m->h==0 && !g->tailsdrawn && g->thinkrows>0;
+    }
     case CHK_THINKREFOLD: {
         // The one opened by a click stays open, the rest fold
         i32 opened = 0, wrong = 0;
@@ -20955,6 +28823,17 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_COPYBTN:
         return g->rects[RECT_CODECOPY].x1 > g->rects[RECT_CODECOPY].x0;
+    case CHK_RUNBTN: {
+        b32 shown = g->rects[RECT_CODERUN].x1 > g->rects[RECT_CODERUN].x0;
+        if (!shown || g->drivecodemsg<0) {
+            guilog(g, "drive: no Run button");
+            return 0;
+        }
+        Arena   a  = g->frame;
+        CodeRun cr = coderun(g, g->view, &a, g->drivecodemsg, g->drivecodeblk);
+        guilog(g, concat(&a, "drive: Run's why: ", cr.why.len ? cr.why : Str("none")));
+        return cr.kind && !cr.why.len;
+    }
     case CHK_CODECOPIED: {
         // The code without its last newline, as a triple click copies it
         Str want = g->drivecode;
@@ -20964,15 +28843,57 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_COPYQUIET:
         // Copied back to Copy at its deadline: that frame and its settling,
         // the probe's, and the checklist's own at the mark and the check
-        return !g->copiedshown && drivequiet(g, "after Copied", 5);
+        return !g->copiedshown && drivequiet(g, g->frame, "after Copied", 5);
+    case CHK_FRESHLAYOUT: {
+        // Each message laid out at this width and size, laid out again
+        // with no cache: the same runs where the same, so that none was
+        // measured at another size (as a zoom once left inline code)
+        Arena a   = g->frame;
+        i32   bad = -1, n = 0;
+        for (i32 i = 0; i<v->msgs.len && bad<0; i++) {
+            ViewMsg *m = &v->msgs[i];
+            if (!m->measured || m->layoutgen!=v->c->gen || m->layoutw!=v->lastw ||
+                    m->layoutver!=m->ver || !m->layout.blocks.len) {
+                continue;
+            }
+            LayoutCache *nc    = 0;
+            MsgLayout    fresh = layoutmsg(&nc, &a, &g->measure, msgdoc(v, i),
+                                           v->lastw, g->scale);
+            MsgLayout   *ml    = &m->layout;
+            b32 same = fresh.h==ml->h && fresh.blocks.len==ml->blocks.len;
+            for (iz k = 0; same && k < ml->blocks.len; k++) {
+                BlockLayout *x = ml->blocks[k].bl, *y = fresh.blocks[k].bl;
+                same = x->runs.len == y->runs.len;
+                for (iz r = 0; same && r < x->runs.len; r++) {
+                    same = x->runs[r].x==y->runs[r].x && x->runs[r].w==y->runs[r].w;
+                }
+            }
+            bad = same ? -1 : i;
+            n++;
+        }
+        Buf b(&a, 128);
+        print(&b, "drive: ");
+        print(&b, (i64)n);
+        print(&b, " layouts compared");
+        if (bad >= 0) {
+            print(&b, ", message ");
+            print(&b, (i64)bad);
+            print(&b, "'s not as fresh");
+        }
+        guilog(g, finish(&b));
+        return n>0 && bad<0;
+    }
     case CHK_REFLOW: {
         GuiSession *gs  = g->sess;
         Anchor      was = g->driveanchor;
         if (!gs || !gs->win || was.msg<0) {
             return 0;
         }
+        // A new text size scales how far into its line the edge is
+        f64 r = g->drivesize>0 ? g->fonts.size/g->drivesize : 1;
+        was.dy *= r;
         Anchor now = viewanchor(v, &g->measure, v->lastw, g->scale, v->head, gs->win->Scroll.y);
-        b32    ok  = now.msg==was.msg && now.dy-was.dy<1.5 && was.dy-now.dy<1.5;
+        b32    ok  = now.msg==was.msg && now.dy-was.dy<1.5*r && was.dy-now.dy<1.5*r;
         if (ok && was.off>=0) {
             Doc       *d  = msgdoc(v, now.msg);
             MsgLayout *ml = msglayout(v, now.msg, &g->measure, v->lastw, g->scale);
@@ -20995,6 +28916,39 @@ static b32 drivecheck(Gui *g, i32 chk)
         guilog(g, finish(&b));
         return ok;
     }
+    case CHK_FOLDKEPT: {
+        // Folds and opens all over the transcript: the line at the top
+        // edge stays there, or its message's header if it folded
+        GuiSession *gs  = g->sess;
+        Anchor      was = g->driveanchor;
+        if (!gs || !gs->win || was.msg<0) {
+            return 0;
+        }
+        Anchor now = viewanchor(v, &g->measure, v->lastw, g->scale, v->head, gs->win->Scroll.y);
+        b32    ok  = now.msg==was.msg && now.off==was.off &&
+                     now.dy-was.dy<1.5 && was.dy-now.dy<1.5;
+        if (!ok && now.msg==was.msg && now.off<0 && v->msgs[now.msg].collapsed) {
+            ok = now.dy<1.5;
+        }
+        Arena a = g->frame;
+        Buf   b(&a, 128);
+        print(&b, "drive: the top edge after folds: message ");
+        print(&b, (i64)now.msg);
+        print(&b, " for ");
+        print(&b, (i64)was.msg);
+        print(&b, ", offset ");
+        print(&b, (i64)now.off);
+        print(&b, " for ");
+        print(&b, (i64)was.off);
+        print(&b, ", ");
+        printfloat(&b, now.dy, 1);
+        print(&b, " px for ");
+        printfloat(&b, was.dy, 1);
+        print(&b, ", room past the end ");
+        printfloat(&b, v->slack, 1);
+        guilog(g, finish(&b));
+        return ok;
+    }
     case CHK_TOOLSOPEN:  return g->toolset==TOOLS_OPEN && toolsas(v, 0);
     case CHK_TOOLSFOLD:  return g->toolset==TOOLS_FOLD && toolsas(v, 1);
     case CHK_TOOLSAUTO:  return g->toolset==TOOLS_AUTO && !v->showtools && !v->foldshell &&
@@ -21011,16 +28965,17 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_FOUND:
         g->drivefound = g->search->cur;
         return g->search->hits.len==2 && v->msgs[g->search->hits[0].msg].role==VIEW_THINK &&
-               hitshown(g);
+               hitshown(g) && findcountshown(g);
     case CHK_FOUNDNEXT: {
         ViewSearch *s = g->search;
-        return s->hits.len==2 && s->cur==(g->drivefound+1)%2 && hitshown(g);
+        return s->hits.len==2 && s->cur==(g->drivefound+1)%2 && hitshown(g) &&
+               findcountshown(g);
     }
     case CHK_FOUNDPREV:
-        return g->search->cur==g->drivefound && hitshown(g);
+        return g->search->cur==g->drivefound && hitshown(g) && findcountshown(g);
     case CHK_FINDQUIET:
         return g->findopen && !g->findactive && g->search->hits.len==2 &&
-               drivequiet(g, "with the find bar's matches shown", 3);
+               drivequiet(g, g->frame, "with the find bar's matches shown", 3);
     case CHK_FINDHIDDEN:
         return g->findopen && !g->search->hits.len;
     case CHK_FINDCLOSED:
@@ -21040,6 +28995,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_GAUGE:      return g->gaugeshown == 1;
     case CHK_GAUGEAMBER: return g->gaugeshown == 2;
+    case CHK_GAUGECOUNT: return g->gaugeshown == 3;
     case CHK_IMGQUIET: {
         // The probe's, and the overlay's numbers if shown
         i64   n     = g->total.frames - g->driveframes;
@@ -21047,12 +29003,15 @@ static b32 drivecheck(Gui *g, i32 chk)
         i64   other = (g->metricsshown ? 4*us/1000000 : 0) + 2 +
                       3*(g->saves - g->marksaves);  // a save's, and a probe after
         Arena a     = g->frame;
-        Buf   b(&a, 96);
+        Buf   b(&a, 512);
         print(&b, "drive: frames with screenshots shown: ");
         print(&b, n);
         print(&b, " in ");
         printfloat(&b, (f64)us/1e6, 1);
         print(&b, " s");
+        if (n > other) {
+            quietwhy(g, &b);
+        }
         guilog(g, finish(&b));
         return n <= other;
     }
@@ -21151,6 +29110,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CARET:
     case CHK_CMENU:
     case CHK_SELALL:
+    case CHK_PROMPTSEL:
     case CHK_CLIPBOARD:
     case CHK_NOTE:
     case CHK_MARK:
@@ -21181,7 +29141,8 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_MODELS:
         return g->modelsshown;
     case CHK_COMPACTED: {
-        // The card, and the focus asked for on it, in full in its body
+        // The card, and the focus asked for on it, in full in its body,
+        // saying the summary rebuilt the system prompt (#57)
         Arena    a     = g->frame;
         ViewMsg *m     = lastof(v, VIEW_COMPACT);
         Str      focus = g->ops[g->drivepc-1].text;
@@ -21189,6 +29150,10 @@ static b32 drivecheck(Gui *g, i32 chk)
                                 startswith(m->text, concat(&a, "**Focus:** ", focus))));
         if (m && !ok) {
             guilog(g, concat(&a, "drive: the compaction card's focus: ", m->card->focus));
+        }
+        if (m && m->card->kind=="summary" && !m->card->rebuilt) {
+            guilog(g, "drive: the compaction card says no prompt rebuilt");
+            ok = 0;
         }
         return ok;
     }
@@ -21231,8 +29196,10 @@ static b32 drivecheck(Gui *g, i32 chk)
         b32 found = find(in, text) >= 0;
         b32 absent = chk==CHK_NOSIDE || chk==CHK_NOINI;
         if (absent == found) {
-            Arena a = g->frame;
-            guilog(g, concat(&a, "drive: the sidebar:\n", Str{g->sidedump, g->sidelen}));
+            Arena a  = g->frame;
+            b32   fi = chk==CHK_SIDEINI || chk==CHK_NOINI;
+            guilog(g, fi ? concat(&a, "drive: the layout file:\n", in)
+                         : concat(&a, "drive: the sidebar:\n", Str{g->sidedump, g->sidelen}));
             guilog(g, concat(&a, "drive: the latest error: ", g->lasterr));
         }
         return absent != found;
@@ -21260,6 +29227,13 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_DELCOUNT:
         return (f32)g->delcount == g->ops[g->drivepc-1].dx;
+    case CHK_GONEVIEWS: {
+        i32 n = 0;
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            n += s->gone && s->view;
+        }
+        return (f32)n == g->ops[g->drivepc-1].dx;
+    }
     case CHK_TRASHTOAST:
         return (f32)(g->trashtoast.host != 0) == g->ops[g->drivepc-1].dx;
     case CHK_FORKED:
@@ -21344,7 +29318,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_MODAL:         return ImGui::GetTopMostPopupModal() != 0;
     case CHK_NOMODAL:       return !ImGui::GetTopMostPopupModal() && c.DimBgRatio==0;
     case CHK_SPLIT: {
-        ImVec2 p = targetpos(g, T_SPLITTER);
+        ImVec2 p = targetpos(g, g->frame, T_SPLITTER);
         return p.x>0 && p.x < g->splitx - 40;
     }
     case CHK_FIRSTSIZE:     return firstsizecheck(g);
@@ -21352,8 +29326,9 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_DOCKTREE:      return docktreecheck(g);
     case CHK_COMPACT:       return compactcheck(g);
     case CHK_FOCUSED:       return focuscheck(g);
-    case CHK_LAYOUTBACK:    return layoutbackcheck(g, g->ops[g->drivepc-1].text);
+    case CHK_LAYOUTBACK:    return layoutbackcheck(g, g->frame, g->ops[g->drivepc-1].text);
     case CHK_HELPTAB:       return tabselected("Help");
+    case CHK_HELPLOOSE:     return helploose(g);
     case CHK_TRANSCRIPTTAB: return tabselected("Transcript");
     case CHK_JOBSTAB:       return tabselected("Jobs") && g->jobsvisible;
     case CHK_NAVWIN:        return c.NavWindowingTarget != 0;
@@ -21484,6 +29459,23 @@ static b32 drivecheck(Gui *g, i32 chk)
         return u && u->label.len && u->text=="Use the left door." &&
                a && find(a->text, "Steered")>=0 && find(a->text, "left door")>=0;
     }
+    case CHK_CONTINUED: {
+        b32 noted = 0;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            noted |= v->msgs[i].role==VIEW_NOTE && v->msgs[i].label=="Continued";
+        }
+        return noted && !v->busy && !v->paused && !v->contmsg;
+    }
+    case CHK_NOTED: {
+        ViewMsg *n = lastmsg(g, VIEW_NOTE);
+        Cut      c = cut(g->ops[g->drivepc-1].text, '|');
+        b32      ok = n && startswith(n->text, c.head) && (!c.ok || find(n->text, c.tail)>=0);
+        if (!ok && n) {
+            Arena a = g->frame;
+            guilog(g, concat(&a, "drive: the latest note: ", n->text));
+        }
+        return ok && !v->busy;
+    }
     case CHK_CANCELLED: {
         ViewMsg  *n = lastmsg(g, VIEW_NOTE);
         ViewTool *s = lasttool(g, "shell");
@@ -21502,6 +29494,8 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_STILLBUSY:
         return v->busy && !g->quitting;
+    case CHK_ESCHINT:
+        return g->eschintshown == (g->ops[g->drivepc-1].dx!=0);
     case CHK_REPLAYED: {
         b32 user = 0, said = 0;
         for (iz i = 0; i < v->msgs.len; i++) {
@@ -21539,8 +29533,17 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_WORKED:
         return g->workedshown;
     case CHK_RAILFOLD:
+        // and its header where the fold left it, though near the end
+        if (g->flashmsg==g->railfold && __builtin_fabsf(g->flashy - g->flashy0) >= 1) {
+            Arena a = g->frame;
+            Buf   b(&a, 96);
+            print(&b, "drive: the folded header moved by ");
+            print(&b, (i32)(g->flashy - g->flashy0));
+            guilog(g, finish(&b));
+        }
         return g->railfold>0 && g->railfold<=v->msgs.len &&
-               v->msgs[g->railfold-1].collapsed && g->railseen;
+               v->msgs[g->railfold-1].collapsed && g->railseen &&
+               g->flashmsg==g->railfold && __builtin_fabsf(g->flashy - g->flashy0) < 1;
     case CHK_RAILOPEN:
         return g->railfold>0 && g->railfold<=v->msgs.len &&
                !v->msgs[g->railfold-1].collapsed;
@@ -21548,8 +29551,39 @@ static b32 drivecheck(Gui *g, i32 chk)
         return find(g->cfgstatus, "already exists")>=0 && !g->cfgset;
     case CHK_ROQUIET:
         return g->sess && g->sess->readonly && v->busy && !g->roclock;
-    case CHK_DIAGS: {
+    case CHK_CFGSAVED:
+        return startswith(g->cfgstatus, "Saved");
+    case CHK_DIAGCOPY: {
+        Arena a = g->frame;
         Json *d = jsonget(g->cfg, "diags")->child;
+        if (!d || !g->cfgdiag) return 0;
+        Buf b(&a, 256);
+        print(&b, jsonstr(jsonget(d, "file")));
+        putbyte(&b, ':');
+        print(&b, jsonint(jsonget(d, "line"), 0));
+        putbyte(&b, ':');
+        print(&b, jsonint(jsonget(d, "col"), 0));
+        print(&b, ": ");
+        print(&b, jsonstr(jsonget(d, "severity")));
+        print(&b, ": ");
+        print(&b, jsonstr(jsonget(d, "message")));
+        putbyte(&b, '\n');
+        Str want = finish(&b);
+        Str got  = driveclipboard(g, want);
+        return startswith(got, want);
+    }
+    case CHK_DIAGS: {
+        // With text, any diagnostic saying it; else the first, of colour
+        Str   want = g->ops[g->drivepc-1].text;
+        Json *d    = jsonget(g->cfg, "diags")->child;
+        if (want.len) {
+            for (; d; d = d->next) {
+                if (find(jsonstr(jsonget(d, "message")), want) >= 0) {
+                    return 1;
+                }
+            }
+            return 0;
+        }
         return d && jsonstr(jsonget(d, "file")).len && jsonint(jsonget(d, "line"), 0)>0 &&
                find(jsonstr(jsonget(d, "message")), "colour")>=0;
     }
@@ -21595,7 +29629,13 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_LIGHT: return themeshown(g, &themelight);
     case CHK_DARK:  return themeshown(g, &themedark);
-    case CHK_GRUVBOX: return themeshown(g, &themegruvbox);
+    case CHK_THEMENAMED: {
+        // "NAME", or "NAME|#rrggbb", its panel's color
+        Cut      c   = cut(g->ops[g->drivepc-1].text, '|');
+        CfgColor col = cfgcolor(c.tail);
+        return g->themehas && g->themename==c.head && themeshown(g, &g->themecustom) &&
+               (!c.ok || (col.ok && g->pal->panel==rgb(col.r, col.g, col.b)));
+    }
     case CHK_THEMEQUIET: {
         // Two frames recolor (docked windows take their background a
         // frame late), one settles; with the probe's, the overlay's new
@@ -21695,14 +29735,42 @@ static b32 drivecheck(Gui *g, i32 chk)
         Str   page = g->cfgdiag ? Str("diagnostics") : cfgpagekey(&a, g->cfgpkind, g->cfgpname);
         return page == want;
     }
-    case CHK_CFGVAL: {
+    case CHK_CFGVAL:
+        return checkcfgval(g, g->ops[g->drivepc-1].text);
+    case CHK_SELTEXT: {
+        // Glyphs of that color in the item's rectangle, in the frame last
+        // drawn; the field's own text is in another
+        Named *n = 0;
+        for (i32 i = 0; !n && i < g->nnamed; i++) {
+            Named *k = &g->named[i];
+            n = Str{k->name, k->len}==g->ops[g->drivepc-1].text ? k : 0;
+        }
+        ImDrawData *dd = ImGui::GetDrawData();
+        u32 col = ImGui::GetColorU32(g->pal->seltext);
+        if (!n || !dd || col==ImGui::GetColorU32(ImGuiCol_Text)) {
+            return 0;
+        }
+        iz found = 0;
+        for (ImDrawList *dl : dd->CmdLists) {
+            for (ImDrawVert &v : dl->VtxBuffer) {
+                found += v.col==col && v.pos.x>=n->r.x0 && v.pos.x<=n->r.x1 &&
+                         v.pos.y>=n->r.y0 && v.pos.y<=n->r.y1;
+            }
+        }
+        return found >= 4;
+    }
+    case CHK_CFGSAID:
+        return startswith(g->cfgstatus, g->ops[g->drivepc-1].text);
+    case CHK_CFGREAD: {
         Cut kind = cut(g->ops[g->drivepc-1].text, ' ');
         Cut name = cut(kind.tail, ' ');
         Cut key  = cut(name.tail, '=');
         for (iz i = 0; i < g->cfgrows.len; i++) {
             CfgRow *r = &g->cfgrows[i];
             if (r->kind==kind.head && r->name==name.head && r->key==key.head) {
-                return r->value == key.tail;
+                Arena a    = g->frame;
+                Str   read = r->read ? cfgrowread(&a, r) : Str{};
+                return read == key.tail;
             }
         }
         return 0;
@@ -21839,10 +29907,14 @@ static b32 drivecheck(Gui *g, i32 chk)
         GuiSession *p    = g->drivemain;
         ViewMsg    *m    = p && p->view ? lastof(p->view, VIEW_TOOL) : 0;
         Str         dump = {g->sidedump, g->sidelen};
-        Str         line = concat(&a, concat(&a, "S ", sesstitle(k ? k : p)), "@\n");
-        return k && p && k->host->kind==GH_REMOTE && k->host->name=="far" &&
-               k->view->remote && sessup(g, k)==p && m && m->tool->name=="task" &&
-               m->tool->host=="far" && m->tool->child==k->sid && find(dump, line)>0;
+        if (!k || !p) {
+            return 0;  // until both appear: sesstitle takes no null
+        }
+        Str line = concat(&a, concat(&a, "S ", sesstitle(k)), "@\n");
+        return k->host->kind==GH_REMOTE && k->host->name=="far" &&
+               k->view && k->view->remote && sessup(g, k)==p && m &&
+               m->tool->name=="task" && m->tool->host=="far" &&
+               m->tool->child==k->sid && find(dump, line)>0;
     }
     case CHK_FARREPORT: {
         Arena       a = g->frame;
@@ -21873,6 +29945,16 @@ static b32 drivecheck(Gui *g, i32 chk)
             open += s->view && s->host->kind==GH_REMOTE && sessup(g, s)==g->drivemain;
         }
         return g->drivemain && !g->drivemain->view && !open;
+    }
+    case CHK_FARKIDCLOSED: {
+        i32 kids = 0, open = 0;
+        for (GuiSession *s = g->sessions; s; s = s->next) {
+            b32 kid = s->host->kind==GH_REMOTE && sessup(g, s)==g->drivemain;
+            kids += kid;
+            open += kid && s->view;
+        }
+        return g->drivemain && g->drivemain->view && g->sess==g->drivemain &&
+               kids && !open;
     }
     case CHK_PARENTSHOWN:
         return g->sess && g->sess==g->drivemain;
@@ -21971,13 +30053,16 @@ static b32 drivecheck(Gui *g, i32 chk)
                       3*(g->saves - g->marksaves);  // a save's, and a probe after
         b32   show  = chk == CHK_JOBSDRAWN;
         Arena a     = g->frame;
-        Buf   b(&a, 128);
+        Buf   b(&a, 512);
         print(&b, "drive: frames while a job prints, the Jobs tab ");
         print(&b, show ? Str("shown: ") : Str("hidden: "));
         print(&b, n);
         print(&b, " in ");
         printfloat(&b, (f64)us/1e6, 1);
         print(&b, " s");
+        if (!show && n>other) {
+            quietwhy(g, &b);
+        }
         guilog(g, finish(&b));
         if (show) {
             return tabselected("Jobs") && g->jobsvisible && n>0 &&
@@ -22055,6 +30140,11 @@ static b32 drivecheck(Gui *g, i32 chk)
                m->card->count>0 && find(m->text, "SUMMARY-")>=0 &&
                g->rects[RECT_COMPACTHDR].x1>0;
     }
+    case CHK_PLANCLEARED: {
+        ViewMsg *m = lastof(v, VIEW_COMPACT);
+        return m && m->card->why=="plan" && m->card->count>0 &&
+               find(m->text, "## Approved plan")>=0;
+    }
     case CHK_COMPACTOPEN: {
         ViewMsg *m = lastof(v, VIEW_COMPACT);
         return m && !m->collapsed && m->measured && m->h>0;
@@ -22069,7 +30159,7 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_INFO:
         return c.OpenPopupStack.Size>0 && g->infoshown>=1 && g->infoagents>=1 &&
-               g->infomems>=1 && g->infowork;
+               g->infomems>=1 && g->infowork && g->infocmds;
     case CHK_QUEUED:
         return g->queuedshown && v->state==LIVE_QUEUED && v->queuepos==1;
     case CHK_FALLBACK:
@@ -22077,6 +30167,14 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_CLOSEBG: {
         Rect r = g->rects[RECT_CLOSEBG];
         return r.x1>r.x0 && !g->whynobg.len && running(g)==1;
+    }
+    case CHK_CLOSEJOBS: {
+        // Asked for by a session between turns, its job running: the
+        // background offered (enabled or not, as the engine allows)
+        ImGuiWindow *w = ImGui::GetTopMostPopupModal();
+        Rect         r = g->rects[RECT_CLOSEBG];
+        return w && find({(u8 *)w->Name, (iz)__builtin_strlen(w->Name)}, "Quit")>=0 &&
+               r.x1>r.x0 && !running(g) && jobbing(g)==1 && g->closejobs==1;
     }
     case CHK_SHED: {
         // Registered, listening, and nothing drawn any more
@@ -22106,9 +30204,11 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_KEYLOST:
         // Frames since the mark: the probe's and the script's own
         return !ImGui::IsKeyDown(ImGuiKey_G) &&
-               drivequiet(g, "2 s after a key's release was lost", 2);
-    case CHK_PLANMODE:
-        return g->sess && v->plan==(b32)g->ops[g->drivepc-1].dx;
+               drivequiet(g, g->frame, "2 s after a key's release was lost", 2);
+    case CHK_PLANMODE: {
+        DriveOp *op = &g->ops[g->drivepc-1];
+        return g->sess && v->plan==(b32)op->dx && (!op->text.len || v->role==op->text);
+    }
     case CHK_BYPASS: {
         // In Bypass, the session bar's mode list's label in red
         b32 want = (b32)g->ops[g->drivepc-1].dx;
@@ -22154,15 +30254,26 @@ static b32 drivecheck(Gui *g, i32 chk)
                got==g->ops[g->drivepc-1].text;
     }
     case CHK_GITQUIET:
-        return g->changesshown && drivequiet(g, "idle with the changes shown", 2);
+        return g->changesshown && drivequiet(g, g->frame, "idle with the changes shown", 2);
     case CHK_TERMFOCUS:
         return g->termfocused && GImGui->ActiveId==g->termid;
     case CHK_TERMSCREEN: {
         Arena a      = g->frame;
         Str   screen = termscreen(g, &a);
-        b32   ok     = find(screen, g->ops[g->drivepc-1].text) >= 0;
+        b32   absent = g->ops[g->drivepc-1].dx != 0;
+        b32   ok     = (find(screen, g->ops[g->drivepc-1].text) >= 0) != absent;
         if (!ok) {
             guilog(g, concat(&a, "drive: the terminal shows:\n", screen));
+        }
+        return ok;
+    }
+    case CHK_TERMHELD: {
+        Arena a      = g->frame;
+        Str   screen = termheldscreen(g, &a);
+        b32   absent = g->ops[g->drivepc-1].dx != 0;
+        b32   ok     = screen.data && (find(screen, g->ops[g->drivepc-1].text) >= 0) != absent;
+        if (!ok) {
+            guilog(g, concat(&a, "drive: the terminal holds:\n", screen));
         }
         return ok;
     }
@@ -22245,16 +30356,22 @@ static b32 drivecheck(Gui *g, i32 chk)
         return (f32)(v.total - tt->rows) == g->ops[g->drivepc-1].dx;
     }
     case CHK_TERMHOME: {
-        // With dx, a tab of Plan's node (Standard); else the lower side of
-        // a vertical split, near its share, whose upper side holds the
-        // prompt (Compact's even split, or dockaddterm's)
+        // With dx 1, a tab of Plan's node (Standard); with dx 2, a tab of
+        // the prompt's (Compact), shown, the tab text names in front if any; else
+        // the lower side of a vertical split, near its share, whose upper
+        // side holds the prompt (dockaddterm's)
         ImGuiWindow   *w = ImGui::FindWindowByName(panenames[PANE_TERMINAL]);
         ImGuiWindow   *p = ImGui::FindWindowByName(panenames[PANE_PROMPT]);
         ImGuiDockNode *n = w ? w->DockNode : 0;
         ImGuiDockNode *s = n ? n->ParentNode : 0;
-        if (g->ops[g->drivepc-1].dx != 0) {
+        if (g->ops[g->drivepc-1].dx == 1) {
             ImGuiWindow *plan = ImGui::FindWindowByName(panenames[PANE_PLAN]);
             return n && plan && plan->DockNode==n;
+        } else if (g->ops[g->drivepc-1].dx == 2) {
+            Arena a     = g->frame;
+            Str   front = g->ops[g->drivepc-1].text;
+            return n && p && p->DockNode==n && g->panes[PANE_TERMINAL] &&
+                   (!front.len || tabselected(cstr0(&a, front)));
         }
         if (!s || !p || !p->DockNode || s->SplitAxis!=ImGuiAxis_Y || s->ChildNodes[1]!=n) {
             return 0;
@@ -22283,7 +30400,7 @@ static b32 drivecheck(Gui *g, i32 chk)
         for (i32 i = 0; s && i<s->terms.n; i++) {
             print(&b, i ? Str("|") : Str(""));
             print(&b, i==s->terms.front ? Str("*") : Str(""));
-            print(&b, termlabel(s->terms.tabs[i]));
+            termlabel(&b, s->terms.tabs[i]);
         }
         Str got = finish(&b);
         if (!(got == g->ops[g->drivepc-1].text)) {
@@ -22294,8 +30411,90 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_TERMCOUNT:
         return (f32)drivetermcount(g) == g->ops[g->drivepc-1].dx;
+    case CHK_RUNTO:
+        return driverunto(g, g->frame, g->ops[g->drivepc-1].text, 1);
+    case CHK_TERMCWD: {
+        TermTab *tt  = termfront(g);
+        Str      cwd = tt ? Str{tt->cmds->cwd, tt->cmds->cwdlen} : Str{};
+        Arena    a   = g->frame;
+        guilog(g, concat(&a, "drive: the front tab's folder ", cwd));
+        b32 ends = cwd.len>0 && endswith(cwd, g->ops[g->drivepc-1].text);
+        return g->ops[g->drivepc-1].dx!=0 ? cwd.len>0 && !ends : ends;
+    }
+    case CHK_TERMCMD: {
+        TermTab *tt = termfront(g);
+        Arena    a  = g->frame;
+        Str      got = tt ? termcmddrive(&a, tt, (i64)g->ops[g->drivepc-1].dx) : Str("-");
+        guilog(g, concat(&a, "drive: the front tab's command ", got));
+        return got == g->ops[g->drivepc-1].text;
+    }
+    case CHK_ATTFILE: {
+        DriveOp *op = &g->ops[g->drivepc-1];
+        AttBox  *x  = g->sess ? g->sess->att : 0;
+        i32      n  = x ? x->len : 0;
+        if (n!=(i32)op->dx || !n) {
+            return n==(i32)op->dx;
+        }
+        AttImage *m  = &x->imgs[n-1];
+        Cut       c  = cut(op->text, '|');
+        b32       ok = m->file && m->label==c.head;
+        guilog(g, concat(&g->frame, "drive: attached ", m->label));
+        while (ok && c.ok) {
+            c  = cut(c.tail, '|');
+            ok = contains(m->data, c.head);
+        }
+        if (!ok) {
+            guilog(g, concat(&g->frame, "drive: it holds ", m->data));
+        }
+        return ok;
+    }
+    case CHK_TERMKIND: {
+        TermTab *tt   = termfront(g);
+        Str      want = g->ops[g->drivepc-1].text;
+        i32      kind = want=="sh" ? TERMK_SH : want=="ps" ? TERMK_PS :
+                        want=="cmd" ? TERMK_CMD : TERMK_OTHER;
+        b32      hook = g->ops[g->drivepc-1].dx != 0;
+        Arena    a    = g->frame;
+        Buf      b(&a, 128);
+        print(&b, "drive: the front tab's shell's kind ");
+        print(&b, tt ? (i64)tt->kind : -1);
+        print(&b, tt && tt->hooked ? Str(", hooked") : Str(""));
+        print(&b, tt && tt->marked ? Str(", marked") : Str(""));
+        guilog(g, finish(&b));
+        return tt && tt->kind==kind && (!hook || (tt->hooked && tt->marked));
+    }
+    case CHK_FILELINE:
+    case CHK_FILEBAND:
+    case CHK_FILEROWS:
+    case CHK_FILETABS:
+    case CHK_FILEMODE:
+    case CHK_FILENOTE:
+    case CHK_FILEASKERR:
+    case CHK_FILEASKFIELD:
+    case CHK_FILESHOWN:
+    case CHK_FILEBODIES:
+    case CHK_FILEQUIET:
+    case CHK_LINKTIP:
+    case CHK_FILEPATH:
+    case CHK_CLIPEND:
+    case CHK_FILETOP:
+    case CHK_TOOLPATHFOLD:
+    case CHK_FILETEXT:
+    case CHK_FILEHOST:
+    case CHK_EDITJUMP:
+    case CHK_EDITWHY:
+    case CHK_REVEALED:
+    case CHK_FILELINK:
+    case CHK_FILEIMAGE:
+    case CHK_FILEFIND:
+    case CHK_FILESPOT:
+        return drivefilecheck(g, chk);
     case CHK_TERMQUIET:
-        return g->panes[PANE_TERMINAL] && drivequiet(g, "idle with the terminal shown", 2);
+        // A file opened before (an editor's) saves the layout up to 5 s
+        // later: a save's frame, and a probe after
+        return g->panes[PANE_TERMINAL] &&
+               drivequiet(g, g->frame, "idle with the terminal shown",
+                          2 + 3*(g->saves - g->marksaves));
     case CHK_TERMFORCE: {
         DriveOp *op = &g->ops[g->drivepc-1];
         g->termforcecols = (i32)op->dx;
@@ -22335,6 +30534,14 @@ static b32 drivecheck(Gui *g, i32 chk)
     case CHK_HELPNARROW:
         return g->helpframe+3>=g->total.frames &&
                g->helpnarrow==(g->ops[g->drivepc-1].dx!=0);
+    case CHK_PANEWIDE: {
+        Str          name = g->ops[g->drivepc-1].text;
+        ImGuiWindow *w    = 0;
+        for (i32 i = 0; i < PANE_COUNT; i++) {
+            w = name==inistr(panenames[i]) ? ImGui::FindWindowByName(panenames[i]) : w;
+        }
+        return w && w->Active && w->Size.x >= (CFG_TWOPANE+40)*g->scale;
+    }
     case CHK_HELPCOPY: {
         // Copied as text, and as Markdown the page's file, byte for byte
         Arena    a = g->frame;
@@ -22360,6 +30567,27 @@ static b32 drivecheck(Gui *g, i32 chk)
         i32 k = planask(v);
         return g->sess && g->edsess==g->sess && g->edplan && g->edproc && k>=0 &&
                g->edreq==v->msgs[k].tool->req && planediting(g, g->sess, g->edreq);
+    }
+    case CHK_PLANREADING: {
+        i32 k     = planask(v);
+        b32 named = 0;
+        for (i32 i = 0; i < g->nnamed; i++) {
+            named |= Str{g->named[i].name, g->named[i].len} == "plan reading";
+        }
+        return g->sess && !g->edproc && k>=0 && named &&
+               planreading(g, g->sess, v->msgs[k].tool->req);
+    }
+    case CHK_PLANTAB: {
+        i32 k = planask(v);
+        return g->sess && g->sess->plantab && !g->edproc && k>=0 &&
+               planediting(g, g->sess, v->msgs[k].tool->req);
+    }
+    case CHK_UNREAD:
+        return unreadcheck(g, g->frame, g->ops[g->drivepc-1].text);
+    case CHK_SESSUNREAD: {
+        GuiSession *s    = g->drivemain;
+        b32         want = g->ops[g->drivepc-1].dx != 0;
+        return s && sessunread(g, s)==want && s->boldrow==want;
     }
     case CHK_PLANPLAIN:
         return g->sess && g->edsess==g->sess && g->edplan && g->edproc &&
@@ -22388,11 +30616,15 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_NOTIFY:
         return g->notify == (u32)g->ops[g->drivepc-1].dx;
+    case CHK_AWAKE:
+        return g->awake == (g->ops[g->drivepc-1].dx != 0);
     case CHK_TERMRAN: {
-        DriveOp *op = &g->ops[g->drivepc-1];
-        Arena    a  = g->frame;
+        DriveOp *op   = &g->ops[g->drivepc-1];
+        Arena    a    = g->frame;
+        Cut      alts = cut(op->text, '|');  // a Windows host's launch differs
+        Str      want = alts.ok && g->sess && hostwin(g->sess->host) ? alts.tail : alts.head;
         guilog(g, concat(&a, "drive: terminal: ", g->termline));
-        return g->terms==(i32)op->dx && g->termline.len && find(g->termline, op->text)>=0 &&
+        return g->terms==(i32)op->dx && g->termline.len && find(g->termline, want)>=0 &&
                (op->dy==0 || g->termenv);
     }
     case CHK_PLANREVEAL: {
@@ -22407,8 +30639,12 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_PLANEDITED: {
         ViewMsg *m = lastmsg(g, VIEW_ASK);
+        DriveOp *op = &g->ops[g->drivepc-1];
+        // dx 1: read again through its engine, which for a far host that
+        // is this machine a read here would pass for
         return !g->edproc && g->planedits>0 && m && m->tool->kind=="plan" &&
-               m->tool->answer==VASK_PENDING && find(m->text, g->ops[g->drivepc-1].text)>=0;
+               m->tool->answer==VASK_PENDING && find(m->text, op->text)>=0 &&
+               (op->dx==0 || g->planreads>0);
     }
     case CHK_LAUNCHDIR:
         return g->sess && g->opendir.len && v->cwd==g->opendir && !v->nofolder &&
@@ -22441,7 +30677,9 @@ static b32 drivecheck(Gui *g, i32 chk)
         return h && h->up && h->thin && h->offered && g->offer.len && !g->offerempty;
     }
     case CHK_CTR:
-        return ctrcheck(g, g->ops[g->drivepc-1].text);
+        return ctrcheck(g, g->frame, g->ops[g->drivepc-1].text);
+    case CHK_THINSKILL:
+        return thinskill(g, g->frame, g->ops[g->drivepc-1].text);
     case CHK_VIA:
         // The view names this computer, as the session bar shows it
         return g->sess && g->sess->host->kind==GH_REMOTE && g->machine.len &&
@@ -22705,8 +30943,8 @@ static b32 drivecheck(Gui *g, i32 chk)
     }
     case CHK_BGBTN: {
         ViewMsg *m = lastof(v, VIEW_TOOL);
-        return m && m->tool->name=="shell" && bgrow(m->tool) && g->bgshown==1 &&
-               canbackground(g->sess);
+        return m && (m->tool->name=="shell" || m->tool->direct) && bgrow(m->tool) &&
+               g->bgshown==1 && canbackground(g->sess);
     }
     case CHK_BGTASKS: {
         i32 rows = 0;
@@ -22727,9 +30965,31 @@ static b32 drivecheck(Gui *g, i32 chk)
         }
         i32  mi  = m ? (i32)(m - v->msgs.data) : -1;
         Doc *d   = m && !m->collapsed ? msgdoc(v, mi) : 0;
-        return m && m->tool->name=="shell" && bgrow(m->tool) && g->bgshown==1 &&
-               g->stopshown==1 && bg.x1>0 && stp.x0>=bg.x1 && d && d->blocks.len &&
-               d->blocks[0].type==DOC_CODE && copyblock(v, &g->frame, mi, 0)==m->tool->cmd;
+        return m && (m->tool->name=="shell" || m->tool->direct) && bgrow(m->tool) &&
+               g->bgshown==1 && g->stopshown==1 && bg.x1>0 && stp.x0>=bg.x1 && d &&
+               d->blocks.len && d->blocks[0].type==DOC_CODE && copyblock(v, &g->frame, mi, 0)==m->tool->cmd;
+    }
+    case CHK_DIRECTROW: {
+        ViewMsg *m    = lastof(v, VIEW_TOOL);
+        Str      name = g->ops[g->drivepc-1].text;
+        return m && m->tool->direct && m->tool->name==name && m->tool->cmd.len &&
+               m->tool->summary==m->tool->cmd && !pathroot(m->tool->cmd, HOST_WINDOWS);
+    }
+    case CHK_CMDASK: {
+        ViewMsg *k = lastmsg(g, VIEW_ASK);
+        Rect     r = g->rects[RECT_ALLOW];
+        return k && k->tool->answer==VASK_PENDING && k->tool->use=="read" &&
+               k->tool->tool==g->ops[g->drivepc-1].text &&
+               pathroot(k->tool->path, HOST_WINDOWS) && r.x1>r.x0 &&
+               find(k->text, "It would run: ")>=0;
+    }
+    case CHK_CMDLINKED: {
+        ViewMsg *m = lastof(v, VIEW_TOOL);
+        Rect     r = g->rects[RECT_TOOLPATH];
+        return m && m->tool->direct && m->tool->name==g->ops[g->drivepc-1].text &&
+               m->tool->status==VTOOL_OK && m->tool->file.kind==FREF_PATH &&
+               endswith(m->tool->file.path, "listed.txt") && r.x1>r.x0 &&
+               g->toolpathmsg==(i32)(m - v->msgs.data);
     }
     case CHK_STOPPED: {
         ViewMsg *m = lastof(v, VIEW_TOOL);
@@ -22741,7 +31001,8 @@ static b32 drivecheck(Gui *g, i32 chk)
         ViewMsg *m = 0;
         for (iz i = v->msgs.len-1; !m && i >= 0; i--) {
             ViewTool *t = v->msgs[i].tool;
-            m = v->msgs[i].role==VIEW_TOOL && t->name=="shell" ? &v->msgs[i] : 0;
+            m = v->msgs[i].role==VIEW_TOOL && (t->name=="shell" || t->direct)
+              ? &v->msgs[i] : 0;
         }
         ViewJob *jb = m ? findjob(v, m->tool->job) : 0;
         return m && m->tool->status==VTOOL_BACKGROUND && jb && jb->call==m->tool->call &&
@@ -22774,6 +31035,21 @@ static b32 drivecheck(Gui *g, i32 chk)
         return g->sess && v && g->sess->host==g->main && g->pickwant.len &&
                g->picked==g->pickwant &&
                modelshown(&a, g->main, v->endpoint, v->model)==g->pickwant;
+    }
+    case CHK_RECENTROWS: {
+        Arena            a    = g->frame;
+        GuiHost         *h    = g->main;
+        Slice<ModelPick> p    = modelpicks(g, &a, h);
+        Slice<PickRow>   rows = pickrowsof(&a, p, &g->recent, recenthost(h), {});
+        RecentModel     *first = 0;
+        for (i32 i = 0; !first && i < g->recent.n; i++) {
+            first = g->recent.at[i].host==recenthost(h) ? &g->recent.at[i] : 0;
+        }
+        // The defaults' row, then the heading, then the newest
+        iz at = p.len && p[0].dflt ? 1 : 0;
+        return h->listgot && first && rows.len>at+1 && rows[at].pick<0 &&
+               rows[at].text=="Recent" && rows[at+1].recent &&
+               p[rows[at+1].pick].label==first->label;
     }
     case CHK_WSLLISTED: {
         b32 deb = 0, docker = 0;
@@ -23044,6 +31320,27 @@ static Str flatjpeg(Arena *a, i32 w, i32 h)
     return finish(&b);
 }
 
+// A file for OP_DROP to drop, as its name says: w by h pixels px as a
+// PNG, a flat gray JPEG (.jpg) of that size, a PDF (.pdf) of h pages, or
+// h numbered lines of text (.txt).
+static Str dropbody(Arena *a, Str name, u8 *px, i32 w, i32 h)
+{
+    if (endswith(name, ".jpg")) {
+        return flatjpeg(a, w, h);
+    } else if (endswith(name, ".pdf")) {
+        return droppdf(a, h);
+    } else if (endswith(name, ".txt")) {
+        Buf t(a, 64*(iz)h);
+        for (i32 i = 1; i <= h; i++) {
+            print(&t, "Line ");
+            print(&t, (i64)i);
+            print(&t, " of the dropped notes.\n");
+        }
+        return finish(&t);
+    }
+    return pngencodez(a, px, w, h, 0);
+}
+
 static void drivestep(Gui *g)
 {
     ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
@@ -23081,12 +31378,20 @@ static void drivestep(Gui *g)
         g->driveat = I64MAX;  // the script is done
         return;
     }
+    i32 next = g->ops[g->drivepc].op;
+    if ((next==OP_TEXT || next==OP_TEXTCWD || next==OP_KEYDOWN) && uifocusowed()) {
+        // A field takes focus next frame, and ImGui drops the text that
+        // comes in the frame it does: type once it has, however long the
+        // frames before took to present
+        g->driveat = g->sched.now + 1;
+        return;
+    }
     DriveOp *op = &g->ops[g->drivepc++];
     GuiEvent e  = {};
     g->driveat  = g->sched.now + (i64)op->ms*1000;
     switch (op->op) {
     case OP_MOVE: {
-        ImVec2 p = targetpos(g, op->target);
+        ImVec2 p = targetpos(g, g->frame, op->target);
         if (op->target==T_SPLITTER && g->splitx==0) {
             g->splitx = p.x;
         }
@@ -23102,11 +31407,33 @@ static void drivestep(Gui *g)
     case OP_UP:
     case OP_RDOWN:
     case OP_RUP:
+    case OP_MDOWN:
+    case OP_MUP:
+    case OP_XDOWN:
+    case OP_XUP:
         e.kind   = GEV_BUTTON;
         e.x      = g->drivex;
         e.y      = g->drivey;
-        e.button = op->op==OP_RDOWN || op->op==OP_RUP;
-        e.down   = op->op==OP_DOWN || op->op==OP_RDOWN;
+        e.button = op->op==OP_RDOWN || op->op==OP_RUP ? 1
+                 : op->op==OP_MDOWN || op->op==OP_MUP ? 2
+                 : op->op==OP_XDOWN || op->op==OP_XUP ? 3 + (op->dx!=0) : 0;
+        e.down   = op->op==OP_DOWN || op->op==OP_RDOWN || op->op==OP_MDOWN ||
+                   op->op==OP_XDOWN;
+        if (op->op == OP_DOWN) {
+            // A drag's T_PRESSED moves go where their items are now: a
+            // reorder moves items under the drag, and a frame between
+            // its moves would place their names there
+            g->npress = 0;
+            // (past 8, a move goes nowhere and its step fails)
+            for (i32 k = g->drivepc; k < g->nops && g->ops[k].op!=OP_UP; k++) {
+                if (g->ops[k].op==OP_MOVE && g->ops[k].target==T_PRESSED &&
+                    g->npress < countof(g->pressop)) {
+                    g->pressop[g->npress] = k;
+                    g->pressat[g->npress] = namedpos(g, g->ops[k].text);
+                    g->npress++;
+                }
+            }
+        }
         os_guiinject(g->os, &e);
         if (e.down && g->tracedrive) {
             // What the press lands on, as of the last frame
@@ -23153,8 +31480,16 @@ static void drivestep(Gui *g)
         e.text = op->text;
         os_guiinject(g->os, &e);
         break;
+    case OP_EDITING:
+        e.kind = GEV_EDITING;
+        e.text = op->text;
+        e.x    = op->dx;
+        e.y    = op->dy;
+        os_guiinject(g->os, &e);
+        break;
     case OP_TEXTCWD:
         e.kind = GEV_TEXT;
+        g->fask.selall = g->fask.p.shown;
         e.text = g->drivecwd;  // null-terminated, from the command line
         if (op->text.len) {
             Str t = drivepath(g, &g->perm, op->text);
@@ -23197,6 +31532,14 @@ static void drivestep(Gui *g)
         e.kind = GEV_CLOSE;
         os_guiinject(g->os, &e);
         break;
+    case OP_DOCKWITH: {
+        Cut c = cut(op->text, ',');
+        for (i32 i = 0; i < PANE_COUNT; i++) {
+            g->dockpane = c.head==inistr(panenames[i]) ? i+1 : g->dockpane;
+            g->dockwith = c.tail==inistr(panenames[i]) ? i : g->dockwith;
+        }
+        scheddirty(&g->sched);
+    } break;
     case OP_FLOAT:
         for (i32 i = 0; i < PANE_COUNT; i++) {
             if (op->text == inistr(panenames[i])) {
@@ -23251,6 +31594,8 @@ static void drivestep(Gui *g)
     case OP_MARK:
         g->driveframes = g->total.frames;
         g->markcounts  = g->total;
+        for (i32 i = 0; i < DUE_COUNT; i++) g->markdue[i] = 0;
+        for (i32 i = 0; i < BUSY_COUNT; i++) g->markbusy[i] = 0;
         g->markat      = g->sched.now;
         g->marksaves   = g->saves;
         if (op->text.len) {
@@ -23269,7 +31614,30 @@ static void drivestep(Gui *g)
         break;
     case OP_NEWSESSION:
         guinew(g, g->main, g->drivecwd, {}, {}, op->text);  // in a role, if named
+        g->newmine = 0;  // not a jump of the user's
         break;
+    case OP_RMMODEL:
+        if (!g->bl || !os_remove(g->os, g->frame, g->bl->path)) {
+            guilog(g, "drive: FAIL could not remove the built-in model's file");
+            g->drivechecks++;
+            g->drivefails++;
+        }
+        break;
+    case OP_CFGSET: {
+        Arena a     = g->frame;
+        Str   rest  = op->text;
+        Str   kind  = cfgnextword(&rest);
+        Str   name  = cfgnextword(&rest);
+        Str   key   = cfgnextword(&rest);
+        Str   value = os_getenv(g->os, &a, cfgnextword(&rest));
+        if (!value.len) {
+            guilog(g, "drive: FAIL no value in the environment for OP_CFGSET");
+            g->drivechecks++;
+            g->drivefails++;
+        } else {
+            guiconfigset(g, kind, name, key, value);
+        }
+    } break;
     case OP_TOUCH: {
         Arena a    = g->frame;
         Str   path = join(&a, g->drivecwd, op->text);
@@ -23298,43 +31666,113 @@ static void drivestep(Gui *g)
                 p[3] = 255;
             }
         }
-        // A .txt is dy numbered lines of text instead
-        Str png = endswith(op->text, ".jpg") ? flatjpeg(&a, w, h) :
-                  pngencodez(&a, px, w, h, 0);
-        if (endswith(op->text, ".pdf")) {
-            png = droppdf(&a, (i32)op->dy);
-        } else if (endswith(op->text, ".txt")) {
-            Buf t(&a, 64*(iz)op->dy);
-            for (i32 i = 1; i <= (i32)op->dy; i++) {
-                print(&t, "Line ");
-                print(&t, (i64)i);
-                print(&t, " of the dropped notes.\n");
-            }
-            png = finish(&t);
-        }
         if (op->op == OP_CLIPPNG) {
+            Str png = pngencodez(&a, px, w, h, 0);
             char const *t = ImGui::GetClipboardText();
             g->clipkept = t ? clone(&g->perm, Str{(u8 *)t, (iz)__builtin_strlen(t)}) : Str{};
             g->clippng  = clone(&g->perm, png);
+            b32 mark    = clipownmark(g);
             if (!os_guiclipput(g->os, a, png)) {
                 guilog(g, "drive: FAIL could not put an image on the clipboard");
                 g->drivechecks++;
                 g->drivefails++;
+            } else if (mark) {
+                clipownafter(g, a, "a copied image");
             }
             break;
         }
-        // Kept for the event, which outlives this frame
-        Str path = join(&g->perm, g->drivecwd, op->text);
-        if (!os_write(g->os, a, path, png)) {
-            guilog(g, "drive: FAIL could not write the image to drop");
+        // Its files, comma-separated, each written as its name says and
+        // dropped together; their paths each end in a NUL, kept for the
+        // event, which outlives this frame
+        Buf paths(&g->perm, 4096);
+        b32 ok = 1;
+        for (Str rest = op->text; ok && rest.len;) {
+            Cut c    = cut(rest, ',');
+            rest     = c.tail;
+            Str body = dropbody(&a, c.head, px, w, h);
+            Str path = join(&a, g->drivecwd, c.head);
+            ok = os_write(g->os, a, path, body);
+            print(&paths, path);
+            putbyte(&paths, 0);
+        }
+        if (!ok) {
+            guilog(g, "drive: FAIL could not write the file to drop");
             g->drivechecks++;
             g->drivefails++;
             break;
         }
         e.kind = GEV_DROP;
-        e.text = {(u8 *)cstr0(&g->perm, path), path.len};
+        e.text = finish(&paths);
+        if (op->target != T_NONE) {
+            // T_NONE's would be (0, 0): it is at no point instead
+            ImVec2 p = targetpos(g, a, op->target);
+            e.x    = p.x;
+            e.y    = p.y;
+            e.down = 1;
+        }
         os_guiinject(g->os, &e);
     } break;
+    case OP_DRAG: {
+        // Its items as GEV_DROP has them, each ending in a NUL, kept for
+        // the events, which outlive this frame; or its words
+        Buf items(&g->perm, 4096);
+        b32 ok = 1;
+        if (op->dy == 1) {
+            print(&items, op->text);
+            putbyte(&items, 0);
+        }
+        {
+            Arena a = g->frame;  // done with before the inject
+            for (Str rest = op->dy==1 ? Str{} : op->text; ok && rest.len;) {
+                Cut c    = cut(rest, ',');
+                rest     = c.tail;
+                b32 dir  = endswith(c.head, "/");
+                Str path = join(&a, g->drivecwd, dir ? cuttail(c.head, 1) : c.head);
+                i32 st   = os_stat(g->os, a, path).type;
+                if (dir && st!=STAT_DIR) {
+                    ok = os_mkdirs(g->os, a, path);
+                } else if (!dir && st==STAT_MISSING) {
+                    Str body = dropbody(&a, ".txt", 0, 0, 3);
+                    ok = os_write(g->os, a, path, body);
+                }
+                print(&items, path);
+                putbyte(&items, 0);
+            }
+        }
+        if (!ok) {
+            guilog(g, "drive: FAIL could not make the files to drag");
+            g->drivechecks++;
+            g->drivefails++;
+            break;
+        }
+        // The title bar's point, T_NONE's, is above the window, as the
+        // platforms have it
+        ImVec2 p = op->target!=T_NONE ? targetpos(g, g->frame, op->target) : v2(40, -10);
+        e.kind   = GEV_DRAG;
+        e.button = (i32)op->dx;
+        e.key    = op->dy == 1;
+        e.down   = op->target != T_NONE;
+        e.x      = p.x;
+        e.y      = p.y;
+        e.text   = finish(&items);
+        os_guiinject(g->os, &e);
+        g->drivedragfx = e.x;
+        // A fresh scratch: on Windows the inject reenters through the
+        // drop target's hook, which puts the path in the frame itself
+        Arena l = g->frame;
+        Buf   b(&l, 128);
+        print(&b, "drive: drag ");
+        print(&b, op->dx==0 ? Str("left") : op->dx==1 ? Str("over") : Str("dropped"));
+        print(&b, e.x<0 ? Str(", the platform said nothing") :
+                  e.x>0 ? Str(", taken") : Str(", refused"));
+        guilog(g, finish(&b));
+    } break;
+    case OP_IFDRAGLOAD:
+        if (os_guilimits(g->os) & GUI_NODRAGLOAD) {
+            guilog(g, "drive: skip, with no word of what a drag holds before its drop");
+            g->drivepc += (i32)op->dx;
+        }
+        break;
     case OP_CLIPRACE: {
         e.kind = GEV_CLIPRACE;
         os_guiinject(g->os, &e);
@@ -23376,10 +31814,92 @@ static void drivestep(Gui *g)
         print(&b, " released");
         guilog(g, finish(&b));
     } break;
+    case OP_CLIPOWN: {
+        if (!clipownmark(g)) {
+            guilog(g, "drive: skip the checklist's own pasteboard (macOS, hands off, only)");
+            break;
+        }
+        b32 ok = g->clipowned >= (i32)op->dx;
+        g->drivechecks++;
+        g->drivefails += !ok;
+        Arena a = g->frame;
+        Buf   b(&a, 128);
+        print(&b, ok ? Str("drive: ok   ") : Str("drive: FAIL "));
+        print(&b, (i64)g->clipowned);
+        print(&b, " copies reached the checklist's own pasteboard alone");
+        if (g->clipshared) {
+            print(&b, ", and ");
+            print(&b, (i64)g->clipshared);
+            print(&b, " not counted, as the real one changed meanwhile");
+        }
+        guilog(g, finish(&b));
+    } break;
+    case OP_NSTEXT: {
+        static Str const want[][8] = {
+            {"insertText:replacementRange: \""},
+            {"setMarkedText:selectedRange:replacementRange: \""},
+            {"unmarkText"},
+            {"selectedRange -> ", "markedRange -> ", "hasMarkedText -> ",
+             "attributedSubstringForProposedRange:actualRange: {0,1} -> ",
+             "firstRectForCharacterRange:actualRange: {0,0} -> ",
+             "characterIndexForPoint: (0,0) -> ", "validAttributesForMarkedText -> ",
+             "doCommandBySelector: noop:"},
+            {},
+            {"Window accessibilityAttributeValue: AXRole -> AXWindow",
+             "View accessibilityAttributeValue: AXRole -> AX",
+             "Window accessibilityAttributeNames -> ("},
+        };
+        i64 since = g->ax ? g->ax->log->total : 0;
+        if (g->ax) {
+            g->ax->logmark  = since;  // for "logged" (driveax)
+            g->ax->log->run = 0;      // a repeat is a line of its own, after it
+        }
+        e.kind = GEV_NSTEXT;
+        e.x    = op->dx;
+        e.text = op->text;
+        os_guiinject(g->os, &e);
+        if (e.x == -1) {
+            guilog(g, "drive: skip Dictation's calls (macOS only)");
+            break;
+        }
+        Arena a = g->frame;
+        i32   k = (i32)op->dx;
+        b32   ok = e.x!=-2 && k>=0 && k<countof(want);
+        if (ok && !want[k][0].len) {
+            break;  // nothing called, nothing to check
+        }
+        Buf   b(&a, 256);
+        for (i32 i = 0; ok && i<countof(want[k]) && want[k][i].len; i++) {
+            Str w = want[k][i];
+            if (k < 2) {
+                Buf q(&a, 64);
+                print(&q, takehead(w, w.len-1));
+                axlogstr(&q, op->text);
+                w = finish(&q);
+            }
+            if (!axlogged(g, since, w)) {
+                print(&b, b.len ? Str(", ") : Str(", not logged: "));
+                print(&b, w);
+                ok = 0;
+            }
+        }
+        g->drivechecks++;
+        g->drivefails += !ok;
+        Str head = concat(&a, ok ? Str("drive: ok   ") : Str("drive: FAIL "),
+                          concat(&a, "Dictation's calls logged, ", op->text));
+        guilog(g, concat(&a, head, e.x==-2 ? Str(", but no text input responder")
+                                           : finish(&b)));
+    } break;
     case OP_CLIPBACK: {
         Arena a = g->frame;
         ImGui::SetClipboardText(cstr0(&a, g->clipkept));
         g->clippng = {};
+    } break;
+    case OP_CLIPTEXT: {
+        Arena a = g->frame;
+        char const *t = ImGui::GetClipboardText();
+        g->clipkept = t ? clone(&g->perm, Str{(u8 *)t, (iz)__builtin_strlen(t)}) : Str{};
+        ImGui::SetClipboardText(cstr0(&a, op->text));
     } break;
     case OP_OPENDIR: {
         // In perm, as gui_drop uses the frame's scratch
@@ -23387,13 +31907,13 @@ static void drivestep(Gui *g)
         if (op->text.len) {
             os_mkdirs(g->os, g->frame, dir);
         }
-        gui_drop(g, dir, 1);
+        gui_drop(g, dir, 1, 0, 0, 0);
     } break;
     case OP_HOLD:
         g->holduntil = g->sched.now + (i64)op->dx*1000;
         break;
     case OP_SNAPCFG: {
-        Arena a = g->perm;
+        Arena a = g->frame;  // not perm, which the clone would copy over
         Read  rd = os_read(g->os, &a, cfgfile(g, &a), 1<<20);
         g->cfgsnap = rd.err==READ_OK ? clone(&g->perm, rd.data) : Str{};
         g->cfgsets = 0;
@@ -23460,6 +31980,26 @@ static void drivestep(Gui *g)
         selectcode(g);
         scheddirty(&g->sched);
         break;
+    case OP_SELRUN: {
+        View *v = g->view;
+        Arena a = g->frame;
+        g->drivecodemsg = -1;
+        for (i32 i = (i32)v->msgs.len-1; i>=0 && g->drivecodemsg<0; i--) {
+            if (v->msgs[i].role != VIEW_ASSISTANT) {
+                continue;
+            }
+            Doc *d = msgdoc(v, i);
+            for (i32 k = 0; k<d->blocks.len && g->drivecodemsg<0; k++) {
+                if (coderun(g, v, &a, i, k).kind) {
+                    g->drivecodemsg = i;
+                    g->drivecodeblk = k;
+                }
+            }
+        }
+        guilog(g, g->drivecodemsg<0 ? Str("drive: no block to run")
+                                    : Str("drive: aiming at a block to run"));
+        scheddirty(&g->sched);
+    } break;
     case OP_SUMMARY:
         drivesummary(g);
         break;
@@ -23473,6 +32013,38 @@ static void drivestep(Gui *g)
             guiselect(g, g->drivemain);
         }
         break;
+    case OP_DELSHOWN:
+        if (g->sess) {
+            guidelete(g, g->frame, g->sess);
+        }
+        break;
+    case OP_NEXTSESS: {
+        // The next not deleted, or none once around
+        GuiSession *s     = g->sess && g->sess->next ? g->sess->next : g->sessions;
+        GuiSession *first = s;
+        while (s && s->gone) {
+            s = s->next ? s->next : g->sessions;
+            s = s==first ? 0 : s;
+        }
+        if (s) {
+            guiselect(g, s);
+        }
+    } break;
+    case OP_REPEAT: {
+        i32 n = g->driverounds>0 ? g->driverounds : (i32)op->dy;
+        if (++g->driveround < n) {
+            Arena a = g->frame;
+            Buf   b(&a, 64);
+            print(&b, "drive: round ");
+            print(&b, (i64)g->driveround+1);
+            print(&b, " of ");
+            print(&b, (i64)n);
+            guilog(g, finish(&b));
+            g->drivepc -= (i32)op->dx + 1;
+        } else {
+            g->driveround = 0;
+        }
+    } break;
     case OP_MINCLOSE:
         if (os_guilimits(g->os) & GUI_NOPLACE) {
             // Wayland: a window cannot leave being minimized by itself,
@@ -23551,6 +32123,7 @@ static void drivestep(Gui *g)
         View       *v  = g->view;
         GuiSession *gs = g->sess;
         g->driveanchor = {-1, -1, 0};
+        g->drivesize   = g->fonts.size;
         if (gs && gs->win) {
             g->driveanchor = viewanchor(v, &g->measure, v->lastw, g->scale, v->head,
                                         gs->win->Scroll.y);
@@ -23589,7 +32162,11 @@ static void drivestep(Gui *g)
         g->drivefocus = (i32)op->dx;
         break;
     case OP_NOTIFY:
-        setnotify(g, (u32)op->dx);
+        setnotify(g, g->frame, (u32)op->dx);
+        break;
+    case OP_KEEPAWAKE:
+        g->keepawake = op->dx != 0;
+        awakepass(g);
         break;
     case OP_TOASTMARK:
         g->drivetoasts = g->toastsshown;
@@ -23598,7 +32175,9 @@ static void drivestep(Gui *g)
     case OP_MENTIONHOLD:
         g->mentionhold = op->dx != 0;
         if (g->mentionhold && g->sess) {
-            mentionidxdrop(g, g->sess);  // begun again, and held unwalked
+            mentionidxdrop(g, g->sess);  // begun again, and held unput
+        } else if (g->sess) {
+            mentionidxgo(g, g->sess, g->frame);  // the walk held is put
         }
         break;
     case OP_MENTIONS:
@@ -23622,6 +32201,7 @@ static void drivestep(Gui *g)
         break;
     case OP_TEXTRCWD:
         e.kind = GEV_TEXT;
+        g->fask.selall = g->fask.p.shown;
         e.text = g->driverwd;  // null-terminated, from the command line
         os_guiinject(g->os, &e);
         break;
@@ -23649,9 +32229,54 @@ static void drivestep(Gui *g)
             g->drivepc += (i32)op->dx;
         }
         break;
+    case OP_IFENV:
+        if (!os_getenv(g->os, &g->frame, op->text).len) {
+            guilog(g, "drive: skip, with no such variable in the environment");
+            g->drivepc += (i32)op->dx;
+        }
+        break;
     case OP_IFSCP:
         if (!os_getenv(g->os, &g->frame, "PROSPERO_TEST_SCP").len) {
             guilog(g, "drive: skip, with no stand-in for scp");
+            g->drivepc += (i32)op->dx;
+        }
+        break;
+    case OP_IFFARMG:
+        if (!os_getenv(g->os, &g->frame, "PROSPERO_TEST_FARMG").len) {
+            guilog(g, "drive: skip, with no fake mg on the remote host");
+            g->drivepc += (i32)op->dx;
+        }
+        break;
+    case OP_IFFARGVIM:
+        if (!os_getenv(g->os, &g->frame, "PROSPERO_TEST_FARGVIM").len) {
+            guilog(g, "drive: skip, with no fake gvim for the remote host");
+            g->drivepc += (i32)op->dx;
+        }
+        break;
+    case OP_HOLDREAD:
+        g->planreadhold = op->dx != 0;
+        planreadgo(g);
+        break;
+    case OP_EDITOR: {
+        Str *dst = op->dx==0 ? &g->editor : op->dx==1 ? &g->edjumpfmt : &g->edremote;
+        *dst = Str(op->text);
+    } break;
+    case OP_TERMEDITOR: {
+        Str mg = op->dy!=0 ? Str{} : os_getenv(g->os, &g->perm, "PROSPERO_TEST_MG");
+        if (op->dy != 0) {
+            g->editor = g->editorkept;
+        } else if (mg.len) {
+            g->editorkept = g->editor;
+            g->editor     = mg;
+        } else {
+            guilog(g, "drive: skip, with no fake mg (PROSPERO_TEST_MG)");
+            g->drivepc += (i32)op->dx;
+        }
+    } break;
+    case OP_IFFSSTALL:
+        // gui.py sets it here, and passes it to a remote host it starts
+        if (!os_getenv(g->os, &g->frame, "PROSPERO_TEST_FSSTALL").len) {
+            guilog(g, "drive: skip, with no stalled paths (PROSPERO_TEST_FSSTALL)");
             g->drivepc += (i32)op->dx;
         }
         break;
@@ -23698,6 +32323,50 @@ static void drivestep(Gui *g)
     case OP_NODIALOG:
         g->nodialog = 1;
         break;
+    case OP_ATTCLEAR:
+        if (g->sess) {
+            attachclear(g, g->sess);
+            scheddirty(&g->sched);
+        }
+        break;
+    case OP_NOSESS:
+        setcur(g, 0);
+        scheddirty(&g->sched);
+        break;
+    case OP_SHOWFILES:
+        setpane(g, PANE_FILES, 1);
+        break;
+    case OP_FILESROOT: {
+        // By its Files tabs, as an imported copy has its original's title
+        GuiHost    *h = findhost(g, GH_REMOTE, op->text);
+        GuiSession *s = g->sessions;
+        for (; s && (!h || s->host!=h || !s->files.n); s = s->next) {}
+        if (!s) {
+            Arena a = g->frame;
+            guilog(g, concat(&a, concat(&a, "drive: FAIL no session on remote ", op->text),
+                             " has Files tabs"));
+            g->drivechecks++;
+            g->drivefails++;
+            break;
+        }
+        guiselect(g, s);
+        setpane(g, PANE_FILES, 1);
+    } break;
+    case OP_OPENFILE: {
+        Arena    a   = g->frame;
+        FileRef  ref = fileref(&a, op->text);
+        FilePath p   = filepath(&a, ref, g->drivecwd, {}, HOST_WINDOWS, 0);
+        if (p.err.len) {
+            guilog(g, concat(&a, "drive: FAIL cannot open the file: ", p.err));
+            g->drivechecks++;
+            g->drivefails++;
+            break;
+        }
+        filesopen(g, g->sess, 0, p.path, ref.line0, ref.line1, ref.section);
+    } break;
+    case OP_A11Y:
+        driveax(g, g->frame, op->text);
+        break;
     case OP_PLACE:
         if (op->dx != 0) {
             // As if saved on a display right of every display there is
@@ -23725,7 +32394,7 @@ static void drivestep(Gui *g)
         if (!g->quitting) {
             drivesummary(g);
         }
-        startquit(g);
+        startquit(g, g->frame);
         break;
     }
 }
@@ -23765,10 +32434,10 @@ static b32 guiwanted(Str *args, i32 nargs)
 // prompt comes back after the window, or after its errors, read back
 // from the log; a window slower than DETACH_WAIT is left to it. Returns
 // the exit status.
-static i32 detachgui(Gui *g, Str *args, i32 nargs, Str here)
+static i32 detachgui(Gui *g, Arena scratch, Str *args, i32 nargs, Str here)
 {
     Os        *os   = g->os;
-    Arena      a    = g->frame;
+    Arena      a    = scratch;
     Slice<Str> argv = {};
     for (i32 i = 0; i < nargs; i++) {
         argv = push(&a, argv, args[i]);
@@ -23807,15 +32476,15 @@ static i32 detachgui(Gui *g, Str *args, i32 nargs, Str here)
         }
         mailwait(mb, 20);
     }
+    // What it wrote, a crash's own line among it (os main's crashnote).
+    // Nothing means a death too sudden to say anything (SIGKILL, the
+    // system's out-of-memory killer), and the empty log no place to look.
     Read r = os_readat(os, &a, log, from, 1<<12);
     if (r.data.len) {
         os_print(os, 2, r.data);
     } else {
-        Buf b(&a, 128 + log.len);
-        print(&b, "prospero: the window's process ended before its window opened; see ");
-        print(&b, log);
-        putbyte(&b, '\n');
-        os_print(os, 2, finish(&b));
+        os_print(os, 2, "prospero: the window's process ended before its window "
+                        "opened, with nothing said: killed, perhaps\n");
     }
     return 1;
 }
@@ -23870,9 +32539,15 @@ static void addemoji(i32 flags)
     ImGui::GetIO().Fonts->AddFontFromMemoryTTF((void *)data.data, (i32)data.len, 15, &cfg);
 }
 
+// A face's first font gets the flags less what its file already is
+// (Roboto Bold, not Medium made bold), its fallbacks all of them.
 static ImFont *addface(Str data, i32 flags)
 {
-    ImFont *f = addfont(data, flags, 0);
+    i32 own = flags;
+    if (data.data == fontbold().data) {
+        own &= ~ImGuiFreeTypeLoaderFlags_Bold;
+    }
+    ImFont *f = addfont(data, own, 0);
     if (data.data != fontmono().data) {
         addfont(fontmono(), flags, 1);
     }
@@ -23934,9 +32609,9 @@ static void loadfonts(Gui *g)
     i32 italic = ImGuiFreeTypeLoaderFlags_Oblique;
     Fonts *f = &g->fonts;
     f->prose      = addface(fontroboto(), 0);
-    f->bold       = addface(fontroboto(), bold);
+    f->bold       = addface(fontbold(), bold);
     f->italic     = addface(fontroboto(), italic);
-    f->bolditalic = addface(fontroboto(), bold|italic);
+    f->bolditalic = addface(fontbold(), bold|italic);
     f->mono       = addface(fontmono(), 0);
     f->monobold   = addface(fontmono(), bold);
     f->size       = FONT_BASE;
@@ -23979,6 +32654,9 @@ static Str guiusage =
 "  --shots DIR    the checklist saves screenshots there (SDL only)\n"
 "  --idle         measure a minute of idling, quit\n"
 "  --streamtest   measure 30 s of streaming at 100 tok/s, quit\n"
+"  --memsoak      sessions, compactions and files in rounds, for memory\n"
+"                 (#124, with PROSPERO_MEMLOG), then a minute idle, quit\n"
+"    --rounds N     how many (default 40)\n"
 "  --e2e          the checklist's end-to-end part against a real model\n"
 "  --settings     the settings window's checklist, screenshots of each theme\n"
 "  --sessions     the sessions sidebar's checklist: tree, menus, export\n"
@@ -23987,6 +32665,7 @@ static Str guiusage =
 "                 then come back from the tray (tests/gui.py drives it)\n"
 "  --attach       a second window while one runs in the background\n"
 "  --remote       a remote host, [remote r], its link dropped mid-turn\n"
+"  --remote-again  its Files tabs after a restart, [remote r] connected again\n"
 "  --rcwd DIR     the remote checklist's working directory there\n"
 "  --compose      the compose box's checklist: drafts, history, the menu,\n"
 "                 the editor, slash commands ([ui] editor a test script)\n"
@@ -23996,6 +32675,10 @@ static Str guiusage =
 "  --changes      the branch on the session bar and the Changes pane, in a\n"
 "                 --cwd that is a git repository\n"
 "  --terminal     the Terminal pane: Ctrl+`, typing, a resize, exit\n"
+"  --a11y         accessibility: the tree a tool sees, its names, focus\n"
+"  --a11y-off     with [ui] accessibility = off: nothing installed for tools\n"
+"  --a11y-lint    with any checklist: accessibility on, and each visible\n"
+"                 control with no name logged once (a11y-lint: ...)\n"
 "  --mcp          an MCP server's page in Settings: its state, Sign in\n"
 "                 (a stand-in browser), a call from a session, Sign out\n"
 "  --hosttask     subagents on another host: opened and answered here, a\n"
@@ -24020,21 +32703,25 @@ static Str guiusage =
 "  --quit-after S quit after S seconds\n"
 "  --shot FILE    at --quit-after, save the window as a PNG first (SDL only)\n";
 
+// Its line is made on the stack, not in the frame: an assertion fails
+// mid-frame, where callers hold strings in copies of the frame that a
+// release build, which goes on, would then draw.
 extern "C" void prospero_imassert(char const *expr, char const *file, int line)
 {
     ImGuiContext *ctx = ImGui::GetCurrentContext();
     Gui          *g   = ctx ? (Gui *)ImGui::GetIO().UserData : 0;
     if (g) {
-        Arena a = g->frame;
-        Buf   b(&a, 256);
+        alignas(16) byte mem[1024];
+        Arena a = {mem, mem+sizeof(mem)};
+        Buf   b(&a, 512);  // at most 24+200+2+200+1+11+1, never grown
         Str   e = {(u8 *)expr, 0};
         Str   f = {(u8 *)file, 0};
         while (e.data[e.len]) e.len++;
         while (f.data[f.len]) f.len++;
         print(&b, "imgui assertion failed: ");
-        print(&b, e);
+        print(&b, utf8head(e, 200));
         print(&b, " (");
-        print(&b, f);
+        print(&b, utf8head(f, 200));
         putbyte(&b, ':');
         print(&b, (i64)line);
         putbyte(&b, ')');
@@ -24073,20 +32760,33 @@ static void readconfig(Gui *g, Arena scratch)
     if (!cfg) {
         return;
     }
-    i32 theme = themeparse(cfgget(cfg, "ui", "", "theme", 0));
+    Str name  = cfgget(cfg, "ui", "", "theme", 0);
+    i32 theme = themeparse(name);
     g->themeset = theme<0 ? THEME_SYSTEM : theme;
+    if (theme<0 && inisection(cfg->ini, "theme", name)) {
+        g->themename   = clone(&g->perm, name);
+        g->themecustom = themebuild(cfgget(cfg, "theme", name, "base", 0),
+                                    [&](Str key) { return cfgget(cfg, "theme", name, key, 0); });
+        g->themehas    = 1;
+    }
     i32 think = thinkparse(cfgget(cfg, "ui", "", "thinking", 0));
     g->thinkset = think<0 ? THINK_FOLD : think;
     i32 tools = toolsparse(cfgget(cfg, "ui", "", "tools", 0));
     g->toolset = tools<0 ? TOOLS_AUTO : tools;
     i32 count = countparse(cfgget(cfg, "ui", "", "count", 0));
     g->countset = count<0 ? COUNT_WORDS : count;
+    settaillines(g, cfgget(cfg, "ui", "", "tail_lines", 0));
     setfontbase(g, cfgget(cfg, "ui", "", "font_size", 0));
     g->fontsset   = clone(&g->perm, cfgget(cfg, "ui", "", "fonts", 0));
     g->editor     = clone(&g->perm, cfgget(cfg, "ui", "", "editor", 0));
+    g->edjumpfmt  = clone(&g->perm, cfgget(cfg, "ui", "", "editor_line", 0));
+    g->edremote   = clone(&g->perm, cfgget(cfg, "ui", "", "editor_remote", 0));
     g->terminal   = clone(&g->perm, cfgget(cfg, "ui", "", "terminal", 0));
     g->notify     = notifyparse(cfgget(cfg, "ui", "", "notify", 0));
     g->nomentions = cfgbool(cfgget(cfg, "ui", "", "mentions", 0)) == 0;
+    g->keepawake  = cfgbool(cfgget(cfg, "ui", "", "keep_awake", 0)) == 1;
+    i32 axset = axsetparse(cfgget(cfg, "ui", "", "accessibility", 0));
+    g->axset = axset<0 ? AXSET_AUTO : axset;
     g->termscroll  = termscrollparse(cfgget(cfg, "terminal", "", "scrollback", 0));
     g->termcopysel = cfgbool(cfgget(cfg, "terminal", "", "copy_on_select", 0)) == 1;
     g->pathpre    = clone(&g->perm, cfgget(cfg, "tools", "", "path_prepend", 0));
@@ -24165,12 +32865,21 @@ static b32 startsubprocess(Gui *g, Arena scratch)
     return 1;
 }
 
+// arenalint: frame ok, as args are the command line's
 static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
 {
+    #if PROSPERO_DEVTOOLS
+    if (nargs>1 && (args[1]=="builtin-bench" || args[1]=="builtin-logits")) {
+        return gmmain(os, mem, args, nargs);  // gemma.cpp
+    } else if (nargs>1 && (args[1]=="builtin-chat" || args[1]=="builtin-render")) {
+        return gmchatmain(os, mem, args, nargs);  // gemmachat.cpp
+    }
+    #endif
     Gui *g = alloc<Gui>(&mem);
     g->os       = os;
     g->started  = os_ticks(os);
     g->logfd    = -1;
+    g->memlogfd = -1;
     g->guilock  = -1;
     g->scrollto = -1;
     g->second   = g->started;
@@ -24198,8 +32907,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     b32 subprocess = 0, fake = 0, e2e = 0, settings = 0, enginestop = 0;
     b32 background = 0, attach = 0, remote = 0, compose = 0, sidebar = 0, plan = 0;
     b32 launch = 0, first = 0, mcp = 0, hosttask = 0, changes = 0, thin = 0;
-    b32 terminal = 0;
-    b32 containers = 0;
+    b32 terminal = 0, a11y = 0;
+    b32 containers = 0, builtin = 0, memsoak = 0;
     i64 history = 0;
     Str opendir = {};  // prospero DIR, as given
     i32 bench   = 0;
@@ -24222,6 +32931,11 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             idle = 1;
         } else if (a == "--streamtest") {
             streamtest = 1;
+        } else if (a == "--memsoak") {
+            memsoak = 1;
+        } else if (a == "--rounds") {
+            i64 n = optint(args, nargs, &i);
+            g->driverounds = n<1 ? 1 : n>1000000 ? 1000000 : (i32)n;
         } else if (a == "--e2e") {
             e2e = probe = 1;
         } else if (a == "--settings") {
@@ -24236,6 +32950,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             attach = probe = 1;
         } else if (a == "--remote") {
             remote = probe = 1;
+        } else if (a == "--remote-again") {
+            remote = 2;
+            probe  = 1;
         } else if (a == "--compose") {
             compose = probe = 1;
         } else if (a == "--launch") {
@@ -24246,12 +32963,21 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             changes = probe = 1;
         } else if (a == "--terminal") {
             terminal = probe = 1;
+        } else if (a == "--a11y") {
+            a11y = probe = 1;
+        } else if (a == "--a11y-off") {
+            a11y  = 2;
+            probe = 1;
+        } else if (a == "--a11y-lint") {
+            g->axlint = 1;
         } else if (a == "--mcp") {
             mcp = probe = 1;
         } else if (a == "--hosttask") {
             hosttask = probe = 1;
         } else if (a == "--thin") {
             thin = probe = 1;
+        } else if (a == "--builtin") {
+            builtin = probe = 1;
         } else if (a == "--containers") {
             containers = probe = 1;
         } else if (a == "--firstrun") {
@@ -24328,9 +33054,19 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->enginekind = fake ? ENGINE_FAKE : subprocess ? ENGINE_SUBPROCESS : ENGINE_INPROC;
     if (drive || idle || streamtest || e2e || settings || enginestop ||
             background || attach || remote || compose || sidebar || plan || launch ||
-            first || mcp || hosttask || changes || thin || containers || terminal) {
+            first || mcp || hosttask || changes || thin || containers || terminal || a11y ||
+            builtin || memsoak) {
         g->drive = 1;
-        if (terminal) {
+        if (memsoak) {
+            g->ops  = memsoakops;
+            g->nops = countof(memsoakops);
+        } else if (a11y == 2) {
+            g->ops  = a11yoffops;
+            g->nops = countof(a11yoffops);
+        } else if (a11y) {
+            g->ops  = a11yops;
+            g->nops = countof(a11yops);
+        } else if (terminal) {
             g->ops  = termops;
             g->nops = countof(termops);
         } else if (containers) {
@@ -24348,6 +33084,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         } else if (first) {
             g->ops  = firstops;
             g->nops = countof(firstops);
+        } else if (builtin) {
+            g->ops  = builtinops;
+            g->nops = countof(builtinops);
         } else if (launch) {
             g->ops  = launchops;
             g->nops = countof(launchops);
@@ -24370,8 +33109,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             g->ops  = attachops;
             g->nops = countof(attachops);
         } else if (remote) {
-            g->ops  = remoteops;
-            g->nops = countof(remoteops);
+            g->ops  = remote==1 ? remoteops : remote2ops;
+            g->nops = remote==1 ? countof(remoteops) : countof(remote2ops);
         } else if (settings) {
             g->ops  = settingsops;
             g->nops = countof(settingsops);
@@ -24401,6 +33140,10 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     iz mb = (iz)1 << 20;
     g->perm      = newarena(os_reserve(os, 256*mb));
     g->frame     = newarena(os_reserve(os, 1024*mb));
+#if PROSPERO_ARENACHECK
+    arenaroot(&g->frame);
+    arenacheck.rootmode = ARENAROOT_FAULT;
+#endif
     g->framebase = g->frame.beg;
     g->vcache    = newviewcache(&g->perm, os_reserve(os, 2048*mb), 512*mb);
     g->replayr   = os_reserve(os, (iz)1<<32);
@@ -24409,8 +33152,14 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->cfgbase   = g->cfgmem.beg;
     g->pendmem   = newarena(os_reserve(os, 256*mb));
     g->pendbase  = g->pendmem.beg;
+    // The file workers' (guifs): fstick's, and the far mount table read
+    // into it on Linux, 1 MiB
+    g->fsmem     = newarena(os_reserve(os, 64*mb));
+    g->memmem    = newarena(os_reserve(os, mb));
+    g->membase   = g->memmem.beg;
     if (!g->perm.beg || !g->frame.beg || !g->vcache->arena.beg || !g->replayr ||
-            !g->cmdr || !g->cfgmem.beg || !g->pendmem.beg) {
+            !g->cmdr || !g->cfgmem.beg || !g->pendmem.beg || !g->fsmem.beg ||
+            !g->memmem.beg) {
         os_print(os, 2, "prospero: out of memory\n");
         return 2;
     }
@@ -24420,6 +33169,14 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         g->realtoast  = g->drive && os_getenv(os, &a, "PROSPERO_TEST_TOAST").len;
         g->drivefocus = g->drive;  // focused, until a step says not
         g->realterm   = g->drive && os_getenv(os, &a, "PROSPERO_TEST_TERMINAL").len;
+        // A small view cache, in MiB, so that a checklist resets it, and
+        // gives its pages back, often (#124)
+        Int vc = parseint(os_getenv(os, &a, "PROSPERO_TEST_VCACHE_MB"));
+        g->vcachemin = DECOMMIT_MIN;
+        if (vc.ok && vc.val>0 && vc.val<512) {
+            g->vcache->max = vc.val * mb;
+            g->vcachemin   = 0;  // every reset gives back, however little
+        }
     }
     g->nosession.stick = 1;
     g->nosession.view  = newview(&g->perm, g->vcache, os_reserve(os, 16*mb),
@@ -24449,6 +33206,10 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->findbuf    = alloc<char>(&g->perm, FIELD_MAX);
     g->search     = newsearch(&g->perm, os_reserve(os, 256*mb), os_reserve(os, 256*mb),
                               FIELD_MAX);
+    g->ffind.text = newfilefind(&g->perm, os_reserve(os, FILES_HITMEM), FIELD_MAX, FILES_HITS);
+    g->ffind.md   = newsearch(&g->perm, os_reserve(os, 16*mb), os_reserve(os, mb), FIELD_MAX);
+    g->ffind.md->hitmax = FILES_HITS;  // 3 MiB of FindHit
+    g->ffind.q    = alloc<char>(&g->perm, FIELD_MAX);
     g->drivecodemsg = -1;
     g->remdest    = alloc<char>(&g->perm, FIELD_MAX);
     g->rempath    = alloc<char>(&g->perm, FIELD_MAX);
@@ -24498,9 +33259,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         Arena a    = g->frame;
         Str   path = guilockpath(&a, g->statedir);
         if (os_lockheld(os, a, path)) {
-            return handoff(g);
+            return handoff(g, a);
         }
-        return detachgui(g, args, nargs, here);
+        return detachgui(g, a, args, nargs, here);
     }
     // One window per state directory (door.cpp), its lock held for this
     // process's life, the window gone to the background or not: a second
@@ -24510,7 +33271,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         Str   path = guilockpath(&a, g->statedir);
         g->guilock = guilock(os, a, g->statedir);
         if (g->guilock<0 && os_lockheld(os, a, path)) {
-            return handoff(g);
+            return handoff(g, a);
         }
     }
     Str sessions = join(&g->perm, g->statedir, "sessions");
@@ -24520,7 +33281,34 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         g->saver   = newsaver(os, &g->perm, g->inipath);
     }
     {
+        Arena a    = g->frame;
+        Str   path = os_getenv(os, &a, "PROSPERO_MEMLOG");
+        if (path.len) {
+            g->memlogfd = os_logopen(os, a, path);
+            if (g->memlogfd < 0) {
+                guilog(g, concat(&a, "cannot open PROSPERO_MEMLOG: ", path));
+            }
+        }
+    }
+    {
         Str cwd = g->drivecwd.len ? g->drivecwd : os_realpath(os, &g->perm, ".");
+        // A launcher's folder, System32 from the Start menu or "/" from
+        // the Dock, is no one's to work in: new sessions start at home
+        // instead (#90). Only the dialog's default: relative arguments
+        // were made absolute above from the launch's folder as it is.
+        if (!g->drivecwd.len) {
+            Arena a    = g->frame;
+            Str   root = HOST_WINDOWS ? os_getenv(os, &a, "SystemRoot") : Str{};
+            if (launcherdir(a, cwd, root, HOST_WINDOWS)) {
+                Str home = userhome(os, &a);
+                home = home.len ? os_realpath(os, &g->perm, home) : home;
+                if (home.len && os_stat(os, a, home).type==STAT_DIR) {
+                    guilog(g, concat(&a, concat(&a, "launched in ", cwd),
+                                     ": new sessions start at home"));
+                    cwd = home;
+                }
+            }
+        }
         copybytes(g->newcwd, cwd.data, cwd.len<FIELD_MAX ? cwd.len : FIELD_MAX-1);
         g->firstcwd = cwd;
     }
@@ -24556,9 +33344,13 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         setcur(g, s);
     }
 
+    g->filewrap = 1;  // new Files tabs wrap until one is unwrapped
     readconfig(g, g->frame);
 
     IMGUI_CHECKVERSION();
+    ImHeap *h = &g->imheap;
+    ImGui::GetAllocatorFunctions(&h->alloc, &h->free, &h->ud);
+    ImGui::SetAllocatorFunctions(imheapalloc, imheapfree, h);
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.UserData     = g;
@@ -24567,6 +33359,8 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     io.ConfigErrorRecoveryEnableAssert = 0;
     // Panes close from their tabs alone, not each dock node as well
     ImGui::GetStyle().DockingNodeHasCloseButton = 0;
+    axinit(g, g->axlint ? AXSET_ON : g->axset);
+    g->ime = alloc<Preedit>(&g->perm);
     g->basestyle = ImGui::GetStyle();
     g->sysdark   = 1;  // until the window opens and the platform says
     applytheme(g);
@@ -24575,26 +33369,39 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
 
     // No layout file is a first run: Help floats in front, with Settings
     // and Hosts unless the configuration says what to use already
-    g->firstrun = 1;
+    // Any other failure to read it is no first run, and the file is
+    // left alone rather than saved over: one over 1 MiB is read too, as
+    // saveini may write one
+    g->firstrun = !g->inipath.len;
     if (g->inipath.len) {
-        Arena t  = g->frame;
-        Read  rd = os_read(os, &t, g->inipath, 1<<20);
-        if (rd.err == READ_OK) {
+        Region *r  = os_reserve(os, 64<<20);
+        Arena   t  = newarena(r);
+        Read    rd = r ? os_read(os, &t, g->inipath, (64<<20) - 4096) : Read{};
+        if (r && rd.err == READ_OK) {
             ImGui::LoadIniSettingsFromMemory((char *)rd.data.data, (uz)rd.data.len);
-            g->firstrun = 0;
             g->restored = 1;
+        } else if (r && rd.err == READ_NOTFOUND) {
+            g->firstrun = 1;
+        } else {
+            guilog(g, concat(&g->frame, "cannot read the layout, so it is not saved: ",
+                             g->inipath));
+            g->inipath = {};
+        }
+        if (r) {
+            os_release(os, r);
         }
     }
     if (g->firstrun) {
+        // Not Hosts, which is for later, when there is a remote (#67)
         g->panes[PANE_SETTINGS] = !g->configured;
-        g->panes[PANE_HOSTS]    = !g->configured;
+        g->panes[PANE_HOSTS]    = 0;
         g->firstextras          = !g->configured;
     }
 
     g->sched = newsched(os_ticks(os), 16667);
     g->sched.probing    = probe;
     g->sched.aggressive = aggressive;
-    if (!os_guiopen(os, g, PROSPERO_TITLE)) {
+    if (!os_guiopen(os, g, g->frame, PROSPERO_TITLE)) {
         os_print(os, 2, "prospero: could not open a window\n");
         return 1;
     }
@@ -24606,7 +33413,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         }
     }
     g->sched.pace = os_guirefresh(os);
-    toastready(g);
+    toastready(g, g->frame);
 
     switch (g->enginekind) {
     case ENGINE_FAKE:
@@ -24631,7 +33438,7 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         guilist(g);
         guiconfigget(g);
         if (g->opendir.len) {
-            opendirnew(g, g->opendir, "the launch asked");
+            opendirnew(g, g->frame, g->opendir, "the launch asked");
         }
     }
     if (!fake) {
@@ -24645,6 +33452,9 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
             os_guiwslwatch(os, &g->perm, g->tasks, TASK_WSLCHANGED);
         }
     }
+    // The Files tabs kept: the window's own, and the fake's session's;
+    // the others as their hosts list them (onsessions)
+    filesrestore(g, 0);
     if (history) {
         g->histreq = os_ticks(os);
         fakeint(g, FAKE_HISTORY, history);
@@ -24655,14 +33465,21 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
     g->bench = bench;
 
     gui_run(g);
+    if (g->fs) {
+        // Jobs still out end, answering nothing; a worker in a call that
+        // never returns is left to it, detached, as the process ends
+        g->fsclosing = 1;
+        fsquit(g->fs, "Prospero is closing", g->fsmem);
+    }
 
     saveini(g, 1);
     if (!g->quitting && !g->enginegone) {
-        startquit(g);  // the window went without asking: stop anyway
+        startquit(g, mem);  // the window went without asking: stop anyway
     }
     {
-        Arena a = g->frame;
-        Buf   b(&a, 512);
+        Arena     a = g->frame;
+        MemReport m = memreport(os, &a);
+        Buf       b(&a, 512);
         print(&b, "exit: frames ");
         print(&b, g->total.frames);
         print(&b, ", presents ");
@@ -24688,8 +33505,16 @@ static i32 gui_main(Os *os, Arena mem, Str *args, i32 nargs)
         print(&b, " ms, max wake ");
         printfloat(&b, (f64)g->maxwakeus/1000, 2);
         print(&b, " ms");
+        print(&b, ", memory MiB: commit ");
+        print(&b, m.os.commit<0 ? m.os.commit : m.os.commit>>20);
+        print(&b, ", resident ");
+        print(&b, m.os.resident<0 ? m.os.resident : m.os.resident>>20);
+        print(&b, ", regions ");
+        print(&b, m.committed>>20);
         guilog(g, finish(&b));
     }
+    g->memlogat = 0;
+    memlog(g);  // the last line, at exit
     toastclear(g);  // nothing left to click through to
     os_guiclose(os);
     if (g->proc) {

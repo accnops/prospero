@@ -33,8 +33,108 @@
 //
 // This is free and unencumbered software released into the public domain.
 
+// A drag's phases, as app.cpp numbers them (DRAG_*), and the paths
+// read of one, at most (DROPLOAD_SCAN)
+enum { W32DRAG_OVER, W32DRAG_LEAVE };
+enum { W32DRAG_SCAN = 16 };
+
+// What a drag holds, as read when it enters, for dropload: of items in
+// all, the first scanned held files, dirs of them folders, unprobed of
+// them left unstatted (a share's, a disc's), which could be folders
+// too; or, with no files, whether it holds text
+struct W32DragLoad {
+    long long items;
+    int       scanned;
+    int       files;
+    int       dirs;
+    int       unprobed;
+    int       text;
+};
+
+// Accessibility's (a11y_win32.cpp): the core's answers to the edge's
+// adapter, on the GUI thread, between frames or inside them.
+enum {
+    W32AXLOG_ON   = 1,  // log the adapter's calls
+    W32AXLOG_TEXT = 2,  // and text, as a field the core knows, not a password, holds
+};
+// A node of the published tree, as a11y.cpp has it: its role (AX_*),
+// state (AXS_*) and actions (AXA_*), as numbered there, and where it
+// is, in the client area's pixels
+struct W32AxNode {
+    int      role;
+    unsigned state;
+    unsigned actions;
+    float    x0, y0, x1, y1;
+};
+enum { W32AX_ROOT = 1 };  // the root's key (AXKEY_ROOT)
+enum { W32AXSTR_NAME, W32AXSTR_HELP, W32AXSTR_VALUE };
+enum { W32AXACT_PRESS, W32AXACT_FOCUS, W32AXACT_MENU };  // AXACT_*
+// What changed at a publish: AxEventKind's
+enum {
+    W32AXE_DESTROYED, W32AXE_CREATED, W32AXE_CHILDREN, W32AXE_NAME,
+    W32AXE_VALUE, W32AXE_STATE, W32AXE_FOCUS, W32AXE_LAYOUT,
+    // The focused field's, after the tree's own: its text was edited,
+    // or only its selection moved
+    W32AXE_TEXTEDIT = 64, W32AXE_TEXTSEL,
+};
+// A text field's text, as the Text pattern sees it: offsets in UTF-16
+// units. live: the focused field, with a selection and geometry; else
+// its value alone.
+struct W32AxText {
+    int live, readonly;
+    int anchor, caret;
+};
+struct W32AxEvent {
+    unsigned key;
+    int      kind;
+};
+struct W32AxHooks {
+    int  (*logging)(void *gui);  // W32AXLOG_*
+    // A line for the adapter's log, UTF-8, as the core's text model
+    // stands
+    void (*note)(void *gui, char const *line, int len);
+    // A tool asks for the tree: built from the next frame, with events
+    // told through w32gui_axevents. 0 if accessibility is off.
+    int  (*start)(void *gui);
+    // The node with key: 0 if there is none
+    int  (*node)(void *gui, unsigned key, W32AxNode *out);
+    // Its parent as tools see it, past nodes hidden from them: the
+    // root's key at the top, 0 for the root or a node that is gone
+    unsigned (*parent)(void *gui, unsigned key);
+    // Its children as tools see them, those of hidden ones in their
+    // place: how many, of which the first cap are copied to out
+    int  (*kids)(void *gui, unsigned key, unsigned *out, int cap);
+    // Its name, help or value (W32AXSTR_*), as UTF-16: its length, of
+    // which the first cap units are copied to buf
+    int  (*text)(void *gui, unsigned key, int which, unsigned short *buf, int cap);
+    unsigned (*focus)(void *gui);                  // 0 for none
+    unsigned (*hit)(void *gui, float x, float y);  // the root's for none
+    // Act on it (W32AXACT_*), for the next frame: 0 if it can't
+    int  (*act)(void *gui, unsigned key, int kind);
+    // Replace the text of field key, UTF-16, which must be the focused
+    // editable field: 0 if it isn't
+    int  (*setvalue)(void *gui, unsigned key, unsigned short const *s, int n);
+    // The Text pattern's: field key's text, its length, of which the
+    // first cap units are copied to buf;
+    int  (*textget)(void *gui, unsigned key, W32AxText *info, unsigned short *buf, int cap);
+    // the live field's line starts, how many (0 if not live: lines are
+    // then its newlines'), the first cap copied;
+    int  (*textlines)(void *gui, unsigned key, int *starts, int cap);
+    // where its units [lo, hi) are, on one line, in client pixels (0 if
+    // not live or unknown);
+    int  (*textrect)(void *gui, unsigned key, int lo, int hi, float *rect);
+    // the unit at a client point, -1 if not live;
+    int  (*textat)(void *gui, unsigned key, float x, float y);
+    // and select from anchor to caret in it, 0 if not live.
+    int  (*textselect)(void *gui, unsigned key, int anchor, int caret);
+    // A text service's write (TSF): replace units [lo, hi) of the live
+    // field key with s, the caret after it; 0 if refused
+    int  (*textedit)(void *gui, unsigned key, int lo, int hi, unsigned short const *s, int n);
+};
+
 // Shared by both halves: the core's callbacks, called on the GUI thread.
 struct W32Hooks {
+    W32AxHooks ax;
     void  *gui;
     void (*input)(void *gui, int kind);   // an input message went to ImGui
     void (*wake)(void *gui);              // the wake flag was cleared
@@ -48,7 +148,16 @@ struct W32Hooks {
     void (*systheme)(void *gui, int dark);// the system's theme changed
     void (*tray)(void *gui, int item);    // a pick from the tray's menu
     void (*placed)(void *gui, int const *geom);  // moved, resized: GEOM_*
-    void (*drop)(void *gui, unsigned short const *path);  // a file dropped
+    // A file dropped, at x, y in the client area's pixels if at
+    void (*drop)(void *gui, unsigned short const *path, int x, int y, int at);
+    // A drag over the window (W32DRAG_*) at x, y in the client area's
+    // pixels if at, else over its frame, holding load, null if not
+    // known: 1 if a drop there is refused
+    int  (*dragover)(void *gui, int how, int x, int y, int at, W32DragLoad const *load);
+    // 1 if a dragged path may be statted, on a fixed, removable or RAM
+    // disk, by main_win32.cpp's drive classifier, which never waits on a
+    // share; 0 to take it as a file, untouched
+    int  (*dragprobe)(void *gui, unsigned short const *path);
     void (*toasted)(void *gui, int id, int refused);      // a toast clicked
     int    drive;                         // scripted: never take focus
 };
@@ -77,6 +186,7 @@ extern "C" void      w32gui_wake(void *);
 extern "C" void      w32gui_newframe(void *);
 extern "C" void      w32gui_present(void *, int present, unsigned clear);
 extern "C" long long w32gui_refresh(void *);
+extern "C" void      w32gui_keyrepeat(void *, float *delay, float *interval);
 extern "C" void      w32gui_raise(void *);
 extern "C" void      w32gui_flash(void *, int how);  // FLASH_*
 extern "C" int       w32gui_focused(void *);
@@ -94,6 +204,13 @@ extern "C" void      w32gui_untoast(void *, int id);
 extern "C" void      w32gui_inject(void *, int kind, float x, float y,
                                    int button, int down, int key, int ctrl,
                                    int shift, int alt, unsigned short const *text);
+// The checklist's drag, through the window's drop target as Explorer's
+// comes: phase 1 over x, y in the client area (else over the frame
+// unless at), 2 dropped there, 0 gone; holding text, else the paths,
+// each ending in '\n'. 1 if the target takes it, 0 if it refuses it,
+// -1 with no target (the window shed, or no OLE).
+extern "C" int       w32gui_drag(void *, int phase, int x, int y, int at, int text,
+                                 unsigned short const *paths);
 extern "C" int       w32gui_systheme(void *);  // 1 if apps should be dark
 extern "C" int       w32gui_theme(void *, int dark);  // the title bar's
 extern "C" void      w32gui_close(void *);
@@ -138,6 +255,13 @@ extern "C" int       w32gui_reveal(unsigned short const *dir);
 // Show a file selected in Explorer: a path with backslashes
 extern "C" int       w32gui_select(unsigned short const *file);
 extern "C" void      w32gui_letfront(unsigned long pid);  // AllowSetForegroundWindow
+// Accessibility (a11y_win32.cpp): what a publish changed, told to UI
+// Automation's clients, if any listen
+extern "C" void      w32gui_axevents(void *, W32AxEvent const *, int n);
+// The checklist's "ns" checks, through the providers' own methods as a
+// client's calls reach them: the result's text, "ok" if it passed,
+// into out (UTF-8, cap bytes with its NUL)
+extern "C" void      w32gui_axdrive(void *, char const *cmd, int len, char *out, int cap);
 
 
 #if PROSPERO_GUIEDGE
@@ -367,7 +491,39 @@ struct W32Gui {
     int                     showmax;     // show it maximized
     int                     drivetheme;  // the checklist's system theme:
                                          // 1 light, 2 dark, 0 the real one
+    float                   repdelay;    // the key repeat (keyrepeat): seconds
+    float                   repgap;      // to the first repeat, and between
+    int                     ole;         // OleInitialize succeeded: an STA
+    int                     dropon;      // the window's drop target is registered
+    int                     dragin;      // a drag is over it, entered and not gone
+    int                     dragknown;   // what it holds was read (dragload)
+    W32DragLoad             dragload;
+    wchar_t                *dragpath;    // DragEnter's path, 32768 units, while
+                                         // the drop target is registered
+    IDropTargetHelper      *draghelp;    // shows Explorer's drag image, or null
+    IDataObject            *dragobj;     // the checklist's drag, while it lasts
 };
+
+// The Keyboard control panel's repeat delay, 0 to 3 for a quarter second
+// to a second, and repeat rate, 0 to 31 for about 2.5 to 30 a second.
+// Asked again at each press, so a change counts at once.
+static void keyrepeat(W32Gui *w)
+{
+    UINT delay = 1, speed = 31;  // the defaults
+    SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0);
+    SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0);
+    delay = delay>3  ? 3  : delay;
+    speed = speed>31 ? 31 : speed;
+    w->repdelay = 0.25f * (float)(delay + 1);
+    w->repgap   = 1 / (2.5f + 27.5f*(float)speed/31);
+}
+
+extern "C" void w32gui_keyrepeat(void *p, float *delay, float *interval)
+{
+    W32Gui *w = (W32Gui *)p;
+    *delay    = w->repdelay;
+    *interval = w->repgap;
+}
 
 // The program's icon (resources, above) at a system metric's size,
 // shared: loaded once, never destroyed.
@@ -495,6 +651,8 @@ static void placed(W32Gui *w)
     }
 }
 
+#include "a11y_win32.cpp"
+
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     W32Gui *w = (W32Gui *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -502,14 +660,25 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     W32Hooks *h = &w->hooks;
+    w32axtrace(w, msg, wp, lp);
 
     // Scripted input must not be undone by the real pointer, which is
     // somewhere else entirely.
     if (h->drive && (msg==WM_MOUSELEAVE || msg==WM_NCMOUSELEAVE)) {
         return 0;
     }
+    if (w32axspeechkey(w, hwnd, msg, wp, lp)) {
+        return 0;
+    }
+    LRESULT imr;
+    if (w32aximerequest(w, msg, wp, lp, &imr)) {
+        return imr;
+    }
     if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) {
         return 1;
+    }
+    if ((msg==WM_KEYDOWN || msg==WM_SYSKEYDOWN) && !(lp & (1<<30))) {
+        keyrepeat(w);  // a press, not a repeat
     }
     int kind = inputkind(msg);
     if (kind >= 0) {
@@ -517,6 +686,12 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     switch (msg) {
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+    case WM_XBUTTONDBLCLK:
+        // Handled (ImGui has them as buttons 3 and 4, back and forward):
+        // no WM_APPCOMMAND from DefWindowProc as well
+        return TRUE;
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED) {
             h->minimized(h->gui, 1);
@@ -604,19 +779,30 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DROPFILES: {
-        HDROP    d = (HDROP)wp;
-        UINT     n = DragQueryFileW(d, 0xffffffff, 0, 0);
-        wchar_t *p = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, 32768*sizeof(wchar_t));
+        HDROP    d  = (HDROP)wp;
+        UINT     n  = DragQueryFileW(d, 0xffffffff, 0, 0);
+        // Where, in client coordinates; FALSE outside the client area
+        POINT    pt = {};
+        int      at = DragQueryPoint(d, &pt) != FALSE;
+        wchar_t *p  = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, 32768*sizeof(wchar_t));
         for (UINT i = 0; p && i < n; i++) {
             if (DragQueryFileW(d, i, p, 32768)) {
-                h->drop(h->gui, (unsigned short const *)p);
+                h->drop(h->gui, (unsigned short const *)p, (int)pt.x, (int)pt.y, at);
             }
         }
         if (p) HeapFree(GetProcessHeap(), 0, p);
         DragFinish(d);
     } return 0;
 
+    case WM_GETOBJECT: {
+        LRESULT r;
+        if (w32axroot(w, wp, lp, &r)) {
+            return r;
+        }
+    } break;
+
     case WM_DESTROY:
+        w32axgone(w);
         PostQuitMessage(0);
         return 0;
     }
@@ -786,6 +972,180 @@ static void resetdevice(W32Gui *w)
     w->hooks.force(w->hooks.gui);
 }
 
+// The window's OLE drop target, through which drags and drops arrive
+// (DragAcceptFiles stays for sources that only post WM_DROPFILES). It
+// reads what a drag holds as it enters, and tells the core that and
+// where the drag is, answering COPY, or NONE where the core would
+// refuse a drop, never MOVE. Explorer's drag image goes on showing over
+// the window, with that answer's badge, through the shell's drag image
+// manager (IDropTargetHelper), told each step after the answer. A
+// drop's files are handed on as a copy of their HDROP, posted as
+// WM_DROPFILES, so that its walker stays the one way paths arrive, the
+// source let go before any is touched. Static, its count a constant,
+// as the window holds it, never the source.
+struct W32Drop : IDropTarget {
+    W32Gui *w = 0;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override
+    {
+        if (IsEqualIID(id, __uuidof(IUnknown)) || IsEqualIID(id, __uuidof(IDropTarget))) {
+            *out = this;
+            return S_OK;
+        }
+        *out = 0;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override  { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+
+    // What o holds, into w->dragload, 0 if not known. Files: their
+    // count, and of the first W32DRAG_SCAN, the folders among those the
+    // core's drive classifier lets be statted, a fixed, removable or RAM
+    // disk's, never a share's, an optical drive's, or a UNC path's,
+    // which are counted as unprobed. The format is asked first, which renders
+    // nothing; only a drag that has files is asked for them. Else text,
+    // or neither: a zip's contents, a browser's image.
+    int read(IDataObject *o)
+    {
+        W32DragLoad *l  = &w->dragload;
+        FORMATETC    fe = {CF_HDROP, 0, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        *l = {};
+        if (o->QueryGetData(&fe) != S_OK) {
+            FORMATETC te = fe;
+            te.cfFormat  = CF_UNICODETEXT;
+            l->text      = o->QueryGetData(&te) == S_OK;
+            te.cfFormat  = CF_TEXT;
+            l->text      = l->text || o->QueryGetData(&te)==S_OK;
+            return 1;
+        }
+        STGMEDIUM sm = {};
+        if (!w->dragpath || o->GetData(&fe, &sm)!=S_OK) {
+            return 0;
+        } else if (sm.tymed != TYMED_HGLOBAL) {
+            ReleaseStgMedium(&sm);
+            return 0;
+        }
+        HDROP h    = (HDROP)sm.hGlobal;
+        UINT  n    = DragQueryFileW(h, 0xffffffff, 0, 0);
+        l->items   = n;
+        l->scanned = n<W32DRAG_SCAN ? (int)n : W32DRAG_SCAN;
+        l->files   = l->scanned;
+        for (int i = 0; i < l->scanned; i++) {
+            wchar_t *p = w->dragpath;
+            if (DragQueryFileW(h, (UINT)i, p, 32768) &&
+                    w->hooks.dragprobe(w->hooks.gui, (unsigned short const *)p)) {
+                DWORD attr = GetFileAttributesW(p);
+                l->dirs += attr!=INVALID_FILE_ATTRIBUTES && attr&FILE_ATTRIBUTE_DIRECTORY;
+            } else {
+                l->unprobed++;
+            }
+        }
+        ReleaseStgMedium(&sm);
+        return 1;
+    }
+
+    // At pt, on the screen: the hook's verdict, as an effect
+    DWORD over(POINTL pt, DWORD allowed)
+    {
+        if (!w->dragin || !w->hwnd) {
+            return DROPEFFECT_NONE;
+        }
+        POINT p  = {pt.x, pt.y};
+        RECT  cr = {};
+        ScreenToClient(w->hwnd, &p);
+        GetClientRect(w->hwnd, &cr);
+        int at      = PtInRect(&cr, p) != FALSE;
+        int refused = w->hooks.dragover(w->hooks.gui, W32DRAG_OVER, (int)p.x, (int)p.y, at,
+                                        w->dragknown ? &w->dragload : 0);
+        return allowed&DROPEFFECT_COPY && !refused ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+    }
+
+    void leave()
+    {
+        w->dragin    = 0;
+        w->dragknown = 0;
+        w->hooks.dragover(w->hooks.gui, W32DRAG_LEAVE, 0, 0, 0, 0);
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *o, DWORD, POINTL pt, DWORD *effect) override
+    {
+        w->dragin    = o != 0;
+        w->dragknown = o && read(o);
+        *effect      = over(pt, *effect);
+        if (w->draghelp && w->hwnd) {
+            POINT p = {pt.x, pt.y};
+            w->draghelp->DragEnter(w->hwnd, o, &p, *effect);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD *effect) override
+    {
+        *effect = over(pt, *effect);
+        if (w->draghelp) {
+            POINT p = {pt.x, pt.y};
+            w->draghelp->DragOver(&p, *effect);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override
+    {
+        leave();
+        if (w->draghelp) {
+            w->draghelp->DragLeave();
+        }
+        return S_OK;
+    }
+
+    // Asked once more at the drop's point: refused there, it is as if
+    // the drag had left
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject *o, DWORD, POINTL pt, DWORD *effect) override
+    {
+        FORMATETC fe   = {CF_HDROP, 0, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM sm   = {};
+        HGLOBAL   copy = 0;
+        if (o && over(pt, *effect)!=DROPEFFECT_NONE && o->GetData(&fe, &sm)==S_OK) {
+            SIZE_T size = sm.tymed==TYMED_HGLOBAL ? GlobalSize(sm.hGlobal) : 0;
+            copy        = size>=sizeof(DROPFILES) ? GlobalAlloc(GMEM_MOVEABLE, size) : 0;
+            void *src   = copy ? GlobalLock(sm.hGlobal) : 0;
+            void *dst   = src  ? GlobalLock(copy) : 0;
+            if (dst) {
+                // Where, in client coordinates, or off the client area
+                memcpy(dst, src, size);
+                POINT p  = {pt.x, pt.y};
+                RECT  cr = {};
+                ScreenToClient(w->hwnd, &p);
+                GetClientRect(w->hwnd, &cr);
+                DROPFILES *df = (DROPFILES *)dst;
+                df->pt  = p;
+                df->fNC = !PtInRect(&cr, p);
+                GlobalUnlock(copy);
+            }
+            if (src) GlobalUnlock(sm.hGlobal);
+            if (!dst && copy) {
+                GlobalFree(copy);
+                copy = 0;
+            }
+            ReleaseStgMedium(&sm);
+        }
+        if (copy && !PostMessageW(w->hwnd, WM_DROPFILES, (WPARAM)copy, 0)) {
+            GlobalFree(copy);
+            copy = 0;
+        }
+        *effect = copy ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        leave();
+        if (w->draghelp && copy) {
+            POINT p = {pt.x, pt.y};
+            w->draghelp->Drop(o, &p, *effect);
+        } else if (w->draghelp) {
+            w->draghelp->DragLeave();
+        }
+        return S_OK;
+    }
+};
+static constinit W32Drop w32drop;
+
 static int makewindow(W32Gui *w, unsigned short const *title, int const *geom);
 
 extern "C" void *w32gui_open(W32Hooks *hooks, unsigned short const *title,
@@ -797,6 +1157,7 @@ extern "C" void *w32gui_open(W32Hooks *hooks, unsigned short const *title,
     }
     w->hooks      = *hooks;
     w->framedark  = -1;
+    keyrepeat(w);
     w->taskbarmsg = RegisterWindowMessageW(L"TaskbarCreated");
     // A high-resolution timer waits precisely without raising the
     // system timer rate (Windows 10 1803+); otherwise a plain one.
@@ -832,6 +1193,9 @@ extern "C" void *w32gui_open(W32Hooks *hooks, unsigned short const *title,
         return 0;
     }
     SetWindowLongPtrW(w->msgwin, GWLP_USERDATA, (LONG_PTR)w);
+    // OLE, not COM alone, for the window's drop target: this thread is
+    // a single-threaded apartment from here on
+    w->ole = SUCCEEDED(OleInitialize(0));
     return makewindow(w, title, geom) ? w : 0;
 }
 
@@ -893,6 +1257,19 @@ static int makewindow(W32Gui *w, unsigned short const *title, int const *geom)
     hooks->scale(hooks->gui, scale);
 
     SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, (LONG_PTR)w);
+    w32drop.w = w;
+    w->dropon = w->ole && SUCCEEDED(RegisterDragDrop(w->hwnd, &w32drop));
+    if (w->dropon) {
+        w->dragpath = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, 32768*sizeof(wchar_t));
+        // The shell's drag image manager (CLSID_DragDropHelper), by its
+        // own value: mingw defines that only with DEFINE_GUID's INITGUID
+        static CLSID const helper = {0x4657278a, 0x411b, 0x11d2,
+                                     {0x83, 0x9a, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0}};
+        if (FAILED(CoCreateInstance(helper, 0, CLSCTX_INPROC_SERVER,
+                                    __uuidof(IDropTargetHelper), (void **)&w->draghelp))) {
+            w->draghelp = 0;
+        }
+    }
     return 1;
 }
 
@@ -906,6 +1283,24 @@ extern "C" void w32gui_shed(void *p)
         return;
     }
     SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);
+    if (w->dropon) {
+        RevokeDragDrop(w->hwnd);
+        w->dropon = 0;
+    }
+    if (w->dragobj) {
+        w->dragobj->Release();
+        w->dragobj = 0;
+    }
+    if (w->draghelp) {
+        w->draghelp->Release();
+        w->draghelp = 0;
+    }
+    if (w->dragpath) {
+        HeapFree(GetProcessHeap(), 0, w->dragpath);
+        w->dragpath = 0;
+    }
+    w->dragin    = 0;
+    w->dragknown = 0;
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     dropdevice(w);
@@ -1221,6 +1616,108 @@ static DWORD WINAPI announcetheme(void *hwnd)
     return 0;
 }
 
+// An HDROP of paths, each ending in a '\n' (the last perhaps not), as
+// Explorer's drop gives one, at pt in client coordinates, or outside the
+// client area (fnc): for WM_DROPFILES, which frees it, else freed here.
+static HGLOBAL makehdrop(wchar_t const *paths, POINT pt, BOOL fnc)
+{
+    int n = 0;
+    for (; paths[n]; n++) {}
+    SIZE_T     size = sizeof(DROPFILES) + (SIZE_T)(n + 2)*sizeof(wchar_t);
+    HGLOBAL    mem  = GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT, size);
+    DROPFILES *df   = mem ? (DROPFILES *)GlobalLock(mem) : 0;
+    if (!df) {
+        if (mem) GlobalFree(mem);
+        return 0;
+    }
+    df->pFiles = sizeof(DROPFILES);
+    df->pt     = pt;
+    df->fNC    = fnc;
+    df->fWide  = TRUE;
+    // Each path ends in a NUL, the list in another (zeroed)
+    wchar_t *out = (wchar_t *)(df + 1);
+    for (int i = 0; i < n; i++) {
+        out[i] = paths[i]==L'\n' ? 0 : paths[i];
+    }
+    GlobalUnlock(mem);
+    return mem;
+}
+
+// The checklist's drag, as Explorer's or an editor's comes: an object of
+// the shell's own holding its files (CF_HDROP) or text
+// (CF_UNICODETEXT), kept from its first move over the window to its
+// leaving or drop, handed to the window's drop target at points on the
+// screen.
+extern "C" int w32gui_drag(void *p, int phase, int x, int y, int, int text,
+                           unsigned short const *paths)
+{
+    W32Gui *w = (W32Gui *)p;
+    if (!w->hwnd || !w->dropon) {
+        return -1;
+    }
+    POINT pt = {x, y};
+    ClientToScreen(w->hwnd, &pt);
+    POINTL at     = {pt.x, pt.y};
+    DWORD  effect = DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;  // as Explorer allows
+    if (!w->dragobj && phase) {
+        IDataObject *o = 0;
+        if (FAILED(SHCreateDataObject(0, 0, 0, 0, __uuidof(IDataObject), (void **)&o))) {
+            return -1;
+        }
+        HGLOBAL mem = 0;
+        if (text) {
+            int n = 0;
+            for (; paths && paths[n]; n++) {}
+            n -= n && paths[n-1]=='\n';  // the end of its one item
+            mem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(n + 1)*sizeof(wchar_t));
+            wchar_t *t = mem ? (wchar_t *)GlobalLock(mem) : 0;
+            if (t) {
+                for (int i = 0; i < n; i++) t[i] = paths[i];
+                t[n] = 0;
+                GlobalUnlock(mem);
+            }
+        } else {
+            mem = makehdrop(paths ? (wchar_t const *)paths : L"", {}, FALSE);
+        }
+        FORMATETC fe = {(CLIPFORMAT)(text ? CF_UNICODETEXT : CF_HDROP), 0, DVASPECT_CONTENT, -1,
+                        TYMED_HGLOBAL};
+        STGMEDIUM sm = {};
+        sm.tymed   = TYMED_HGLOBAL;
+        sm.hGlobal = mem;
+        if (!mem || FAILED(o->SetData(&fe, &sm, TRUE))) {
+            if (mem) GlobalFree(mem);
+            o->Release();
+            return -1;
+        }
+        w->dragobj = o;
+        w32drop.DragEnter(o, 0, at, &effect);
+        if (phase == 1) {
+            return effect != DROPEFFECT_NONE;
+        }
+        effect = DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
+    }
+    if (phase == 1) {
+        w32drop.DragOver(0, at, &effect);
+        return effect != DROPEFFECT_NONE;
+    } else if (phase == 2) {
+        w32drop.DragOver(0, at, &effect);
+        if (effect != DROPEFFECT_NONE) {
+            // As OLE drops only where the target said it would take it
+            effect = DROPEFFECT_COPY|DROPEFFECT_MOVE|DROPEFFECT_LINK;
+            w32drop.Drop(w->dragobj, 0, at, &effect);
+        } else {
+            w32drop.DragLeave();
+        }
+    } else {
+        w32drop.DragLeave();
+    }
+    if (w->dragobj) {
+        w->dragobj->Release();
+        w->dragobj = 0;
+    }
+    return phase==2 && effect!=DROPEFFECT_NONE;
+}
+
 extern "C" void w32gui_inject(void *p, int kind, float x, float y,
                               int button, int down, int key, int ctrl,
                               int shift, int alt, unsigned short const *text)
@@ -1241,9 +1738,18 @@ extern "C" void w32gui_inject(void *p, int kind, float x, float y,
         PostMessageW(w->hwnd, WM_MOUSEMOVE, 0, xy);
         break;
     case 1: {  // button
-        UINT m = button ? (down ? WM_RBUTTONDOWN : WM_RBUTTONUP)
-                        : (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
-        PostMessageW(w->hwnd, m, down ? (button ? MK_RBUTTON : MK_LBUTTON) : 0, xy);
+        if (button >= 3) {  // back (X1) or forward (X2)
+            WORD   xb = button==3 ? XBUTTON1 : XBUTTON2;
+            WORD   mk = button==3 ? MK_XBUTTON1 : MK_XBUTTON2;
+            PostMessageW(w->hwnd, down ? WM_XBUTTONDOWN : WM_XBUTTONUP,
+                         MAKEWPARAM(down ? mk : 0, xb), xy);
+            break;
+        }
+        UINT m = button==2 ? (down ? WM_MBUTTONDOWN : WM_MBUTTONUP)
+               : button    ? (down ? WM_RBUTTONDOWN : WM_RBUTTONUP)
+               :             (down ? WM_LBUTTONDOWN : WM_LBUTTONUP);
+        WPARAM mk = button==2 ? MK_MBUTTON : button ? MK_RBUTTON : MK_LBUTTON;
+        PostMessageW(w->hwnd, m, down ? mk : 0, xy);
     } break;
     case 2: {  // wheel
         POINT pt = {(LONG)x, 0};
@@ -1256,7 +1762,8 @@ extern "C" void w32gui_inject(void *p, int kind, float x, float y,
             VK_TAB, VK_CONTROL, VK_ESCAPE, VK_RETURN, 'C', VK_SHIFT, 'A',
             VK_END, VK_CONTROL, VK_OEM_PLUS, VK_OEM_MINUS, '0', 'F', 'G', 'T',
             'R', VK_UP, VK_DOWN, 'V', 'B', '2', VK_OEM_COMMA, 'S', VK_OEM_3,
-            VK_BACK, VK_LEFT, 'D', 'K',
+            VK_BACK, VK_LEFT, 'D', 'K', 'O', 'W', VK_F3, VK_F10, 'Z',
+            VK_RIGHT, VK_OEM_4, VK_OEM_6, 'L', VK_F1, VK_DELETE,
         };
         BYTE state[256];
         GetKeyboardState(state);
@@ -1314,23 +1821,11 @@ extern "C" void w32gui_inject(void *p, int kind, float x, float y,
         HANDLE t = CreateThread(0, 0, announcetheme, w->hwnd, 0, 0);
         if (t) CloseHandle(t);
     } break;
-    case 12: {  // a file dropped, as Explorer drops it
-        int n = 0;
-        for (; text && text[n]; n++) {}
-        SIZE_T  size = sizeof(DROPFILES) + (SIZE_T)(n + 2)*sizeof(wchar_t);
-        HGLOBAL mem  = GlobalAlloc(GMEM_MOVEABLE|GMEM_ZEROINIT, size);
-        DROPFILES *df = mem ? (DROPFILES *)GlobalLock(mem) : 0;
-        if (!df) {
-            if (mem) GlobalFree(mem);
-            break;
-        }
-        df->pFiles = sizeof(DROPFILES);
-        df->pt.x   = (LONG)x;
-        df->pt.y   = (LONG)y;
-        df->fWide  = TRUE;
-        memcpy(df + 1, text, (size_t)n*sizeof(wchar_t));
-        GlobalUnlock(mem);
-        if (!PostMessageW(w->hwnd, WM_DROPFILES, (WPARAM)mem, 0)) {
+    case 12: {  // files dropped, as Explorer drops them, at x, y if down,
+                // else outside the client area
+        POINT   pt  = {(LONG)x, (LONG)y};
+        HGLOBAL mem = text ? makehdrop((wchar_t const *)text, pt, down ? FALSE : TRUE) : 0;
+        if (mem && !PostMessageW(w->hwnd, WM_DROPFILES, (WPARAM)mem, 0)) {
             GlobalFree(mem);
         }
     } break;
@@ -1485,6 +1980,10 @@ extern "C" void w32gui_close(void *p)
     DestroyWindow(w->msgwin);
     UnregisterClassW(L"prospero", GetModuleHandleW(0));
     UnregisterClassW(L"prospero-msg", GetModuleHandleW(0));
+    if (w->ole) {
+        OleUninitialize();
+        w->ole = 0;
+    }
 }
 
 // The save dialog runs on a thread of its own, so that the window's
@@ -1831,26 +2330,59 @@ static_assert(GEV_MOVE==0 && GEV_RESIZE==5 && GEV_MODALSIZE==6 && GEV_DPI==7 &&
               GEV_CLOSE==8 && GEV_MINIMIZE==9 && GEV_SYSTHEME==10 && GEV_TRAY==11 &&
               GEV_DROP==12 && GEV_TOAST==13);
 static_assert(TRAY_OPEN==0 && TRAY_STOPALL==1 && TRAY_QUIT==2);
+static_assert((i32)W32DRAG_OVER==DRAG_OVER && (i32)W32DRAG_LEAVE==DRAG_LEAVE);
+static_assert((i32)W32DRAG_SCAN == DROPLOAD_SCAN);
 static_assert(FLASH_CANCEL==0 && FLASH_BRIEFLY==1 && FLASH_UNTILFOCUSED==2);
 
 W32(i32, GetCurrentThreadId());
 
+#include "a11y_win32.cpp"
+
 static void hookinput(void *g, int kind) { gui_input((Gui *)g, kind); }
-static void hookwake(void *g)            { gui_wake((Gui *)g); }
+// A wake, a tray pick, a toast's answer or a drop inside a frame (a COM
+// call's reentry) is held for after it (guilater).
+static void hookwake(void *p)
+{
+    Gui *g = (Gui *)p;
+    if (g->sched.inframe) {
+        g->wakelater = 1;
+        scheddirty(&g->sched);
+        return;
+    }
+    gui_wake(g);
+}
 static void hookforce(void *g)           { gui_force((Gui *)g); }
 static void hookframe(void *g)           { gui_frame((Gui *)g); }
 static void hookscale(void *g, float s)  { gui_scale((Gui *)g, s); }
 static void hookminimized(void *g, int m){ gui_minimized((Gui *)g, m); }
 static void hookmodal(void *g, int m)    { gui_modal((Gui *)g, m); }
-static void hookclose(void *g)           { gui_close((Gui *)g); }
+static void hookclose(void *g)           { gui_close((Gui *)g, ((Gui *)g)->frame); }
 static void hooksystheme(void *g, int d) { gui_systheme((Gui *)g, d); }
-static void hooktray(void *g, int item)  { gui_tray((Gui *)g, item); }
-static void hooktoasted(void *g, int id, int refused)
+static void hooktray(void *p, int item)
 {
-    if (refused) {
-        gui_toastfail((Gui *)g, id, "refused");
+    Gui *g = (Gui *)p;
+    if (g->sched.inframe) {
+        GuiLater l = {};
+        l.kind = LATER_TRAY;
+        l.item = item;
+        guihold(g, l);
+        return;
+    }
+    gui_tray(g, g->frame, item);
+}
+
+static void hooktoasted(void *p, int id, int refused)
+{
+    Gui *g = (Gui *)p;
+    if (g->sched.inframe) {
+        GuiLater l = {};
+        l.kind = refused ? LATER_TOASTFAIL : LATER_TOAST;
+        l.item = id;
+        guihold(g, l);
+    } else if (refused) {
+        gui_toastfail(g, id, "refused");
     } else {
-        gui_toasted((Gui *)g, id);
+        gui_toasted(g, id);
     }
 }
 
@@ -1868,12 +2400,51 @@ static void hookplaced(void *g, int const *geom)
     gui_placed((Gui *)g, fromgeom(geom));
 }
 
-static void hookdrop(void *p, unsigned short const *path)
+// Client pixels are ImGui's units here, as the backend's MousePos is.
+static void hookdrop(void *p, unsigned short const *path, int x, int y, int at)
 {
     Gui *g = (Gui *)p;
     iz   n = 0;
     for (; path[n]; n++) {}
-    gui_drop(g, fromwide(&g->frame, (c16 *)path, n), 0);  // until the next frame
+    if (g->sched.inframe) {
+        GuiLater l = {};
+        l.kind = LATER_DROP;
+        l.path = fromwide(&g->perm, (c16 *)path, n);
+        l.x    = (f32)x;
+        l.y    = (f32)y;
+        l.at   = at;
+        guihold(g, l);
+        return;
+    }
+    Str  s = fromwide(&g->frame, (c16 *)path, n);  // until the next frame
+    gui_drop(g, s, 0, (f32)x, (f32)y, at);
+}
+
+// Client pixels are ImGui's units, as for hookdrop. What the drag
+// holds is dropload's to say, from what the edge read. A path left
+// unstatted could be a folder, which a drop would take for New
+// session, so such a drag is not known: the place only, never refused.
+static int hookdragover(void *g, int how, int x, int y, int at, W32DragLoad const *load)
+{
+    DropLoad l = {DRAGLOAD_UNKNOWN, 0, 0};
+    if (load && !load->unprobed) {
+        l = dropload(load->items, load->scanned, load->files, load->dirs, load->text);
+    }
+    return gui_dragover((Gui *)g, how, (f32)x, (f32)y, at, l.kind, l.n, l.dirs);
+}
+
+// Whether a dragged path may be statted, by the drive classifier
+// (w32drive). Only the path's start counts, its drive or UNC host, so
+// a stack buffer takes it, as the hook may come inside a frame, whose
+// scratch is in use.
+static int hookdragprobe(void *, unsigned short const *path)
+{
+    u8 buf[3*512];
+    iz len = 0;
+    for (iz i = 0; i<512 && path[i]; i++) {
+        len += utf8encode(buf+len, path[i]);
+    }
+    return w32drive({buf, len}) == DRIVEAT_LOCAL;
 }
 
 static i32 os_guidisplays(Os *, WinBox *out, i32 max)
@@ -1932,9 +2503,15 @@ static void os_wake(Os *os)
     }
 }
 
-static b32 os_guiopen(Os *os, Gui *g, Str title)
+// Opening the window draws frames at once (WM_SIZE), which start over
+// the frame arena that callers pass as scratch: nothing from it may be
+// held across w32gui_open, w32gui_reopen or w32gui_show. So the title
+// is widened onto the stack.
+// arenalint: frame ok, as scratch is copied only after the window's frames
+static b32 os_guiopen(Os *os, Gui *g, Arena scratch, Str title)
 {
-    Arena t = g->frame;
+    alignas(16) byte mem[1<<10];
+    Arena t = {mem, mem+countof(mem)};
     unsigned short *wtitle = (unsigned short *)towide(&t, title).data;
     // Where it was last, if anywhere, else its first size: the work
     // area's pixels hold it at the primary display's scale, or not
@@ -1958,6 +2535,8 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
         return 1;
     }
     W32Hooks h = {};
+    w32axhooks(&h.ax);
+    w32axinit(g);
     h.gui       = g;
     h.input     = hookinput;
     h.wake      = hookwake;
@@ -1973,6 +2552,8 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
     h.toasted   = hooktoasted;
     h.placed    = hookplaced;
     h.drop      = hookdrop;
+    h.dragover  = hookdragover;
+    h.dragprobe = hookdragprobe;
     h.drive     = g->drive;
     os->gui = w32gui_open(&h, wtitle, geom);
     if (!os->gui) {
@@ -1981,7 +2562,7 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
     gui_systheme(g, w32gui_systheme(os->gui));  // the title bar before it shows
     w32gui_show(os->gui);
     if (g->drive) {
-        Arena a = g->frame;
+        Arena a = scratch;  // the window's frames are done
         Buf   b(&a, 64);
         print(&b, "drive: GUI thread ");
         print(&b, (i64)GetCurrentThreadId());
@@ -2010,16 +2591,36 @@ static i64 os_guirefresh(Os *os)
     return w32gui_refresh(os->gui);
 }
 
+static void os_guikeyrepeat(Os *os, f32 *delay, f32 *interval)
+{
+    w32gui_keyrepeat(os->gui, delay, interval);
+}
+
 static void os_guiinject(Os *os, GuiEvent *e)
 {
     Arena a = {};
-    u8    buf[1024];
+    u8    buf[4096];
     a.beg = (byte *)buf;
     a.end = (byte *)buf + countof(buf);
     unsigned short *text = 0;
-    if (e->kind==GEV_FLAGPASTE || e->kind==GEV_CLIPRACE) {
-        e->x = -1;  // macOS only
+    if (e->kind==GEV_FLAGPASTE || e->kind==GEV_CLIPRACE || e->kind==GEV_CLIPOWN ||
+        e->kind==GEV_EDITING || e->kind==GEV_NSTEXT) {
+        e->x = -1;  // macOS only; Windows' input methods draw their own
         return;
+    } else if (e->kind==GEV_DROP || e->kind==GEV_DRAG) {
+        // Its paths each end in a NUL: the edge's end in '\n' instead
+        Str16 paths = towide(&a, e->text);
+        for (iz i = 0; i < paths.len; i++) {
+            paths.data[i] = paths.data[i] ? paths.data[i] : '\n';
+        }
+        text = (unsigned short *)paths.data;
+        if (e->kind == GEV_DRAG) {
+            // Through the drop target, not as a message (no GEV number
+            // crosses the edge for it)
+            e->x = (f32)w32gui_drag(os->gui, e->button, (int)e->x, (int)e->y, e->down,
+                                    e->key, text);
+            return;
+        }
     } else if (e->text.len) {
         text = (unsigned short *)towide(&a, e->text).data;
     }
@@ -2250,6 +2851,113 @@ static void os_guiunmap(Os *, Str data)
     }
 }
 
+
+// The built-in model's needs: cores, memory, disk, and no throttling
+
+W32(b32, GetLogicalProcessorInformationEx(i32, void *, u32 *));
+W32(b32, GlobalMemoryStatusEx(void *));
+W32(b32, GetDiskFreeSpaceExW(c16 *, u64 *, u64 *, u64 *));
+W32(uz,  GetCurrentThread());
+W32(b32, IsProcessorFeaturePresent(u32));
+
+// Cores of the most efficient class, which on a hybrid processor is the
+// performance cores' (EfficiencyClass counts up with performance).
+static i32 os_guicores(Os *, Arena scratch)
+{
+    u32 len = 0;
+    GetLogicalProcessorInformationEx(0, 0, &len);  // RelationProcessorCore
+    if (!len || len > (1u<<24)) {
+        return 1;
+    }
+    u8 *buf = alloc<u8>(&scratch, len);
+    if (!GetLogicalProcessorInformationEx(0, buf, &len)) {
+        return 1;
+    }
+    i32 best = -1;
+    i32 n    = 0;
+    for (u32 off = 0; off+10 <= len;) {
+        u32 size = 0;
+        copybytes(&size, buf+off+4, 4);
+        i32 eff = buf[off+9];  // PROCESSOR_RELATIONSHIP.EfficiencyClass
+        if (eff > best) {
+            best = eff;
+            n    = 0;
+        }
+        n += eff == best;
+        if (size < 10) {
+            break;
+        }
+        off += size;
+    }
+    return n>0 ? n : 1;
+}
+
+static i64 os_guiram(Os *)
+{
+    struct {
+        u32 len;
+        u32 load;
+        u64 total;  // ullTotalPhys
+        u64 rest[6];
+    } m = {};
+    m.len = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (i64)m.total : 0;
+}
+
+static i64 os_guidiskfree(Os *, Arena scratch, Str path)
+{
+    u64 avail = 0;
+    u64 total = 0;
+    u64 free  = 0;
+    if (hasnul(path) || !GetDiskFreeSpaceExW(widepath(&scratch, path).data, &avail, &total, &free)) {
+        return -1;
+    }
+    return (i64)avail;
+}
+
+// THREAD_/PROCESS_POWER_THROTTLING_STATE: version 1, the execution
+// speed bit in the control mask, its state bit clear: never throttled.
+// The calls are looked up at startup (Windows 8 and later), and the
+// throttling itself is Windows 10 1709's: before, nothing to do.
+struct W32Throttle {
+    u32 version;
+    u32 control;
+    u32 state;
+};
+
+static void os_guithreadfast(Os *os)
+{
+    if (os->setthreadinfo) {
+        W32Throttle t = {1, 1, 0};
+        os->setthreadinfo(GetCurrentThread(), 3, &t, sizeof(t));  // ThreadPowerThrottling
+    }
+}
+
+static void os_guibusy(Os *os, b32 on)
+{
+    if (os->setprocinfo) {
+        W32Throttle t = {1, on ? 1u : 0u, 0};  // off: the system decides again
+        os->setprocinfo(GetCurrentProcess(), 4, &t, sizeof(t));  // ProcessPowerThrottling
+    }
+}
+
+W32(u32, SetThreadExecutionState(u32));
+
+// The GUI's thread asks that the system stay up (ES_SYSTEM_REQUIRED),
+// continuously until it asks otherwise, the display left to its timeout.
+static Str os_guiawake(Os *, b32 on)
+{
+    u32 continuous = 0x80000000;  // ES_CONTINUOUS
+    u32 system     = 0x00000001;  // ES_SYSTEM_REQUIRED
+    b32 ok = SetThreadExecutionState(continuous | (on ? system : 0)) != 0;
+    return ok ? Str{} : Str("SetThreadExecutionState failed");
+}
+
+static b32 os_guiarmdot(Os *)
+{
+    return IsProcessorFeaturePresent(43);  // PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+}
+
 static Slice<Str> fontnames(Arena *a, Slice<Str> names, Str *list, iz n)
 {
     for (iz i = 0; i < n; i++) {
@@ -2330,7 +3038,7 @@ static Str dibpng(Os *os, Arena *a, Str dib)
     // BI_BITFIELDS: its masks follow a short header, or are in a long
     // one, and only the usual BGRA is taken
     iz off = hdr + (comp==3 && hdr==40 ? 12 : 0);
-    if (comp==3 && (off>dib.len || dibint(p+40)!=0xff0000 ||
+    if (comp==3 && (off>dib.len || dib.len<52 || dibint(p+40)!=0xff0000 ||
                     dibint(p+44)!=0xff00 || dibint(p+48)!=0xff)) {
         return r;
     }
@@ -2362,7 +3070,7 @@ static Str dibpng(Os *os, Arena *a, Str dib)
         rgba[i*4+3] = 255;
     }
     Str png = pngencodez(&t, rgba, w, h, 0);
-    if (png.len <= (iz)ATTACH_UPLOAD) {
+    if (png.len<=(iz)ATTACH_UPLOAD && fits(a, png.len)) {  // a holds the DIB too
         r = clone(a, png);
     }
     os_release(os, reg);

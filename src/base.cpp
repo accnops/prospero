@@ -28,10 +28,71 @@ void *operator new(uz, T *p) noexcept { return p; }
 // A reserved range of address space, committed on demand. The platform
 // places this header at the start of the reservation (os_reserve).
 struct Region {
-    byte *base;
-    iz    cap;        // reserved bytes from base
-    iz    committed;  // usable bytes from base
+    byte       *base;
+    iz          cap;        // reserved bytes from base
+    iz          committed;  // usable bytes from base: stored relaxed
+                            // (regioncommitted), as the memory report
+                            // reads it from other threads
+    Region     *next;       // the live reservations (regions)
+    Region     *prev;
+    char const *file;       // where it was reserved, for the report
+    i32         line;
 };
+static_assert(sizeof(Region) <= 64, "the platforms give the header 64 bytes");
+
+// Every live reservation, for the memory report (memreport). The
+// platform links each one it makes and unlinks it on release.
+struct RegionList {
+    Region *head;
+    i32     lock;
+    i64     count;  // ever linked
+};
+inline RegionList regions;
+
+static void regionlock()
+{
+    while (__atomic_exchange_n(&regions.lock, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void regionunlock()
+{
+    __atomic_store_n(&regions.lock, 0, __ATOMIC_RELEASE);
+}
+
+static void regionlink(Region *r, char const *file, i32 line)
+{
+    r->file = file;
+    r->line = line;
+    r->prev = 0;
+    regionlock();
+    r->next = regions.head;
+    if (r->next) {
+        r->next->prev = r;
+    }
+    regions.head = r;
+    regions.count++;
+    regionunlock();
+}
+
+static void regionunlink(Region *r)
+{
+    regionlock();
+    if (r->prev) {
+        r->prev->next = r->next;
+    } else {
+        regions.head = r->next;
+    }
+    if (r->next) {
+        r->next->prev = r->prev;
+    }
+    regionunlock();
+}
+
+// Set a region's committed size, which other threads may read.
+static void regioncommitted(Region *r, iz committed)
+{
+    __atomic_store_n(&r->committed, committed, __ATOMIC_RELAXED);
+}
 
 // Arenas with a region grow by committing more of it. Only the arena at
 // the top of a region may grow: when splitting one, clear the region on
@@ -52,6 +113,7 @@ struct Arena {
     // was copied from, and the block a carve was lent by its parent.
     mutable u32  aid    = 0;
     u32          parent = 0;
+    b32          root   = 0;  // a root (arenaroot), not copied with it
     u32          lender = 0;
     byte        *lentlo = {};
     byte        *lenthi = {};
@@ -73,9 +135,18 @@ struct Arena {
 // Provided by the platform layer: commit a region from its base up to
 // the given size, updating committed. Returns 0 on failure.
 static b32 os_commit(Region *, iz upto);
+// Provided by the platform layer: give back a region's committed pages
+// past keep bytes from its base, rounded up to a page so that no byte
+// below keep is lost, and set committed to keep. Those pages fault when
+// touched until committed again, and then hold anything (zeroes on
+// Windows and Linux, maybe the old bytes on macOS): only alloc zeroes.
+// On Linux the resident set drops but the commit charge does not. On
+// the region's own thread only, with nothing past keep in use.
+static void os_decommit(Region *, iz keep);
 
 #if PROSPERO_ARENACHECK
 inline void arenacheck_alloc(Arena *, byte *, iz, void *pc);
+inline void arenacheck_lend(Arena *, byte *, byte *);
 inline void arenafresh(Region *, byte *, byte *);
 #endif
 
@@ -84,10 +155,14 @@ inline void arenafresh(Region *, byte *, byte *);
 static void arenagrow(Arena *a, iz pad, iz count, iz size)
 {
     Region *r = a->region;
-    if (!r || count >= (r->base + r->cap - a->beg - pad)/size) {
-        os_oom();
+    if (!r || count<0 || count >= (r->base + r->cap - a->beg - pad)/size) {
+        os_oom();  // a negative count too: never the frontier moved back
     }
-    iz grain = (iz)1 << 20;
+    // The grain doubles with the commit, from 64 KiB to 1 MiB, so that a
+    // small region (a short transcript, a little file) commits about what
+    // it holds rather than a whole MiB (#124).
+    iz grain = (iz)1 << 16;
+    for (; grain<((iz)1<<20) && grain<=r->committed; grain *= 2) {}
     iz upto  = a->beg - r->base + pad + (count+1)*size;
     upto += -upto & (grain - 1);
     upto  = upto<r->cap ? upto : r->cap;
@@ -101,6 +176,33 @@ static void arenagrow(Arena *a, iz pad, iz count, iz size)
     arenafresh(r, r->base+was, r->base+r->committed);
 #endif
     a->end = r->base + r->committed;
+}
+
+// Decommit only what is worth a system call and the faults to come back.
+enum : iz { DECOMMIT_MIN = (iz)4 << 20 };
+
+// Give back a per-use region's commit past keep bytes from its base,
+// between uses: no arena over it in use, and no pointer into it kept.
+// Explicit only: nothing in alloc or arenagrow ever decommits (#124).
+static void regiondecommit(Region *r, iz keep)
+{
+    if (r->committed-keep >= DECOMMIT_MIN) {
+        os_decommit(r, keep);
+    }
+}
+
+// Give back the commit of a's region past keep bytes after a->beg, and
+// bring a->end down with it, if at least min. The arena must be its
+// region's top, and no other copy of it may allocate again, nor
+// anything past beg+keep be in use.
+static void arenadecommit(Arena *a, iz keep, iz min = DECOMMIT_MIN)
+{
+    Region *r    = a->region;
+    iz      upto = a->beg - r->base + keep;
+    if (r->committed-upto > 0 && r->committed-upto >= min) {
+        os_decommit(r, upto);
+        a->end = r->base + r->committed;
+    }
 }
 
 // Whether need more bytes can be allocated, counting uncommitted space.
@@ -117,7 +219,7 @@ static T *alloc(Arena *a, iz count = 1)
 {
     iz size = sizeof(T);
     iz pad  = -(uz)a->beg & (alignof(T) - 1);
-    if (count >= (a->end - a->beg - pad)/size) {
+    if (count<0 || count >= (a->end - a->beg - pad)/size) {
         arenagrow(a, pad, count, size);
     }
     T *r = (T *)(a->beg + pad);
@@ -134,7 +236,7 @@ static T *alloc(Arena *a, iz count = 1)
 // Like alloc<u8>, but does not zero the memory.
 static u8 *allocbytes(Arena *a, iz count)
 {
-    if (count > a->end - a->beg) {
+    if (count<0 || count > a->end - a->beg) {
         arenagrow(a, 0, count, 1);
     }
     u8 *r = (u8 *)a->beg;
@@ -155,6 +257,7 @@ static Arena carve(Arena *a, iz cap ARENASITE)
     r.beg = (byte *)allocbytes(a, cap);
     r.end = r.beg + cap;
 #if PROSPERO_ARENACHECK
+    arenacheck_lend(a, r.beg, r.end);
     r.lender = a->aid;
     r.lentlo = r.beg;
     r.lenthi = r.end;
@@ -185,6 +288,7 @@ static Arena newarena(Region *r ARENASITE)
 
 static void copybytes(void *dst, void *src, iz len)
 {
+    assert(len >= 0);  // also tells GCC, lest it warn of a huge memcpy
     if (len) __builtin_memcpy(dst, src, (uz)len);
 }
 
@@ -435,10 +539,13 @@ static i32 utf8prev(Str s, iz i, iz *start)
     return r;
 }
 
-// Encode a code point (at most 0x10ffff) as UTF-8, returning the length.
+// Encode a code point as UTF-8, one past 0x10ffff as U+FFFD, returning
+// the length.
 static iz utf8encode(u8 *s, i32 c)
 {
-    assert(c>=0 && c<=0x10ffff);
+    // utf8decode yields up to 0x1fffff for leads F5..F7, and callers pass
+    // it on (a terminal's title): replaced, as towide does
+    c = c>=0 && c<=0x10ffff ? c : 0xfffd;
     if (c < 0x80) {
         s[0] = (u8)c;
         return 1;
@@ -582,6 +689,11 @@ static void print(Buf *b, i64 v)
 // Zero-padded decimal of at least width digits.
 static void printpad(Buf *b, i64 v, i32 width)
 {
+    if (v < 0) {
+        putbyte(b, '-');  // the sign, then the zeros
+        v = v==I64MIN ? I64MAX : -v;
+        width--;
+    }
     i64 limit = 1;
     for (i32 i = 1; i < width; i++) {
         limit *= 10;

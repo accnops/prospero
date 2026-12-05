@@ -3,15 +3,16 @@
 
 // Render a document compactly, one block per line:
 //   TYPE[attrs]: piece|piece|...
-// with each piece as "styles:text", styles from "bicslhd" (bold,
-// italic, code, strike, link, header, dim), "~" for synthetic text,
-// "/class" for a highlighted token, and newlines shown as \n.
+// with each piece as "styles:text", styles from "bicslhdk" (bold,
+// italic, code, strike, link, header, dim, key), "~" for synthetic
+// text, "[" and "]" for a <kbd> span's first and last pieces, "/class"
+// for a highlighted token, and newlines shown as \n.
 static Str docshow(Arena *a, Doc *d)
 {
     Buf b(a, 256);
     for (iz i = 0; i < d->blocks.len; i++) {
         DocBlock *k = &d->blocks[i];
-        static char const types[] = "PHCIRTL";
+        static char const types[] = "PHCIRTLS";
         putbyte(&b, (u8)types[k->type]);
         if (k->type == DOC_HEADING) print(&b, (i64)k->level);
         if (k->depth) { print(&b, " d"); print(&b, (i64)k->depth); }
@@ -32,20 +33,23 @@ static Str docshow(Arena *a, Doc *d)
             print(&b, "r");   print(&b, (i64)k->row);
             print(&b, "c");   print(&b, (i64)k->col);
             if (k->align) { print(&b, "a"); print(&b, (i64)k->align); }
+            if (k->keyed) print(&b, " k");
         }
         print(&b, ":");
         for (i32 j = 0; j < k->npiece; j++) {
             Piece *p = &d->pieces[k->piece0+j];
             putbyte(&b, j ? '|' : ' ');
-            static char const names[] = "bicslhd";
+            static char const names[] = "bicslhdk";
             b32 any = 0;
-            for (i32 s = 0; s < 7; s++) {
+            for (i32 s = 0; s < 8; s++) {
                 if (p->style & (1<<s)) {
                     putbyte(&b, (u8)names[s]);
                     any = 1;
                 }
             }
             if (p->flags & PIECE_SYNTH) { putbyte(&b, '~'); any = 1; }
+            if (p->flags & PIECE_KBD0)  { putbyte(&b, '['); any = 1; }
+            if (p->flags & PIECE_KBD1)  { putbyte(&b, ']'); any = 1; }
             if (p->hl) {
                 putbyte(&b, '/');
                 print(&b, hlclasses[p->hl]);
@@ -116,6 +120,145 @@ static Str mdshow(Arena *a, Str src)
     return bad.len ? bad : docshow(a, d);
 }
 
+// A source document's blocks' ranges: "off0-off1 ..."
+static Str sourceranges(Arena *a, Doc *d)
+{
+    Buf b(a, 64);
+    for (iz i = 0; i < d->blocks.len; i++) {
+        if (i) putbyte(&b, ' ');
+        print(&b, (i64)d->blocks[i].off0);
+        putbyte(&b, '-');
+        print(&b, (i64)d->blocks[i].off1);
+    }
+    return finish(&b);
+}
+
+static Str sourceshow(Arena *a, Str src, Slice<HlTok> toks, i32 tokoff)
+{
+    Doc *d   = parsesource(a, src, toks, tokoff);
+    Str  bad = doccheck(a, d);
+    return bad.len ? bad : docshow(a, d);
+}
+
+// Source files' lines (parsesource), as a Files tab shows them
+static void test_docsource(Test *t)
+{
+    Arena perm = t->perm;
+
+    {
+        Arena a = perm;
+        struct { Str name, src, want; } cases[] = {
+            {"doc.source.lines", "a\nbb\n\n\tc ", "S: c:a\nS: c:bb\nS:\nS: c:\tc \n"},
+            {"doc.source.final", "a\n", "S: c:a\n"},
+            {"doc.source.blank", "a\n\n", "S: c:a\nS:\n"},
+            {"doc.source.newline", "\n", "S:\n"},
+            {"doc.source.empty", "", "S:\n"},
+        };
+        for (iz i = 0; i < countof(cases); i++) {
+            expect(t, cases[i].name, sourceshow(&a, cases[i].src, {}, 0), cases[i].want);
+        }
+    }
+
+    // Empty lines are at their own offsets, not the previous line's end
+    {
+        Arena a = perm;
+        Doc  *d = parsesource(&a, "ab\n\n\nc\n", {}, 0);
+        expect(t, "doc.source.offsets", sourceranges(&a, d), "0-2 3-3 4-4 5-6");
+        expect(t, "doc.source.nolinks", doclinkat(d, 0), "");
+    }
+
+    // Chunks share the file's tokens: a comment spanning a chunk
+    // boundary is a comment in both
+    {
+        Arena        a    = perm;
+        Str          text = "int x; /* one\ntwo\nthree */ y;\n";
+        Slice<HlTok> toks = hlsource(&a, "c", text);
+        i32          at   = (i32)(cut(cut(text, '\n').tail, '\n').tail.data - text.data);
+        Str          one  = takehead(text, at);
+        Str          two  = cuthead(text, at);
+        expect(t, "doc.source.chunk0", sourceshow(&a, one, toks, 0),
+               "S: c/t:int|c: x; |c/c:/* one\nS: c/c:two\n");
+        expect(t, "doc.source.chunk1", sourceshow(&a, two, toks, at),
+               "S: c/c:three */|c: y;\n");
+    }
+
+    // Text past DOC_HLMAX is plain
+    {
+        Arena a   = perm;
+        Str   cmt = "/* c */\n";
+        iz    n   = DOC_HLMAX/cmt.len + 2;
+        Str   src = {allocbytes(&a, n*cmt.len), n*cmt.len};
+        for (iz i = 0; i < n; i++) {
+            copybytes(src.data+i*cmt.len, cmt.data, cmt.len);
+        }
+        Slice<HlTok> toks = hlsource(&a, "c", src);
+        i32          last = (i32)(src.len - cmt.len);
+        expect(t, "doc.source.hlhead", sourceshow(&a, takehead(src, cmt.len), toks, 0),
+               "S: c/c:/* c */\n");
+        expect(t, "doc.source.hlmax", sourceshow(&a, cuthead(src, last), toks, last),
+               "S: c:/* c */\n");
+    }
+}
+
+// A file's Markdown, its frontmatter a table of its keys (addfront)
+static void test_docfront(Test *t)
+{
+    Arena perm = t->perm;
+
+    struct { Str name, src, want; } cases[] = {
+        {"docfront.folded",
+         "---\nname: x\ndescription: >-\n  Line one\n  line two\n\n  Para\n---\n# Title\n",
+         "T t0r0c0 k: b:name\n"
+         "T t0r0c1 k: x\n"
+         "T t0r1c0 k: b:description\n"
+         "T t0r1c1 k: Line one|~:\\n|line two|~:\\n|Para\n"
+         "H1: Title\n"},
+        // Quotes dropped; a list's items and a literal's lines each on
+        // a line, its blank line kept; comments left out
+        {"docfront.kinds",
+         "---\n# about\ntitle: \"Quoted: yes\"\ntags:\n  - a\n  - b\n"
+         "body: |\n  one\n\n  two\n# end\n---\ntext",
+         "T t0r0c0 k: b:title\n"
+         "T t0r0c1 k: Quoted: yes\n"
+         "T t0r1c0 k: b:tags\n"
+         "T t0r1c1 k: - a|~:\\n|- b\n"
+         "T t0r2c0 k: b:body\n"
+         "T t0r2c1 k: one|~:\\n|~:\\n|two\n"
+         "P: text\n"},
+        {"docfront.crlf", "\xef\xbb\xbf---\r\na: b\r\n...\r\nx",
+         "T t0r0c0 k: b:a\nT t0r0c1 k: b\nP: x\n"},
+        {"docfront.only", "---\na: 1\n---",
+         "T t0r0c0 k: b:a\nT t0r0c1 k: 1\n"},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        Arena a   = perm;
+        Doc  *d   = parsedoc(&a, cases[i].src, 0, 0, 1);
+        Str   bad = doccheck(&a, d);
+        expect(t, cases[i].name, bad.len ? bad : docshow(&a, d), cases[i].want);
+    }
+
+    // No frontmatter, or none a table shows: Markdown as before, rules
+    // and all; and a message's opening rule is never frontmatter
+    Str same[] = {
+        "---\nJust text\n---\nmore",
+        "---\na: b\n",
+        "---\n---\nx",
+        "---\n- a\n- b\n---\n",
+        "---\nkey:value\n---\n",
+        "x\n---\na: b\n---\n",
+    };
+    for (iz i = 0; i < countof(same); i++) {
+        Arena a = perm;
+        Str   s = docshow(&a, parsedoc(&a, same[i], 0, 0, 1));
+        expect(t, concat(&a, "docfront.same.", istr(&a, i)), s, docshow(&a, parsedoc(&a, same[i], 0)));
+    }
+    Arena a = perm;
+    expect(t, "docfront.message", mdshow(&a, "---\na: b\n---\n"),
+           docshow(&a, parsedoc(&a, "---\na: b\n---\n", 0)));
+    Str m = mdshow(&a, "---\na: b\n---\n");
+    expect(t, "docfront.message.notable", find(m, "T t0")<0 ? Str("no table") : m, "no table");
+}
+
 static void test_doc(Test *t)
 {
     Arena perm = t->perm;
@@ -135,6 +278,18 @@ static void test_doc(Test *t)
          "P: go to |l:https://example.com|.\n"},
         {"doc.nohtml", "a <b>bold</b> Vec<T> <thinking>",
          "P: a <b>bold</b> Vec<T> <thinking>\n"},
+        // <kbd> alone is read, its tags hidden; a stray </kbd> is text,
+        // and one left open ends with its block
+        {"doc.kbd", "press <kbd>Ctrl+,</kbd> now",
+         "P: press |k[]:Ctrl+,| now\n"},
+        {"doc.kbdcase", "<KBD>Page Up</Kbd>", "P: k[]:Page Up\n"},
+        {"doc.kbdpieces", "<kbd>Ctrl</kbd>+<kbd>&lt;</kbd>",
+         "P: k[]:Ctrl|+|k[]:<\n"},
+        {"doc.kbdstyled", "<kbd>a *b*</kbd>", "P: k[:a |ik]:b\n"},
+        {"doc.kbdstray", "a </kbd> b", "P: a </kbd> b\n"},
+        {"doc.kbdopen", "<kbd>x\n\ny", "P: k[:x\nP: y\n"},
+        {"doc.kbdempty", "<kbd></kbd>x", "P: x\n"},
+        {"doc.kbdcode", "`<kbd>x</kbd>`", "P: c:<kbd>x</kbd>\n"},
         {"doc.entity", "&amp; &lt;x&gt; &#65;&#x42; &nbsp; &bogus;",
          "P: &| |<|x|>| |A|B| |&nbsp;| |&bogus;\n"},
         {"doc.escape", "\\*not\\*", "P: *|not|*\n"},
@@ -229,6 +384,53 @@ static void test_doc(Test *t)
                                              n[1][0]*10 + n[1][1]), "1001");
         expect(t, "doc.typed", docshow(&a, d1),
                "P: one|~:\\n|two <thinking>\nC: c:x|c~:\\n\n");
+        Doc *d2 = parsedoc(&a, "<kbd>x</kbd>", 0, 1);
+        expect(t, "doc.typedkbd", docshow(&a, d2), "P: <kbd>x</kbd>\n");
+    }
+
+    // Every line opening with bold: its soft breaks are hard. Each case
+    // shows its line breaks in order, s soft and h hard.
+    {
+        struct { Str name, src, want; } bl[] = {
+            {"doc.boldlines", "**7. a** — x\n**8. b** — y\n**9. c**", "hh"},
+            {"doc.boldwhy", "**Why:** x\n**How:** y", "h"},
+            {"doc.boldwrap", "has *it*, and\n**bold** text and\nmore", "ss"},
+            {"doc.boldlast", "**a** x\n**b** y\nwrapped", "ss"},
+            {"doc.boldmid", "**a** x\nthe **b** y", "s"},
+            {"doc.boldbr", "**a** x  \n**b** y\n**c**", "hh"},
+            {"doc.bolditem", "- **a** x\n  **b** y\n- c\n  d", "hs"},
+            {"doc.boldquote", "> **a** x\n> **b** y", "h"},
+            {"doc.boldunder", "__a__ x\n__b__ y", "s"},
+            {"doc.boldone", "**a** x", ""},
+        };
+        for (iz c = 0; c < countof(bl); c++) {
+            Arena a = perm;
+            Doc  *d = parsedoc(&a, bl[c].src, 0);
+            Buf   b(&a, 64);
+            for (iz i = 0; i < d->pieces.len; i++) {
+                u8 fl = d->pieces[i].flags;
+                if (fl & (PIECE_SOFT|PIECE_HARD)) {
+                    putbyte(&b, fl&PIECE_HARD ? 'h' : 's');
+                }
+            }
+            expect(t, bl[c].name, finish(&b), bl[c].want);
+        }
+    }
+
+    // A line of many <kbd> spans: read in a loop, not a call per tag
+    {
+        Arena a = perm;
+        i32   n = 80000;  // under DOC_MAXSIZE
+        Buf   b(&a, 12*n);
+        for (i32 i = 0; i < n; i++) {
+            print(&b, "<kbd>a</kbd>");
+        }
+        Doc *d    = parsedoc(&a, finish(&b), 0);
+        i32  kbds = 0;
+        for (iz i = 0; i < d->pieces.len; i++) {
+            kbds += !!(d->pieces[i].flags & PIECE_KBD1);
+        }
+        expect(t, "doc.kbdmany", istr(&a, kbds), istr(&a, n));
     }
 
     // The layout key follows content, not position
@@ -320,4 +522,75 @@ static void test_doc(Test *t)
         Doc *d = parsedoc(&a, src, 0);
         expect(t, "doc.huge", istr(&a, d->plain), "1");
     }
+
+    // Inline code that may name a file: a candidate, never a link; a
+    // span inside a link is the link's, and the layout is the same
+    {
+        Arena a   = perm;
+        Str   src = "See `src/a.c:3`, [`b.c`](b.c), `foo()`, `x.md`, ![`i.png`](i.png)\n"
+                    "and ``y.c``.\n";
+        Doc  *d   = parsedoc(&a, src, 0);
+        Buf   b(&a, 128);
+        for (iz i = 0; i < d->cands.len; i++) {
+            DocCand *c = &d->cands[i];
+            print(&b, i ? Str(" ") : Str(""));
+            print(&b, c->text);
+            putbyte(&b, '@');
+            print(&b, (i64)c->off);
+            expect(t, "doc.cands.source", takehead(cuthead(src, c->off), c->len), c->text);
+        }
+        expect(t, "doc.cands", finish(&b), "src/a.c:3@5 x.md@41 y.c@72");
+        expect(t, "doc.cands.links", istr(&a, d->links.len), "2");
+        expect(t, "doc.cands.link0", d->links[0], "b.c");
+        expect(t, "doc.cands.notlink", doclinkat(d, 6), "");
+        expect(t, "doc.cands.inlink", doclinkat(d, 19), "b.c");
+        expect(t, "doc.cands.check", doccheck(&a, d), "");
+
+        i32 flagged = 0, found = 0;
+        for (iz i = 0; i < d->pieces.len; i++) {
+            Piece   *pc = &d->pieces[i];
+            DocCand *c  = doccand(d, pc);
+            flagged += (pc->flags & PIECE_CAND) != 0;
+            found   += c && c->off==pc->off && c->text==pc->text;
+            if (pc->link >= 0) {
+                expect(t, "doc.cands.linkpiece", istr(&a, pc->flags & PIECE_CAND), "0");
+            }
+        }
+        expect(t, "doc.cands.flagged", istr(&a, flagged), "3");
+        expect(t, "doc.cands.found", istr(&a, found), "3");
+
+        Doc *e = parsedoc(&a, "`a.c`", 0);
+        expect(t, "doc.cands.one", istr(&a, e->cands.len), "1");
+        expect(t, "doc.cands.show", docshow(&a, e), "P: c:a.c\n");
+        Doc *g = parsedoc(&a, "`a()`", 0);
+        expect(t, "doc.cands.none", istr(&a, g->cands.len), "0");
+    }
+
+    // Lines listed after commas: each a candidate of its own, the same
+    // file at those lines, the commas between not
+    {
+        Arena a   = perm;
+        Str   src = "At `src/m.cpp:465-468,515-517,9` and `a/b.c:3,x`.\n";
+        Doc  *d   = parsedoc(&a, src, 0);
+        Buf   b(&a, 128);
+        for (iz i = 0; i < d->cands.len; i++) {
+            DocCand *c = &d->cands[i];
+            print(&b, i ? Str(" ") : Str(""));
+            print(&b, c->text);
+            putbyte(&b, '@');
+            print(&b, (i64)c->off);
+            putbyte(&b, '+');
+            print(&b, (i64)c->len);
+        }
+        expect(t, "doc.candlist", finish(&b),
+               "src/m.cpp:465-468@4+17 src/m.cpp:515-517@22+7 src/m.cpp:9@30+1 a/b.c:3,x@38+9");
+        expect(t, "doc.candlist.check", doccheck(&a, d), "");
+        expect(t, "doc.candlist.comma", istr(&a, doccand(d, &d->pieces[2])!=0), "0");
+        expect(t, "doc.candlist.second", doccand(d, &d->pieces[3])->text, "src/m.cpp:515-517");
+        expect(t, "doc.candlist.third", doccand(d, &d->pieces[5])->text, "src/m.cpp:9");
+        expect(t, "doc.candlist.show", docshow(&a, d),
+               "P: At |c:src/m.cpp:465-468|c:,|c:515-517|c:,|c:9| and |c:a/b.c:3,x|.\n");
+    }
+
+    test_docsource(t);
 }

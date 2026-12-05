@@ -73,7 +73,7 @@ enum : i64 {
     DEPLOY_STEPTIME = 90*SEC,   // an ssh command, at most
     DEPLOY_UPTIME   = 120*SEC,  // an upload, at most, plus a second per...
     DEPLOY_UPRATE   = 16<<10,   // ...this many bytes
-    DEPLOY_MAXSIZE  = sizeof(void *)==8 ? (i64)64<<20 : (i64)32<<20,
+    DEPLOY_MAXSIZE  = sizeof(void *)==8 ? (i64)128<<20 : (i64)32<<20,
     DEPLOY_OUTMAX   = 1<<16,    // standard output kept from a command
 };
 
@@ -131,10 +131,11 @@ struct Deployed {
 
 struct Platform {
     Str os;     // linux, macos, windows
-    Str arch;   // x86_64, aarch64 (arm64 on macOS), i686
+    Str arch;   // x86_64, aarch64 (arm64 on macOS), i686, armv6
     Str name;   // OS-ARCH
     Str about;  // what the probe said, for messages
     i32 shell;
+    b32 linux;  // FreeBSD, to run Linux's engine (deploylinux)
     b32 ok;
 };
 
@@ -180,12 +181,18 @@ static Platform deployuname(Arena *a, Str sys, Str mach)
     b32 x86 = equalfold(mach, "x86") || equalfold(mach, "i386") ||
               equalfold(mach, "i486") || equalfold(mach, "i586") ||
               equalfold(mach, "i686");
+    // 32-bit Arm, as a 32-bit kernel names it: ARMv6 code runs on all
+    // (a 64-bit kernel says aarch64, and runs the aarch64 engine)
+    b32 a32 = equalfold(mach, "armv6l") || equalfold(mach, "armv7l") ||
+              equalfold(mach, "armv8l");
     if (x64 || (a64 && r.os=="windows")) {
         r.arch = "x86_64";  // Windows on Arm runs x86-64 programs
     } else if (a64) {
         r.arch = r.os=="macos" ? Str("arm64") : Str("aarch64");
     } else if (x86) {
         r.arch = "i686";
+    } else if (a32) {
+        r.arch = "armv6";
     } else {
         Buf b(a, 32);
         for (iz i = 0; i < mach.len; i++) {
@@ -265,6 +272,8 @@ static Str deployself()
     return "linux-aarch64";
     #elif defined(__linux__) && defined(__x86_64__)
     return "linux-x86_64";
+    #elif defined(__linux__) && defined(__arm__)
+    return "linux-armv6";
     #else
     return {};
     #endif
@@ -519,6 +528,125 @@ static Reach reachof(T *c)
     return l;
 }
 
+// An ssh destination with a port of its own, host:port, which neither
+// ssh nor scp reads that way: ssh would look up "host:port" as a name,
+// and scp would copy to the path "port:..." on host. Split off, the
+// port goes to them as -p and -P. An IPv6 address takes a port only in
+// brackets, [::1]:2222, since bare its colons are its own; the brackets
+// go, as ssh takes an address bare (scptarget puts them back). Anything
+// else, a Host of ~/.ssh/config included, is as it was.
+struct SshDest {
+    Str dest;  // [user@]host, as ssh takes it
+    Str port;  // its digits, or null
+    b32 bad;   // a port out of range, 1 to 65535
+};
+
+static SshDest sshdest(Arena *a, Str s)
+{
+    SshDest r = {};
+    r.dest = s;
+    iz at = -1;
+    for (iz i = 0; i < s.len; i++) {
+        at = s[i]=='@' ? i : at;
+    }
+    Str user = takehead(s, at+1);  // with its '@'
+    Str host = cuthead(s, at+1);
+    Str port = {};
+    if (startswith(host, "[")) {
+        Cut c = cut(cuthead(host, 1), ']');
+        if (!c.ok || (c.tail.len && !startswith(c.tail, ":"))) {
+            return r;  // not one: ssh says what it makes of it
+        }
+        host = c.head;
+        port = c.tail.len ? cuthead(c.tail, 1) : Str{};
+        if (c.tail.len && !port.len) {
+            return r;  // "[addr]:" with no port
+        }
+    } else {
+        Cut c = cut(host, ':');
+        if (!c.ok || cut(c.tail, ':').ok) {
+            return r;  // no colon, or an IPv6 address's
+        }
+        host = c.head;
+        port = c.tail;
+    }
+    for (iz i = 0; i < port.len; i++) {
+        if (!digit(port[i])) {
+            return r;
+        }
+    }
+    Int n = parseint(port);
+    r.bad  = port.len && (!n.ok || n.val<1 || n.val>65535);
+    r.dest = concat(a, user, host);
+    r.port = port;
+    return r;
+}
+
+// scp's target for path there: [user@]host:path, an IPv6 address in
+// brackets, which scp needs to tell its colons from the path's.
+static Str scptarget(Arena *a, SshDest d, Str path)
+{
+    iz at = -1;
+    for (iz i = 0; i < d.dest.len; i++) {
+        at = d.dest[i]=='@' ? i : at;
+    }
+    Str host = cuthead(d.dest, at+1);
+    Str r    = d.dest;
+    if (cut(host, ':').ok) {
+        r = concat(a, concat(a, concat(a, takehead(d.dest, at+1), "["), host), "]");
+    }
+    return concat(a, concat(a, r, ":"), path);
+}
+
+// Whether a user or host name may go in an editor's address of a file
+// over ssh (editaddr): letters, digits, . _ -, and not an option.
+static b32 editnameok(Str s)
+{
+    for (iz i = 0; i < s.len; i++) {
+        u8 c = s[i];
+        if (!(letter(c) || digit(c) || c=='.' || c=='_' || c=='-')) {
+            return 0;
+        }
+    }
+    return s.len && s[0]!='-';
+}
+
+// An ssh destination, [remote NAME] ssh as written, split for an
+// editor's address of a file there: user, host and port, else why no
+// such address can carry it. TRAMP hands the host to ssh as a word of
+// its own, so neither may look like an option.
+static EditHost sshedithost(Arena *a, Str ssh)
+{
+    EditHost r = {};
+    r.ssh = trim(ssh);
+    SshDest d  = sshdest(a, r.ssh);
+    iz      at = -1;
+    for (iz i = 0; i < d.dest.len; i++) {
+        at = d.dest[i]=='@' ? i : at;
+    }
+    r.user = at>=0 ? takehead(d.dest, at) : Str{};
+    r.host = cuthead(d.dest, at+1);
+    r.port = d.port;
+    r.ipv6 = cut(r.host, ':').ok;
+    b32 ok = !d.bad && (at<0 || editnameok(r.user));
+    if (ok && r.ipv6) {
+        i32 colons = 0;
+        for (iz i = 0; i < r.host.len; i++) {
+            u8 c = r.host[i];
+            colons += c == ':';
+            ok &= hexdigit(c) || c==':' || c=='.';
+        }
+        ok &= colons >= 2;
+    } else if (ok) {
+        ok = editnameok(r.host);
+    }
+    if (!ok) {
+        r.why = "Its ssh destination holds a character an editor's address cannot carry: "
+                "name the host in ~/.ssh/config, or set [ui] editor_remote";
+    }
+    return r;
+}
+
 // A remote machine's key for its deploy record and errors: the ssh
 // destination, wsl:DISTRO, or exec:COMMAND, which no ssh destination
 // looks like.
@@ -549,7 +677,10 @@ static Str linkbad(Arena scratch, Reach l)
         return startswith(w.words[0], "-") ? Str("an exec command cannot begin with -")
                                            : Str{};
     }
-    return startswith(l.ssh, "-") ? Str("an ssh destination cannot begin with -") : Str{};
+    if (startswith(l.ssh, "-")) {
+        return "an ssh destination cannot begin with -";
+    }
+    return sshdest(&scratch, l.ssh).bad ? Str("an ssh port must be from 1 to 65535") : Str{};
 }
 
 // The command line that runs a shell command there: ssh, whose login
@@ -594,8 +725,13 @@ static Slice<Str> linkargv(Arena *a, Str program, Reach l, Str command)
     }
     r = push(a, r, Str("-o"));
     r = push(a, r, Str("EscapeChar=none"));
+    SshDest d = sshdest(a, l.ssh);
+    if (d.port.len) {
+        r = push(a, r, Str("-p"));
+        r = push(a, r, d.port);
+    }
     r = push(a, r, Str("--"));  // no options after it
-    r = push(a, r, l.ssh);
+    r = push(a, r, d.dest);
     r = push(a, r, command);
     return r;
 }
@@ -1195,15 +1331,19 @@ static DeployPut deployput(Deploy *d, Arena *perm, Arena scratch, Platform *pf,
             argv  = linkargv(&a, conf->program, reachof(conf), cat);
             input = f->data;
         } else {
+            SshDest sd = sshdest(&a, conf->ssh);
             argv = push(&a, argv, conf->scp.len ? conf->scp : Str("scp"));
             argv = push(&a, argv, Str("-q"));
             for (iz i = 0; i < countof(deployopts); i++) {
                 argv = push(&a, argv, deployopts[i]);
             }
+            if (sd.port.len) {
+                argv = push(&a, argv, Str("-P"));
+                argv = push(&a, argv, sd.port);
+            }
             argv = push(&a, argv, Str("--"));
             argv = push(&a, argv, f->local);
-            Str dest = concat(&a, conf->ssh, ":");
-            argv = push(&a, argv, concat(&a, dest, f->upath));
+            argv = push(&a, argv, scptarget(&a, sd, f->upath));
         }
         i64       limit = DEPLOY_UPTIME + f->data.len/DEPLOY_UPRATE*SEC;
         DeployRun up    = deployrun(d, &a, argv, limit, input);
@@ -1288,6 +1428,11 @@ static DeployPut deployput(Deploy *d, Arena *perm, Arena scratch, Platform *pf,
             print(&b, ": ");
             print(&b, said);
         }
+        if (pf->linux) {
+            print(&b, " (this is Linux's engine, which FreeBSD runs only with "
+                      "its Linux binary compatibility on: sysrc linux_enable=YES "
+                      "and service linux start, as root)");
+        }
         Str why = finish(&b);
         if (!same && run.code!=255) {
             Str rm = deploycmd(&scratch, pf->shell, DEPLOY_REMOVE, f->rpath, stamp);
@@ -1356,6 +1501,31 @@ static Deployed deploy(Os *os, Arena *perm, Arena scratch, DeployConf *conf)
     return r;
 }
 
+// Whether a directory of dirs has the engine for a platform.
+static b32 deployfound(Os *os, Arena scratch, Slice<Str> dirs, Str platform, Str ext)
+{
+    DeployNames n = deploynames(&scratch, platform, ext);
+    for (iz i = 0; i < dirs.len; i++) {
+        Arena t = scratch;
+        Str path = join(&t, dirs[i], n.engine);
+        if (os_stat(os, t, path).type == STAT_FILE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// FreeBSD with no engine of its own here runs Linux's, of its machine,
+// under its Linux binary compatibility (Linuxulator): the engines for
+// Linux are static, so they need none of Linux's libraries there. Its
+// first run (deployput) tells whether that is on.
+static void deploylinux(Arena *a, Platform *pf)
+{
+    pf->linux = 1;
+    pf->os    = "linux";
+    pf->name  = concat(a, "linux-", pf->arch);
+}
+
 // The steps of deploy, under its lock.
 static Deployed deploysteps(Deploy d, Arena *perm, Arena scratch, Str dest, Str name)
 {
@@ -1392,6 +1562,11 @@ static Deployed deploysteps(Deploy d, Arena *perm, Arena scratch, Str dest, Str 
     Slice<Str> dirs = {};
     dirs = conf->engines.len ? push(&scratch, dirs, conf->engines)
                              : enginesdirs(os, &scratch, exe);
+    if (pf.os=="freebsd" && pf.name!=deployself() &&
+            !deployfound(os, scratch, dirs, pf.name, ext)) {
+        deploylinux(&scratch, &pf);
+        self = pf.name==deployself() ? exe : Str{};
+    }
     DeployNames names = deploynames(&scratch, pf.name, ext);
     // Last, the built-in engines, if this build has them (itch.io's)
     Str zip = engineszip();
@@ -1464,6 +1639,8 @@ static Deployed deploysteps(Deploy d, Arena *perm, Arena scratch, Str dest, Str 
     print(&b, pf.about);
     print(&b, pf.shell==DEPLOY_CMD ? Str("; cmd.exe") : Str(""));
     print(&b, ")");
+    print(&b, pf.linux ? Str(": FreeBSD, trying Linux's engine under its Linux "
+                             "binary compatibility") : Str(""));
     deploynote(&d, scratch, "probe", finish(&b));
 
     i64       stamp = os_time(os);
@@ -1629,6 +1806,29 @@ static Str wslpath(Arena *a, Str t)
     putbyte(&b, d);
     for (iz i = 0; i < rest.len; i++) {
         putbyte(&b, rest[i]=='\\' ? '/' : rest[i]);
+    }
+    return finish(&b);
+}
+
+// A WSL distro's absolute path as Windows has it, wslpath's reverse: a
+// drive's "/mnt/c/x" becomes "C:\x", anything else a path in the
+// distro's share, "\\wsl.localhost\DISTRO\x".
+static Str wslwinpath(Arena *a, Str distro, Str p)
+{
+    Buf b(a, 24 + distro.len + p.len);
+    if (p.len>=6 && takehead(p, 5)=="/mnt/" && driveletter(p[5]) && (p.len==6 || p[6]=='/')) {
+        putbyte(&b, (u8)(p[5] & ~0x20));
+        putbyte(&b, ':');
+        p = cuthead(p, 6);
+        if (!p.len) {
+            putbyte(&b, '\\');
+        }
+    } else {
+        print(&b, "\\\\wsl.localhost\\");
+        print(&b, distro);
+    }
+    for (iz i = 0; i < p.len; i++) {
+        putbyte(&b, p[i]=='/' ? '\\' : p[i]);
     }
     return finish(&b);
 }

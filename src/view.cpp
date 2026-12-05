@@ -37,8 +37,9 @@
 // streaming. Copying turns it back into text or markdown.
 //
 // Reasoning shows as the [ui] thinking setting says (viewthink): folded
-// to its header, even while it streams (fold, the default), open, or
-// not at all (hide), when it takes no space and draws nothing. A row
+// to its header, even while it streams (fold, the default), folded with
+// its last lines showing under the header while it streams (tail), open,
+// or not at all (hide), when it takes no space and draws nothing. A row
 // the user opened or closed keeps that (chosen) through setting
 // changes, and through its commit: a commit, or a snapshot, carries the
 // state of the provisional reasoning it replaces over to its own, by
@@ -47,11 +48,29 @@
 // Tool rows fold as [ui] tools says (viewtools): auto, the default, folds
 // reads, writes and todo lists, and once a call ends opens a failure and
 // folds a background job's start and a long shell output; fold and open
-// apply to every row. A row the user opened or closed keeps that, through
-// its end too. A session's own toggles (viewshowtools, viewshowthink)
+// apply to every row; tail folds as auto does, but for a command's row
+// while it runs, which shows its last lines. A row the user opened or
+// closed keeps that, through its end too. A session's own toggles (viewshowtools, viewshowthink)
 // open every row of their kind, hidden reasoning included, and another
-// (viewfoldshell) folds every shell row, over the tools toggle too,
+// (viewfoldshell) folds every shell and grep row, over the tools toggle too,
 // each until turned off, leaving the configuration alone.
+//
+// A row showing its tail (peek) is folded, as find, selection and the
+// anchor see it, but takes the height of its last lines, at most a
+// window's (peekh), which the frontend draws there. Only a row that
+// streams shows its tail: reasoning while it is the stream, a command's
+// row while it runs. Once it ends the tail goes and the row is folded,
+// as it would be under fold. A row the user chose to tail, by Ctrl+click
+// (viewpeek), does the same, folded once it ends.
+//
+// A fold the view makes by itself, of a row that shows something, waits
+// a moment (FOLD_HOLD, from the record's time) and the row is drawn as it
+// was meanwhile: a tail that ends, a command's output that auto folds as
+// it ends, long or moved to the background. It is folded already, but
+// shows a tail as tall as it was drawn (holdto, holdh) until the
+// frontend's clock passes the moment (viewsettle). A click, a setting or
+// a toggle folds or opens at once, cancelling it. Old records, a replay's,
+// are past their moment, and records with no time fold at once.
 //
 // A search (ViewSearch) finds text in what the messages show, as copied
 // text has it, not in their markdown, so that text copied from the
@@ -98,10 +117,11 @@ enum : i32 {
     TOOLS_AUTO,  // by kind and outcome
     TOOLS_FOLD,
     TOOLS_OPEN,
+    TOOLS_TAIL,  // as auto, but a running command's last lines show
     TOOLS_COUNT,
 };
 
-static Str toolsnames[] = {"auto", "fold", "open"};
+static Str toolsnames[] = {"auto", "fold", "open", "tail"};
 static_assert(countof(toolsnames) == TOOLS_COUNT);
 
 // The setting's value from its name, or -1 if it names none.
@@ -197,6 +217,7 @@ enum : i32 {
     LIVE_COMPACTING,  // a summary request runs
     LIVE_RELAY,       // paused: no connected computer relays its calls
     LIVE_AUTH,        // its endpoint's ChatGPT sign-in is refreshed
+    LIVE_PAUSED,      // the user paused it before its next request
     LIVE_CLOSED,
     LIVE_COUNT,
 };
@@ -204,7 +225,7 @@ enum : i32 {
 static Str livenames[] = {
     "idle", "discover", "waiting", "streaming", "error", "backoff", "tool",
     "ask", "queued", "task", "mcp", "worktree", "compacting", "relay", "auth",
-    "closed",
+    "paused", "closed",
 };
 static_assert(countof(livenames) == LIVE_COUNT);
 
@@ -213,10 +234,11 @@ enum : i32 {
     THINK_FOLD,  // its header only, until opened
     THINK_OPEN,
     THINK_HIDE,  // not at all
+    THINK_TAIL,  // folded, its last lines showing while it streams
     THINK_COUNT,
 };
 
-static Str thinknames[] = {"fold", "open", "hide"};
+static Str thinknames[] = {"fold", "open", "hide", "tail"};
 static_assert(countof(thinknames) == THINK_COUNT);
 
 // What folded reasoning counts as it streams ([ui] count)
@@ -256,6 +278,10 @@ enum : iz {
     VIEW_SUMMARY = 160,       // bytes of a tool row's summary
 };
 
+enum : i64 {
+    FOLD_HOLD = 1000,  // ms a fold the view makes by itself waits
+};
+
 // A tool call's row, or an ask's card.
 // One of the agent's questions (ask_user), and the user's answer to it.
 struct ViewOption {
@@ -278,8 +304,13 @@ struct ViewTool {
     Str  name;      // tool name
     Str  args;      // raw arguments (JSON)
     Str  summary;   // one line: the command, the path
+    FileRef file;   // the file a file tool's call is about (toolfileref),
+                    // relative or not: kind FREF_BAD for none
     Str  cmd;       // a shell call's command, on the first lines of its
-                    // row's text, which shows it as a code block
+                    // row's text, which shows it as a code block; a
+                    // command tool's (direct) what it runs
+    b32  direct;    // a [command] tool's call: a program run with no
+                    // shell, its row a shell row (tool.start's argv)
     i32  block;     // provisional: the response block its arguments are
     i32  status;    // VTOOL_*
     i32  exit;
@@ -310,6 +341,8 @@ struct ViewTool {
     Str  req;
     Str  kind;      // path, desktop, plan (detail the plan), plan.enter
     Str  tool;      // the tool that asked
+    Str  use;       // a command's ask: what it would do with path, read
+                    // or write; else empty
     Str  path;
     Str  detail;
     Str  hint;
@@ -339,6 +372,8 @@ struct ViewCard {
     i64  after;
     Str  model;      // the summary's
     Str  focus;      // what a /compact asked it to keep, one line
+    b32  rebuilt;    // a summary's: the system prompt built again
+    Str  changed;    // and what it has new, "instructions, memory"
     i64  ms;
     i32  count;      // messages summarized, outputs elided, files rewound
     i32  conflicts;  // files a rewind left alone
@@ -367,6 +402,7 @@ struct ViewJob {
     Str  call;
     Str  command;
     Str  summary;   // its first line
+    Str  desc;      // the agent's name for it, one line, or null
     Str  spill;     // the full output, relative to the session directory
     i64  start;     // epoch ms
     i64  deadline;  // epoch ms: the job limit stops it then
@@ -459,6 +495,27 @@ struct ViewWork {
     i64 cached;    //   the prompts' read from the cache,
     i64 written;   //   and written to it (Anthropic)
     i32 requests;
+    // Cost (price.cpp), from the records' usage: microusd and the
+    // requests with no price, the session's own and, for a fork, a side
+    // chat or an import, those of the history it copied
+    i64 usd;
+    i64 unpriced;
+    i64 priced;    // requests with a price, $0 if free
+    i64 copyusd;
+    i64 copyunpriced;
+};
+
+// A subagent's spend as the parent's log reports it, by its sid, the
+// last report winning (a rewind delivers a notice again). Until it
+// reports, or for more than it reported, its own view says (viewcost).
+struct ViewKid {
+    Str  sid;
+    Str  host;      // the host it runs on, if not this one
+    Str  call;      // the task call that started it
+    i64  usd;       // its report's: it and its own subagents
+    i64  unpriced;
+    b32  reported;  // with a spend (a report from before costs: not)
+    b32  copied;    // in the copied history: not this session's spend
 };
 
 // A tool call's span, epoch ms
@@ -480,17 +537,26 @@ struct ViewMsg {
     b32       faded;      // provisional text of a failed attempt
     b32       collapsed;  // only the header shows
     b32       chosen;     // the user opened or closed it: settings keep off
+    b32       peek;       // folded, its tail showing while it streams
+    i64       holdto;     //   or until then, epoch ms, as a fold waits
+    f32       holdh;      //   meanwhile as tall as when it began
     b32       fold;       // its header shows and hides the rest
     i32       cuts;       // cuts in force that hide it: rewound away
     b32       md;         // markdown, not plain text
+    b32       front;      // a file's Markdown: its frontmatter a table
+    b32       lines;      // a chunk of a file's lines (addlines)
+    i32       line0;      //   and its first line's number
+    i64       estper;     //   its rows when wrapped at estper bytes a
+    i64       estrows;    //   row, as estimate last counted them
     i32       startsturn; // the turn this message began, 0 if none
     i64       chars;      // reasoning: code points in its text
     i64       words;      //   and words, both kept as it streams
     b32       inword;     //   whether its text so far ends in a word
     i64       ts0;        // reasoning: its first and last deltas, epoch
     i64       ts1;        //   ms, or 0 where it did not stream
-    i64       ts;         // the user's taken in, the agent's finished:
-                          //   epoch ms, 0 if not known
+    i64       ts;         // the user's taken in, the agent's finished
+                          //   (streaming: its last delta): epoch ms,
+                          //   0 if not known
     i64       worked;     // the agent's last of a turn: the turn's work, ms
     Str       label;      // the header, if not the role's name
     Str       from;       // a message's sender, a session's id, or the
@@ -573,8 +639,19 @@ struct View {
                                 //   folded, every tool row or reasoning
     b32             showtools;  //   open, whatever the mode
     b32             showthink;
+    f32             peekh;      // a tail's window, as tall as [ui] tail_lines
+    i64             holdnext;   // the first waiting fold's moment, 0 if none
+    i64             evts;       // the record being applied's time, epoch ms
     f32             lastw;      // the width laid out last
     f32             head;       // a message's header line, as drawn
+    b32             foldkeep;   // a fold since last drawn: keep the place,
+    f64             slack;      //   with this much room past the end, which
+                                //   the place's coming back up uses up
+    i32             keepmsg;    // the place as last drawn, for a fold to
+    f64             keepdy;     //   keep: the message at the top edge, how
+    f64             keepy;      //   far into it, and the scroll it was at
+    Str             body;       // a lines view: the text its chunks slice
+    Slice<HlTok>    toks;       //   and its tokens, over the whole of it
 
     // Ordering
     i64             lastseq;    // the last durable record applied
@@ -594,6 +671,12 @@ struct View {
     Str             shellpath;  // and its program
     Str             shellkind;  // and its kind (tools.cpp shellkinds)
     b32             shellset;   // by a shell record, not the prefix
+    // Effort, as the latest effort record has it (none: no picker)
+    b32             effset;     // there is one
+    Str             effort;     // picked, else empty: the model's own
+    Str             effdflt;    // the model's own, empty: none sent
+    Str             efflevels;  // space-separated, to pick from
+    Str             effoff;     // why there are none
     Str             role;
     Str             parent;     // a subagent's parent session, else empty
     Str             pcall;      // and the parent's task call
@@ -601,11 +684,22 @@ struct View {
     i32             depth;
     i32             hostcalls;  // task calls with a host, for kidsweep
     Str             tools;      // those offered, if restricted: blank separated
+    Str             cmds;       // its [command] tools, by the last prefix: blank separated
     Str             roleprompt;
     Str             scratch;    // its scratch directory, if any
     Str             forkedfrom; // the session it was forked from, if any
     i64             forkturn;   // and the turn it was cut after
+    Str             movedfrom;  // a fork into another folder: the folder
+                                // its original worked in, else empty
+    i32             movedat;    // and its "moved" notice's message, plus
+                                // one, 0 if none
+    u64             movedsum;   // and that notice's text's hash: the same
+                                // notice again (after a compaction) is
+                                // the same move, still at movedat
     Str             sideof;     // a side chat's original session, else empty
+    Str             importedfrom; // an import's original session, else empty
+    b32             copying;    // the records are a copy's (copy_of ends it)
+    Slice<ViewKid>  kids;       // subagents' spend (ViewKid)
     i32             turn;
     i32             attempt;
     b32             busy;       // a turn is running
@@ -617,6 +711,8 @@ struct View {
     b32             bypass;     // Bypass mode: nothing asked but plans
     Str             planpath;   // the plan file, once in plan mode
     i32             planver;    // bumped as the plan file may change
+    i32             planwrites; // the agent's writes to it, as far as
+                                //   its tool calls tell (planver's guess)
 
     // Liveness, from live and progress records (epoch ms)
     i32             state;      // LIVE_*
@@ -640,6 +736,7 @@ struct View {
     u8              relay[64];  // the computer relaying its calls, if any
     i32             relaylen;
     i64             relayuntil; // paused for a relay: epoch ms it gives up
+    b32             relaywin;   // for the window, which runs the built-in model
     Str             retrymodel; // the next attempt's model, from a retry
     b32             retryslow;  // minutes-long waits
     i32             fallback;   // switched to this fallback (1-based)
@@ -674,6 +771,13 @@ struct View {
     Str             enderr;
     b32             endresume;   // the next turn began by itself
     b32             endcompact;  // a compaction's turn (compact) ended
+    b32             paused;      // the user paused it (pause records)
+    u32             permrev;     // counts its grant, revoke and deny
+                                 // records, and prefix records (MCP
+                                 // servers): the Permissions pane's
+                                 // cue to list them again
+    i32             contmsg;     // 1 + the note of a turn cut short, which
+                                 // offers Continue while idle; 0 if none
     b32             turncompact; // the running turn is one
 
     // Its work (viewwork), the session's and the running turn's
@@ -711,14 +815,18 @@ static View *newview(Arena *perm, ViewCache *c, Region *text, Region *meta,
 // At frame start: drop every cached document and layout if the cache
 // has grown past its budget. Nothing from the cache may be held across
 // this call. Measured heights stay right: layouts are only made again.
-static void cachereset(ViewCache *c, b32 force)
+// Start the cache over once past its budget, or when forced. Returns
+// whether it did: everything in it is then stale by gen.
+static b32 cachereset(ViewCache *c, b32 force)
 {
     if (force || c->arena.beg-c->base > c->max) {
         c->arena.beg = c->base;
         c->gen++;
         c->memo   = 0;
         c->lcache = 0;
+        return 1;
     }
+    return 0;
 }
 
 // Newlines in s, eight bytes at a time: a history's texts are megabytes,
@@ -774,6 +882,87 @@ static b32 thinkfolded(View *v)
     return v->thinking!=THINK_OPEN && !v->showthink;
 }
 
+// Whether reasoning not chosen shows its tail while it streams.
+static b32 thinkpeek(View *v)
+{
+    return v->thinking==THINK_TAIL && !v->showthink;
+}
+
+// Whether a tool row's output is a command's that streams as it runs: a
+// shell command's or a command tool's.
+static b32 toolcmd(ViewTool *t)
+{
+    return t->name=="shell" || t->direct;
+}
+
+// Whether a message streams, so that it may show its tail: reasoning
+// that is the stream, a command's row that has not ended.
+static b32 msglive(View *v, ViewMsg *m)
+{
+    if (m->role == VIEW_THINK) {
+        return v->stream>=0 && m==&v->msgs[v->stream];
+    } else if (m->role == VIEW_TOOL) {
+        ViewTool *t = m->tool;
+        return toolcmd(t) && !t->ended && t->status!=VTOOL_STREAMING;
+    }
+    return 0;
+}
+
+// A fold the view makes by itself, of a row that shows something: it
+// waits a moment, from the record's time, folded but drawn meanwhile as
+// tall as it was, as a tail (its last lines). Returns 0 where it cannot
+// wait, a record with no time or a row that takes no room, for the
+// caller to fold it at once.
+static b32 holdfold(View *v, ViewMsg *m)
+{
+    if (!v->evts || m->h<=0) {
+        return 0;
+    }
+    if (!m->collapsed || !m->peek) {
+        m->measured = 0;  // open: a tail now (a tail stays as laid out)
+        m->ver++;
+    }
+    m->holdh     = m->h;
+    m->holdto    = v->evts + FOLD_HOLD;
+    m->collapsed = 1;
+    m->peek      = 1;
+    v->topsdirty = 1;
+    v->holdnext  = v->holdnext && v->holdnext<m->holdto ? v->holdnext : m->holdto;
+    return 1;
+}
+
+// A waiting fold no longer waits: folded at its moment, or taken over
+// by a click, a setting or a toggle.
+static void unhold(ViewMsg *m)
+{
+    m->holdto = 0;
+    m->holdh  = 0;
+}
+
+// The height of a row's tail: as tall as it was while a fold waits, else
+// a window's.
+static f32 peekwin(View *v, ViewMsg *m)
+{
+    return m->holdto ? m->holdh : v->peekh;
+}
+
+// The stream ends: later deltas start a new message. Its tail, if it
+// showed one, goes after a moment, leaving it folded.
+static void endstream(View *v)
+{
+    if (v->stream>=0 && v->msgs[v->stream].peek) {
+        ViewMsg *m = &v->msgs[v->stream];
+        if (!holdfold(v, m)) {
+            unhold(m);
+            m->peek     = 0;
+            m->measured = 0;
+            m->ver++;
+            v->topsdirty = 1;
+        }
+    }
+    v->stream = -1;
+}
+
 // Whether a message takes no space and draws nothing.
 static b32 msghidden(View *v, ViewMsg *m)
 {
@@ -793,19 +982,27 @@ static b32 toolauto(ViewMsg *m)
             return 0;
         } else if (t->job) {
             return 1;
-        } else if (t->name == "shell") {
+        } else if (t->name=="shell" || t->direct) {
             i64 cmdnl = t->cmd.len ? countnl(t->cmd)+1 : 0;
             return m->nl-cmdnl > 24;
         }
     }
     return t->name=="read" || t->name=="write" || t->name=="todo_write" ||
-           t->name=="web_search" || t->name=="web_fetch";
+           t->name=="web_search" || t->name=="web_fetch" || t->name=="read_terminal";
+}
+
+// Whether a tool row's output is a command's, which the session's Shell
+// output toggle folds: a shell command's, a command tool's, and grep's,
+// its matches as they would print.
+static b32 toolshellish(ViewTool *t)
+{
+    return t->name=="shell" || t->direct || t->name=="grep";
 }
 
 // Whether a tool row folds: as the user chose, else as the session's
 // toggle or [ui] tools says. Arguments still arriving have no body yet,
 // and a skill's instructions, pages the agent reads, stay folded but
-// for a failure.
+// for a failure, as does an opened MCP server's list of tools.
 static b32 toolfolded(View *v, ViewMsg *m)
 {
     ViewTool *t = m->tool;
@@ -813,9 +1010,10 @@ static b32 toolfolded(View *v, ViewMsg *m)
         return m->collapsed;
     } else if (t->status == VTOOL_STREAMING) {
         return 1;
-    } else if (t->name=="skill" && !(t->ended && t->status!=VTOOL_OK)) {
+    } else if ((t->name=="skill" || t->name=="open_mcp_server") &&
+               !(t->ended && t->status!=VTOOL_OK)) {
         return 1;
-    } else if (v->foldshell && t->name=="shell") {
+    } else if (v->foldshell && toolshellish(t)) {
         return 1;
     } else if (v->showtools) {
         return 0;
@@ -823,8 +1021,43 @@ static b32 toolfolded(View *v, ViewMsg *m)
     switch (v->toolmode) {
     case TOOLS_FOLD: return 1;
     case TOOLS_OPEN: return 0;
+    case TOOLS_TAIL: return toolcmd(t) && !t->ended ? 1 : toolauto(m);
     }
     return toolauto(m);
+}
+
+// Whether a tool row shows its tail: a command's while it runs, as the
+// user chose, else under tools = tail but for the session's toggles.
+static b32 toolpeek(View *v, ViewMsg *m)
+{
+    if (!msglive(v, m)) {
+        return 0;
+    } else if (m->chosen) {
+        return m->peek;
+    }
+    return v->toolmode==TOOLS_TAIL && !v->foldshell && !v->showtools;
+}
+
+// Fold a tool row as toolfolded says, its tail showing as toolpeek says.
+// With hold, as the call ends, a fold that takes away what shows, its
+// output or its tail, waits a moment (holdfold). Returns whether that
+// changed it.
+static b32 foldtool(View *v, ViewMsg *m, b32 hold)
+{
+    b32 c = toolfolded(v, m);
+    b32 p = c && toolpeek(v, m);
+    if (hold && c && !p && (!m->collapsed || m->peek) && holdfold(v, m)) {
+        return 1;
+    } else if (c==m->collapsed && p==m->peek && !m->holdto) {
+        return 0;
+    }
+    unhold(m);
+    m->collapsed = c;
+    m->peek      = p;
+    m->measured  = 0;
+    m->ver++;
+    v->topsdirty = 1;
+    return 1;
 }
 
 // A copy in the text arena, which provisional messages must know about.
@@ -853,7 +1086,7 @@ static i32 addmsg(View *v, i32 role, Str text)
     v->topsdirty = 1;
     if (v->prov<0 || v->stream<0) {
         v->provmixed |= v->prov >= 0;
-        v->stream     = -1;  // later deltas start a new message after it
+        endstream(v);  // later deltas start a new message after it
         return (i32)v->msgs.len - 1;
     }
 
@@ -873,6 +1106,24 @@ static i32 addmsg(View *v, i32 role, Str text)
     v->provmixed = 1;
     v->stream   += v->stream >= 0;
     return v->prov++;
+}
+
+// A chunk of a lines view, a file's: text is a slice of v->body, not a
+// copy, ending at a line's end with its '\n' kept (but for the file's
+// last line), and its first line is numbered line0.
+static i32 addlines(View *v, Str text, i32 line0)
+{
+    assert(text.data>=v->body.data && text.data+text.len<=v->body.data+v->body.len);
+    ViewMsg m = {};
+    m.role   = VIEW_NOTE;
+    m.text   = text;
+    m.nl     = countnl(text);
+    m.lines  = 1;
+    m.line0  = line0;
+    m.estper = -1;
+    v->msgs = push(&v->meta, v->msgs, m);
+    v->topsdirty = 1;
+    return (i32)v->msgs.len - 1;
 }
 
 // A change to the session, as a line of the transcript that the agent
@@ -932,6 +1183,7 @@ static i32 addprov(View *v, i32 role)
     m.prov    = 1;
     m.md      = role == VIEW_ASSISTANT;
     m.collapsed = role==VIEW_THINK && thinkfolded(v);
+    m.peek      = role==VIEW_THINK && thinkpeek(v);  // the stream it begins
     v->msgs = push(&v->meta, v->msgs, m);
     v->topsdirty = 1;
     return (i32)v->msgs.len - 1;
@@ -943,6 +1195,7 @@ static i32 addprov(View *v, i32 role)
 static void viewdelta(View *v, i32 role, Str text, i64 ts)
 {
     if (v->stream<0 || v->streamkind!=role) {
+        endstream(v);
         v->stream     = addprov(v, role);
         v->streamkind = role;
     }
@@ -954,6 +1207,10 @@ static void viewdelta(View *v, i32 role, Str text, i64 ts)
         m->words += countwords(text, &m->inword);
         m->ts0    = m->ts0 ? m->ts0 : ts;
         m->ts1    = ts;
+    } else {
+        // Until its record commits, which may be long after, while a
+        // call's arguments stream: when its text last grew
+        m->ts = ts;
     }
     m->ver++;
     v->deltas++;
@@ -978,7 +1235,7 @@ static void viewargs(View *v, i32 block, Str id, Str name, Str text)
         t->status = VTOOL_STREAMING;
         v->msgs[i].tool      = t;
         v->msgs[i].collapsed = toolfolded(v, &v->msgs[i]);
-        v->stream = -1;  // text after it is a new message
+        endstream(v);  // text after it is a new message
     }
     if (id.len)   t->call = clone(&v->aux, id);
     if (name.len) t->name = clone(&v->aux, name);
@@ -1018,6 +1275,8 @@ static void dropprov(View *v)
             for (iz k = 0; s->active && k < countof(ps); k++) {
                 ps[k]->msg = ps[k]->msg==i ? (i32)n : ps[k]->msg;
             }
+            v->movedat   = v->movedat==i+1 ? (i32)n+1 : v->movedat;
+            v->contmsg   = v->contmsg==i+1 ? (i32)n+1 : v->contmsg;
             v->msgs[n++] = v->msgs[i];
         }
         v->msgs.len = n;
@@ -1027,7 +1286,7 @@ static void dropprov(View *v)
         v->prov      = -1;
         v->topsdirty = 1;
     }
-    v->stream = -1;
+    v->stream = -1;  // dropped with the rest, its tail too
 }
 
 // A failed attempt's provisional messages stay faded until the next one
@@ -1037,7 +1296,7 @@ static void fadeprov(View *v)
     for (iz i = v->prov<0 ? v->msgs.len : v->prov; i < v->msgs.len; i++) {
         v->msgs[i].faded |= v->msgs[i].prov;
     }
-    v->stream = -1;
+    endstream(v);
 }
 
 // The provisional reasoning, in order, whose state the messages that
@@ -1055,8 +1314,9 @@ static Slice<ViewMsg> provthinks(View *v, Arena *a)
 }
 
 // The nth reasoning of a response takes over its provisional one's
-// times, and whether the user opened or closed it.
-static void takethink(ViewMsg *m, Slice<ViewMsg> was, iz n)
+// times, whether the user opened or closed it, and a fold of its tail
+// still waiting.
+static void takethink(View *v, ViewMsg *m, Slice<ViewMsg> was, iz n)
 {
     if (n >= was.len) {
         return;
@@ -1069,6 +1329,13 @@ static void takethink(ViewMsg *m, Slice<ViewMsg> was, iz n)
     if (w->chosen) {
         m->chosen    = 1;
         m->collapsed = w->collapsed;
+        m->peek      = w->peek && msglive(v, m);
+    }
+    if (w->holdto && !msglive(v, m)) {
+        m->collapsed = 1;
+        m->peek      = 1;
+        m->holdto    = w->holdto;
+        m->holdh     = w->holdh;
     }
 }
 
@@ -1093,12 +1360,15 @@ static void rethink(View *v)
     for (iz i = 0; i < v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
         if (m->role == VIEW_THINK) {
+            unhold(m);
             m->collapsed = m->chosen ? m->collapsed : thinkfolded(v);
+            m->peek      = (m->chosen ? m->peek : thinkpeek(v)) && msglive(v, m);
             m->measured  = 0;
             m->ver++;
         }
     }
     v->topsdirty = 1;
+    v->foldkeep  = 1;
 }
 
 // Show reasoning as [ui] thinking says (THINK_*), all of it at once but
@@ -1134,12 +1404,8 @@ static void retool(View *v)
         if (m->role != VIEW_TOOL) {
             continue;
         }
-        b32 c = toolfolded(v, m);
-        if (c != m->collapsed) {
-            m->collapsed = c;
-            m->measured  = 0;
-            m->ver++;
-            v->topsdirty = 1;
+        if (foldtool(v, m, 0)) {
+            v->foldkeep = 1;
         }
     }
 }
@@ -1168,7 +1434,7 @@ static b32 viewshowtools(View *v, b32 on)
     return 1;
 }
 
-// The session's toggle: every shell row folded, or else as the setting
+// The session's toggle: every shell and grep row folded, or else as the setting
 // and the tools toggle say. Returns whether anything changed.
 static b32 viewfoldshell(View *v, b32 on)
 {
@@ -1268,8 +1534,13 @@ static Slice<ViewMem> viewmems(Arena *a, Str index)
     return r;
 }
 
-static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd)
+// A command tool's call (argv, from its tool.start) is what it runs.
+static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd,
+                       Slice<Str> argv = {})
 {
+    if (argv.len) {
+        return oneline(perm, cmdshowline(&scratch, argv));
+    }
     Json *j     = jsonparse(&scratch, args).root;
     Str   cmd   = jsonstr(jsonget(j, "command"));
     Str   p     = jsonstr(jsonget(j, "path"));
@@ -1282,20 +1553,26 @@ static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd)
     } else if (name=="shell" && cmd.data) {
         return oneline(perm, cmd);
     } else if (name=="todo_write" && jsonget(j, "todos")->type==JSON_MISSING) {
-        // Changes to the list: "done write it; start test it; add 2"
+        // Changes to the list: "done write it; start test it; add 2",
+        // a rename by its new text
         Buf b(&scratch, 256);
-        static Str const keys[] = {"done", "start", "add", "remove"};
+        static Str const keys[] = {"done", "start", "add", "remove", "rename"};
         for (i32 k = 0; k < countof(keys); k++) {
             Json *v = jsonget(j, keys[k]);
-            if (v->type == JSON_STRING && v->str.len && v->str[0]=='[') {
+            if (v->type==JSON_STRING && v->str.len && (v->str[0]=='[' || v->str[0]=='{')) {
                 v = jsonparse(&scratch, v->str).root;
             }
+            b32 rename = k == countof(keys)-1;
             i64 n = 0;
-            Str one = v->type==JSON_STRING ? v->str : Str{};
+            Str one = v->type==JSON_STRING ? v->str :
+                      v->type==JSON_OBJECT ? jsonstr(jsonget(v, rename ? Str("to") : Str("content"))) :
+                      Str{};
             for (Json *e = v->type==JSON_ARRAY ? v->child : 0; e; e = e->next, n++) {
-                one = e->type==JSON_STRING ? e->str : jsonstr(jsonget(e, "content"));
+                one = e->type==JSON_STRING ? e->str :
+                      e->type==JSON_ARRAY && e->child && e->child->next ? jsonstr(e->child->next) :
+                      jsonstr(jsonget(e, rename ? Str("to") : Str("content")));
             }
-            n = v->type==JSON_STRING ? 1 : n;
+            n = v->type==JSON_STRING || v->type==JSON_OBJECT ? 1 : n;
             if (!n) {
                 continue;
             }
@@ -1365,6 +1642,9 @@ static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd)
             skill = concat(&scratch, concat(&scratch, skill, ": "), given);
         }
         return oneline(perm, skill.len ? skill : args);
+    } else if (name == "open_mcp_server") {
+        Str server = jsonstr(jsonget(j, "server"));
+        return oneline(perm, server.len ? concat(&scratch, "Open MCP server ", server) : args);
     } else if (name == "send_message") {
         // The target as given, until the result names its title
         Str to = jsonstr(jsonget(j, "to"));
@@ -1379,6 +1659,15 @@ static Str toolsummary(Arena *perm, Arena scratch, Str name, Str args, Str cwd)
     } else if (name == "web_fetch") {
         Str url = jsonstr(jsonget(j, "url"));
         return oneline(perm, url.len ? url : args);
+    } else if (name == "read_terminal") {
+        // "Terminal 7", else the one used last
+        i64 tab = jsonint(jsonget(j, "tab"), 0);
+        Buf b(perm, 32);
+        print(&b, tab>0 ? Str("Terminal ") : Str("Terminals"));
+        if (tab > 0) {
+            print(&b, tab);
+        }
+        return finish(&b);
     } else if (name=="edit" && patch->type==JSON_STRING) {
         // The files the patch names, as it names them
         Slice<Str> paths = patchpaths(&scratch, patch->str);
@@ -1574,6 +1863,131 @@ static Str tooldiff(Arena *a, Str name, Str args, Str result)
     return finish(&b);
 }
 
+// An integer argument as tools.cpp's argint takes one, a number or a
+// string of one, else dflt.
+static i64 toolint(Json *v, i64 dflt)
+{
+    if (v->type == JSON_STRING) {
+        Int n = parseint(trim(v->str));
+        return n.ok ? n.val : dflt;
+    }
+    return jsonint(v, dflt);
+}
+
+// Lines line0 through line0+n-1 of a FileRef (one if n is less), if
+// line0 is a line at all. Checked before any sum, since a model may
+// give any number.
+static void toollines(FileRef *r, i64 line0, i64 n)
+{
+    if (line0>=1 && line0<=FREF_MAXLINE) {
+        n = n<1 ? 1 : n>FREF_MAXLINE ? (i64)FREF_MAXLINE : n;
+        i64 line1 = line0 + n - 1;
+        r->line0 = (i32)line0;
+        r->line1 = (i32)(line1>FREF_MAXLINE ? (i64)FREF_MAXLINE : line1);
+    }
+}
+
+// The file a call of a file tool is about, as its arguments name it
+// (relative or not), parsed as the engine repairs them, and the lines
+// it read or changed. Result is what it said (null unless it worked):
+// it gives an edit of old_string its line, and shows a read was of a
+// folder, which names no file. A read is of offset through
+// offset+limit-1, at most READ_LINES as read reads (no line without an
+// offset); a line edit (hashline) is where its topmost edit's new text
+// went, which the others don't move; a write has no line; a patch names
+// its one file, where it ends up, unless that is deleted, and several
+// files name none. A command tool's call, given its tool.start's paths
+// and cwd, is about the first path it writes, else the first it reads
+// other than the cwd itself, a folder. Its path and temporaries are in
+// the arena; kind is FREF_BAD for no file.
+static FileRef toolfileref(Arena *a, Str name, Str args, Str result,
+                           Json *paths = 0, Str cwd = {})
+{
+    FileRef r = {};
+    r.kind = FREF_BAD;
+    if (paths && paths->type==JSON_ARRAY) {
+        Str read = {};
+        for (Json *e = paths->child; e && !r.path.len; e = e->next) {
+            Str p   = jsonstr(jsonget(e, "path"));
+            Str use = jsonstr(jsonget(e, "use"));
+            if (use == "write") {
+                r.path = p;
+            } else if (!read.len && p.len && p!=cwd) {
+                read = p;
+            }
+        }
+        r.path = r.path.len ? r.path : read;
+        r.kind = r.path.len ? FREF_PATH : FREF_BAD;
+        return r;
+    } else if (name!="read" && name!="write" && name!="edit") {
+        return r;
+    }
+    Json *j     = repairargs(a, args).root;
+    Json *patch = jsonget(j, "patch");
+    patch = patch->type==JSON_STRING ? patch : jsonget(j, "input");
+    patch = patch->type==JSON_STRING ? patch : jsonget(j, "patchText");
+    Json *edits = jsonget(j, "edits");
+    if (edits->type == JSON_STRING) {
+        edits = jsonparse(a, trim(edits->str)).root;
+    }
+    r.path = jsonstr(jsonget(j, "path"));
+    if (name=="edit" && patch->type==JSON_STRING) {
+        // An apply_patch envelope, which the engine takes over any path,
+        // as the row's summary and diff do
+        Patch p = parsepatch(a, patch->str);
+        if (p.err.data || p.files.len!=1 || p.files[0].op==PATCH_DELETE) {
+            return r;
+        }
+        r.path = p.files[0].to.len ? p.files[0].to : p.files[0].path;
+    } else if (name == "read") {
+        // A folder lists its entries (listdir)
+        if (startswith(result, "Directory ") && find(result, " entries):\n")>=0) {
+            return r;
+        }
+        i64 offset = toolint(jsonget(j, "offset"), 0);
+        i64 limit  = toolint(jsonget(j, "limit"), 0);
+        toollines(&r, offset, limit>READ_LINES ? READ_LINES : limit);
+    } else if (name=="edit" && (edits->type==JSON_ARRAY || edits->type==JSON_OBJECT)) {
+        // Line edits: the topmost, an insert after line L counting as
+        // between L and L+1, as hashop names their ops
+        Json *top  = 0;
+        i64   line = 0;
+        i64   best = 0;
+        i32   op   = -1;
+        for (Json *e = edits->type==JSON_OBJECT ? edits : edits->child; e;
+                 e = edits->type==JSON_OBJECT ? 0 : e->next) {
+            i64 at  = toolint(jsonget(e, "line"), -1);
+            i32 eop = hashop(jsonstr(jsonget(e, "op")));
+            if (eop<0 || at<0 || at>FREF_MAXLINE) {
+                continue;
+            }
+            i64 key = 2*at + (eop==HASH_INSERT);
+            if (!top || key<best) {
+                top  = e;
+                line = at;
+                best = key;
+                op   = eop;
+            }
+        }
+        if (top) {
+            Str text = jsonstr(jsonget(top, "text"));
+            text = text.data ? text : jsonstr(jsonget(top, "content"));
+            toollines(&r, op==HASH_INSERT ? line+1 : line,
+                      op==HASH_DELETE ? 1 : linecount(text));
+        }
+    } else if (name == "edit") {
+        // "replaced 1 match at line N", or "..., the first at line N"
+        iz  at   = find(result, ": replaced ");
+        Int line = at<0 ? Int{} : numafter(cuthead(result, at), "at line ");
+        if (line.ok) {
+            Str news = jsonstr(jsonget(j, "new_string"));
+            toollines(&r, line.val, linecount(news));
+        }
+    }
+    r.kind = r.path.len ? FREF_PATH : FREF_BAD;
+    return r;
+}
+
 // The row of a call, most recent first; -1 if none.
 static i32 findcall(View *v, Str call)
 {
@@ -1684,6 +2098,27 @@ static Str questionsummary(Arena *a, ViewTool *t)
     return finish(&b);
 }
 
+// A permission ask's text: what it would do, and the nearest path for
+// one outside the workspace; once the user answers with a note, the
+// note, which the agent reads with the outcome (#121). Other answerers'
+// notes are reasons, which the ask's line says.
+static Str asktext(Arena *a, ViewTool *t)
+{
+    b32 note = t->note.len && t->by=="user";
+    Buf b(a, 64 + t->detail.len + t->hint.len + (note ? t->note.len : 0));
+    print(&b, t->detail);
+    if (t->hint.len) {
+        print(&b, "\nNearest path inside the workspace: ");
+        print(&b, t->hint);
+    }
+    if (note) {
+        print(&b, t->detail.len||t->hint.len ? Str("\n\n") : Str(""));
+        print(&b, t->answer==VASK_ALLOWED ? Str("Note: ") : Str("Instead: "));
+        print(&b, t->note);
+    }
+    return finish(&b);
+}
+
 static i32 findask(View *v, Str req)
 {
     for (iz i = v->msgs.len-1; i >= 0; i--) {
@@ -1772,6 +2207,23 @@ static Str showpath(View *v, Str p)
         return cuthead(p, cwd.len+1);
     }
     return p;
+}
+
+// The folder message i's relative paths are from: where the session
+// worked when it was written. A fork into another folder worked, before
+// its "moved" notice, in the folder it moved from (moved_from); lacking
+// the notice, through the turn it was cut after.
+static Str msgcwd(View *v, i32 i)
+{
+    b32 before = 0;
+    if (!v->movedfrom.len || i<0 || i>=v->msgs.len) {
+        before = 0;
+    } else if (v->movedat) {
+        before = i < v->movedat-1;
+    } else {
+        before = v->msgs[i].turn <= v->forkturn;
+    }
+    return before ? v->movedfrom : v->cwd;
 }
 
 // A markdown code span holding s, whatever backticks it has.
@@ -1953,7 +2405,9 @@ static i32 addcall(View *v, Arena scratch, Str id, Str name, Str args)
     t->name    = clone(&v->aux, name);
     t->args    = clone(&v->aux, args);
     t->summary = toolsummary(&v->aux, scratch, name, args, v->cwd);
+    t->file    = toolfileref(&scratch, name, args, {});
     t->status  = VTOOL_CALLED;
+    t->file.path = clone(&v->aux, t->file.path);
     if (name == "shell") {
         Json *j = jsonparse(&scratch, args).root;
         t->cmd = clone(&v->aux, jsonstr(jsonget(j, "command")));
@@ -1962,7 +2416,7 @@ static i32 addcall(View *v, Arena scratch, Str id, Str name, Str args)
     if (t->cmd.len) {
         settext(v, &v->msgs[i], withcmd(&scratch, t, {}), 0);
     }
-    v->msgs[i].collapsed = toolfolded(v, &v->msgs[i]);
+    foldtool(v, &v->msgs[i], 0);
     return i;
 }
 
@@ -2168,16 +2622,90 @@ static void workrequest(View *v, Json *j)
         i64 f = jsonint(first, 0);
         f = f<0 ? 0 : f>ms ? ms : f;
         v->work.first += f;
-        if (out > 0) {
+        Str  fin = jsonstr(jsonget(j, "finish"));
+        b32  cut = fin=="interrupted" || fin=="error" || fin=="cancelled" ||
+                   fin=="paused";
+        if (out>0 && !cut) {  // a cut one's count is a guess (attemptcost)
             v->work.genms  += ms - f;
             v->work.genout += out;
         }
     }
-    if (u->type == JSON_OBJECT) {
+}
+
+// A subagent's entry, by sid, made at its first report.
+static ViewKid *viewkid(View *v, Str sid)
+{
+    for (iz i = 0; i < v->kids.len; i++) {
+        if (v->kids[i].sid == sid) {
+            return &v->kids[i];
+        }
+    }
+    ViewKid k = {};
+    k.sid   = clone(&v->aux, sid);
+    v->kids = push(&v->aux, v->kids, k);
+    return &v->kids[v->kids.len-1];
+}
+
+// A subagent's report, on its task's tool.end or a notice: its sid, its
+// host, its call, and its spend if the report has one.
+static void viewkidreport(View *v, Json *j)
+{
+    Str kid = jsonstr(jsonget(j, "child"));
+    if (!kid.len) {
+        return;
+    }
+    ViewKid *k    = viewkid(v, kid);
+    Str      host = jsonstr(jsonget(j, "host"));
+    Str      call = jsonstr(jsonget(j, "call"));
+    Json    *usd  = jsonget(j, "child_microusd");
+    k->host   = host.len ? clone(&v->aux, host) : k->host;
+    k->call   = call.len ? clone(&v->aux, call) : k->call;
+    k->copied = v->copying;
+    if (usd->type == JSON_NUMBER) {
+        k->usd      = jsonint(usd, 0);
+        k->unpriced = jsonint(jsonget(j, "child_unpriced"), 0);
+        k->reported = 1;
+    }
+}
+
+// What any record says was spent: its usage, any record's that has one
+// (a request's, a retry's, a compaction's, a title's, a search's), and a
+// subagent's report on a task's tool.end or a notice.
+static void viewspend(View *v, EvRec *r)
+{
+    Json *j = r->root;
+    if (r->ev==EV_TURN && v->copying && v->forkedfrom.len && v->forkturn>0 &&
+            jsonint(jsonget(j, "n"), 0)>v->forkturn) {
+        v->copying = 0;  // a copy from before copy_of: its turns are past
+    }
+    Json *u = jsonget(j, "usage");
+    if (u->type==JSON_OBJECT && r->ev!=EV_TASKREPORT) {
         v->work.in      += jsonint(jsonget(u, "in"), 0);
-        v->work.out     += out;
+        v->work.out     += jsonint(jsonget(u, "out"), 0);
         v->work.cached  += jsonint(jsonget(u, "cached"), 0);
         v->work.written += jsonint(jsonget(u, "written"), 0);
+        Json *usd = jsonget(u, "microusd");
+        b32   has = usd->type == JSON_NUMBER;
+        i64   c   = has ? jsonint(usd, 0) : 0;
+        if (v->copying) {
+            v->work.copyusd      += c;
+            v->work.copyunpriced += !has;
+        } else {
+            v->work.usd      += c;
+            v->work.unpriced += !has;
+            v->work.priced   += has;
+        }
+    }
+    if (r->ev==EV_NOTICE && jsonstr(jsonget(j, "kind"))=="task") {
+        viewkidreport(v, j);
+    }
+    if (r->ev==EV_TITLE && jsonget(j, "copy_of")->type==JSON_STRING) {
+        // The copy's end: what follows is this session's. A fork of a
+        // fork has the earlier copy's marker too, before its own.
+        Str of = jsonstr(jsonget(j, "copy_of"));
+        if (of==v->forkedfrom || of==v->sideof || of==v->importedfrom) {
+            v->copying = 0;
+        }
     }
 }
 
@@ -2196,6 +2724,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         }
         v->lastseq = r->seq;
     }
+    v->evts = r->ts;
+    viewspend(v, r);
 
     Json *j = r->root;
     switch (r->ev) {
@@ -2213,7 +2743,11 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->scratch    = clone(&v->aux, jsonstr(jsonget(j, "scratch")));
         v->forkedfrom = clone(&v->aux, jsonstr(jsonget(j, "forked_from")));
         v->forkturn   = jsonint(jsonget(j, "fork_turn"), 0);
+        v->movedfrom  = clone(&v->aux, jsonstr(jsonget(j, "moved_from")));
         v->sideof     = clone(&v->aux, jsonstr(jsonget(j, "side_of")));
+        v->importedfrom = clone(&v->aux, jsonstr(jsonget(j, "imported_from")));
+        v->copying    = !v->movedfrom.len && (v->forkedfrom.len || v->sideof.len ||
+                                              v->importedfrom.len);
         {
             Buf b(&scratch, 256);
             for (Json *t = jsonget(j, "tools")->child; t; t = t->next) {
@@ -2242,9 +2776,27 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->msgs[i].from = v->endpoint;
     } return 1;
 
+    case EV_GRANT:
+    case EV_REVOKE:
+    case EV_DENY:
+    case EV_TOOLS:  // the MCP servers the session offers, too
+        v->permrev++;  // nothing shows in the transcript
+        return 0;
+
     case EV_PREFIX:
         // The shell it began in, until a shell record: a prefix record
-        // written again later (MCP tools) names that one still
+        // written again later (MCP tools) names that one still. Its
+        // commands, as the last prefix has them (compaction resolves them
+        // again).
+        v->permrev++;
+        {
+            Buf b(&scratch, 256);
+            for (Json *c = jsonget(j, "commands")->child; c; c = c->next) {
+                if (b.len) putbyte(&b, ' ');
+                print(&b, jsonstr(jsonget(c, "name")));
+            }
+            v->cmds = clone(&v->aux, finish(&b));
+        }
         if (!v->shellset) {
             Str path = jsonstr(jsonget(j, "shell"));
             Str name = jsonstr(jsonget(j, "shell_name"));
@@ -2253,6 +2805,22 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             v->shellkind = clone(&v->aux, jsonstr(jsonget(j, "shell_kind")));
         }
         return 1;
+
+    case EV_EFFORT: {
+        // The effort from here on, marked where the user picked it
+        v->effset    = 1;
+        v->effort    = clone(&v->aux, jsonstr(jsonget(j, "effort")));
+        v->effdflt   = clone(&v->aux, jsonstr(jsonget(j, "default")));
+        v->efflevels = clone(&v->aux, jsonstr(jsonget(j, "levels")));
+        v->effoff    = clone(&v->aux, jsonstr(jsonget(j, "off")));
+        if (jsonstr(jsonget(j, "by")) != "user") {
+            return 0;
+        }
+        Str shown = v->effort.len ? v->effort
+                  : v->effdflt.len ? concat(&v->aux, "the model's own, ", v->effdflt)
+                                   : Str("the model's own");
+        switchmark(v, r->seq, "Effort", shown);
+    } return 1;
 
     case EV_SHELL: {
         // Switched for the rest of the session (shell)
@@ -2391,6 +2959,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->turnmsg  = v->msgs.len;
         v->pdone   = v->ptotal = 0;
         v->turncompact = jsonstr(jsonget(j, "via")) == "compact";
+        v->topsdirty  |= v->contmsg > 0;  // its Continue goes
+        v->contmsg     = 0;
         // The message that began it: a prompt just before, or, for a
         // turn the session began by itself, a note saying why
         Str via = jsonstr(jsonget(j, "via"));
@@ -2400,17 +2970,36 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             v->msgs[i].seq        = r->seq;
             v->msgs[i].label      = "Resumed by itself";
             v->msgs[i].startsturn = v->turn;
+        } else if (via == "terminal") {
+            i32 i = addmsg(v, VIEW_NOTE, "A command in a terminal that the agent "
+                           "waited for ended, so the agent went on without a prompt.");
+            v->msgs[i].seq        = r->seq;
+            v->msgs[i].label      = "Resumed by itself";
+            v->msgs[i].startsturn = v->turn;
         } else if (via == "task") {
             i32 i = addmsg(v, VIEW_NOTE, "A subagent moved to the background "
                            "finished, so the agent went on without a prompt.");
             v->msgs[i].seq        = r->seq;
             v->msgs[i].label      = "Resumed by itself";
             v->msgs[i].startsturn = v->turn;
+        } else if (via == "continue") {
+            i32 i = addmsg(v, VIEW_NOTE, "You asked the agent to go on, "
+                           "without a message.");
+            v->msgs[i].seq        = r->seq;
+            v->msgs[i].label      = "Continued";
+            v->msgs[i].startsturn = v->turn;
         } else if (via == "compact") {
             // Asked for by the user (compact), with no message of its
             // own: its card (EV_COMPACT) says what it did
         } else if (v->msgs.len) {
-            ViewMsg *m = &v->msgs[v->msgs.len-1];
+            // The prompt, past the folded notes it brought (its files,
+            // the sessions it mentioned, a skill's instructions), which
+            // came in its own record, so share its seq
+            iz k = v->msgs.len - 1;
+            while (k>0 && v->msgs[k].role==VIEW_NOTE && v->msgs[k].seq==v->msgs[k-1].seq) {
+                k--;
+            }
+            ViewMsg *m = &v->msgs[k];
             if (m->role==VIEW_USER && !m->startsturn && m->label!="You (steering)") {
                 m->startsturn = v->turn;
             }
@@ -2469,7 +3058,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         iz n = 0;
         for (iz i = v->prov<0 ? v->msgs.len : v->prov; i < v->msgs.len; i++) {
             if (v->msgs[i].prov && v->msgs[i].role==VIEW_THINK) {
-                takethink(&v->msgs[i], was, n++);
+                takethink(v, &v->msgs[i], was, n++);
             }
         }
         clampsel(v);
@@ -2500,7 +3089,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 continue;  // reasoning a server kept to itself (Anthropic)
             } else if (t == "think") {
                 i = addmsg(v, VIEW_THINK, jsonstr(jsonget(b, "text")));
-                takethink(&v->msgs[i], was, n++);
+                takethink(v, &v->msgs[i], was, n++);
             } else if (t == "text") {
                 i = addmsg(v, VIEW_ASSISTANT, jsonstr(jsonget(b, "text")));
                 v->msgs[i].ts = r->ts;
@@ -2512,6 +3101,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                     if (chosen[k].tool->call == id) {
                         v->msgs[i].chosen    = 1;
                         v->msgs[i].collapsed = chosen[k].collapsed;
+                        v->msgs[i].peek      = 0;
                     }
                 }
             } else {
@@ -2535,6 +3125,26 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         m->tool->status   = VTOOL_RUNNING;
         m->tool->start    = r->ts;
         m->tool->startseq = r->seq;
+        Json *argv = jsonget(j, "argv");
+        if (argv->type==JSON_ARRAY && argv->child) {
+            // A command tool's: what it runs, as a shell row has its
+            // command, and the file it is about
+            ViewTool  *t     = m->tool;
+            Slice<Str> words = {};
+            for (Json *e = argv->child; e; e = e->next) {
+                words = push(&scratch, words, jsonstr(e));
+            }
+            Str     cwd = jsonstr(jsonget(j, "cwd"));
+            FileRef f   = toolfileref(&scratch, t->name, t->args, {},
+                                      jsonget(j, "paths"), cwd);
+            t->direct  = 1;
+            t->cmd     = clone(&v->aux, cmdshowline(&scratch, words));
+            t->summary = toolsummary(&v->aux, scratch, t->name, t->args, cwd, words);
+            t->file    = f;
+            t->file.path = clone(&v->aux, f.path);
+            settext(v, m, withcmd(&scratch, t, {}), 0);
+            foldtool(v, m, 0);  // unless the user chose
+        }
         if (m->tool->name == "task") {
             Json *args = jsonparse(&scratch, m->tool->args).root;
             taskhost(v, m->tool, jsonstr(jsonget(args, "host")));
@@ -2608,6 +3218,9 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         Str kid    = jsonstr(jsonget(j, "child"));
         t->child   = kid.len ? clone(&v->aux, kid) : t->child;  // task.host's
         taskhost(v, t, jsonstr(jsonget(j, "host")));
+        if (t->name == "task") {
+            viewkidreport(v, j);  // its spend (viewcost)
+        }
         Str to     = jsonstr(jsonget(j, "to"));
         Str title  = jsonstr(jsonget(j, "to_title"));
         if (t->name=="send_message" && (to.len || title.len)) {
@@ -2620,9 +3233,20 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         t->imgh    = (i32)jsonint(jsonget(j, "height"), 0);
         m->seq     = r->seq;
         toolbody(v, scratch, m, jsonstr(jsonget(j, "text")));
+        if ((t->name=="edit" || t->name=="read") && t->file.path.len &&
+                t->status==VTOOL_OK) {
+            // An edit's lines, which its result says, or a read that was
+            // of a folder
+            Str     text = jsonstr(jsonget(j, "text"));
+            FileRef f    = toolfileref(&scratch, t->name, t->args, text);
+            t->file.kind  = f.kind;
+            t->file.line0 = f.line0;
+            t->file.line1 = f.line1;
+        }
         if (v->planpath.len && (t->name=="write" || t->name=="edit") &&
                 find(t->args, "plan.md")>=0) {
             v->planver++;  // perhaps the plan file
+            v->planwrites++;
         }
         // A call ends its ask, which after a crash has no answer
         for (iz i = v->msgs.len-1; i >= 0; i--) {
@@ -2638,29 +3262,24 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 v->topsdirty = 1;
             }
         }
-        t->ended     = 1;
-        m->collapsed = toolfolded(v, m);  // unless the user chose
+        t->ended = 1;
+        foldtool(v, m, 1);  // unless the user chose; what shows goes in a moment
     } return 1;
 
     case EV_ASK: {
         dropprov(v);
         Str detail = jsonstr(jsonget(j, "detail"));
         Str hint   = jsonstr(jsonget(j, "hint"));
-        Buf b(&scratch, detail.len + hint.len + 64);
-        print(&b, detail);
-        if (hint.len) {
-            print(&b, "\nNearest path inside the workspace: ");
-            print(&b, hint);
-        }
-        i32       i = addmsg(v, VIEW_ASK, finish(&b));
         ViewTool *t = alloc<ViewTool>(&v->aux);
+        t->detail   = clone(&v->aux, detail);
+        t->hint     = clone(&v->aux, hint);
+        i32       i = addmsg(v, VIEW_ASK, asktext(&scratch, t));
         t->req      = clone(&v->aux, jsonstr(jsonget(j, "req")));
         t->kind     = clone(&v->aux, jsonstr(jsonget(j, "kind")));
         t->call     = clone(&v->aux, jsonstr(jsonget(j, "call")));
         t->tool     = clone(&v->aux, jsonstr(jsonget(j, "tool")));
+        t->use      = clone(&v->aux, jsonstr(jsonget(j, "use")));
         t->path     = clone(&v->aux, jsonstr(jsonget(j, "path")));
-        t->detail   = clone(&v->aux, detail);
-        t->hint     = clone(&v->aux, hint);
         t->deadline = jsonint(jsonget(j, "deadline"), r->ts);
         t->grant    = clone(&v->aux, jsonstr(jsonget(j, "always")));
         t->access   = clone(&v->aux, jsonstr(jsonget(j, "access")));
@@ -2709,6 +3328,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             viewanswers(&v->aux, t, jsonget(j, "answers"));
             t->dflt = jsonflag(jsonget(j, "recommended"), 0);
             settext(v, m, questionsummary(&scratch, t), 0);
+        } else if (t->kind != "question") {
+            settext(v, m, asktext(&scratch, t), m->md);  // the user's note (#121)
         }
         m->ver++;
         v->topsdirty = 1;  // no more buttons
@@ -2774,11 +3395,30 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->msgs[i].label = fb ? Str("Fallback") : Str("Retry");
     } return 1;
 
+    case EV_PAUSE:
+        v->paused = jsonint(jsonget(j, "on"), 0) != 0;
+        return 1;
+
     case EV_NUDGE: {
+        // A reminder the agent reads, folded like the notices: what it
+        // was told, under what it was about (#118)
         fadeprov(v);
-        i32 i = addmsg(v, VIEW_NOTE, jsonstr(jsonget(j, "text")));
-        v->msgs[i].seq   = r->seq;
-        v->msgs[i].label = "Reminder to the agent";
+        Str      kind = jsonstr(jsonget(j, "kind"));
+        i32      i    = addmsg(v, VIEW_NOTE, jsonstr(jsonget(j, "text")));
+        ViewMsg *m    = &v->msgs[i];
+        m->seq       = r->seq;
+        m->fold      = 1;
+        m->collapsed = 1;
+        m->label = kind=="continue" ||
+                   kind=="resume"        ? Str("To the agent: continue") :
+                   kind=="empty"         ? Str("To the agent: an empty response") :
+                   kind=="length"        ? Str("To the agent: the length limit") :
+                   kind=="loop"          ? Str("To the agent: repeating itself") :
+                   kind=="guard"         ? Str("To the agent: repeated calls") :
+                   kind=="stop"          ? Str("To the agent: work not done") :
+                   kind=="todo"          ? Str("To the agent: todo items open") :
+                   kind=="todo_reminder" ? Str("To the agent: todo reminder") :
+                   Str("To the agent: a reminder");
     } return 1;
 
     case EV_NOTE: {
@@ -2798,10 +3438,22 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         m->seq       = r->seq;
         m->fold      = 1;
         m->collapsed = 1;
+        if (kind == "moved") {
+            // A move, unless the same notice again: a compaction's
+            u64 sum = hash(m->text);
+            v->movedat  = sum==v->movedsum ? v->movedat : i+1;
+            v->movedsum = sum;
+        }
         if (kind=="job" && job) {
             Buf b(&v->aux, 48);
             print(&b, "To the agent: job ");
             print(&b, job);
+            print(&b, " ended");
+            m->label = finish(&b);
+        } else if (kind == "terminal") {
+            Buf b(&v->aux, 48);
+            print(&b, "To the agent: terminal ");
+            print(&b, jsonint(jsonget(j, "tid"), 0));
             print(&b, " ended");
             m->label = finish(&b);
         } else if (kind == "message") {
@@ -2830,6 +3482,11 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                        kind=="moved"        ? Str("To the agent: another folder") :
                        kind=="worktree"     ? Str("To the agent: a worktree") :
                        kind=="memory"       ? Str("To the agent: memory") :
+                       kind=="grants"       ? Str("To the agent: permissions") :
+                       kind=="compacted"    ? Str("To the agent: summarized") :
+                       kind=="cleared"      ? Str("To the agent: context cleared") :
+                       kind=="mcp"          ? Str("To the agent: MCP tools") :
+                       kind=="mcp.lazy"     ? Str("To the agent: MCP servers") :
                        Str("To the agent");
         }
     } return 1;
@@ -2842,7 +3499,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         c->kind   = kind=="summary" ? Str("summary") : Str("prune");
         Str why   = jsonstr(jsonget(j, "why"));
         c->why    = why=="overflow" ? Str("overflow") :
-                    why=="manual"   ? Str("manual")   : Str("threshold");
+                    why=="manual"   ? Str("manual")   :
+                    why=="plan"     ? Str("plan")     : Str("threshold");
         c->before = jsonint(jsonget(j, "before"), 0);
         c->after  = jsonint(jsonget(j, "after"), 0);
         c->model  = clone(&v->aux, jsonstr(jsonget(j, "model")));
@@ -2860,6 +3518,13 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
                 c->count += talk && m->seq>=v->cutseq && m->seq<cut && m->seq;
             }
             v->cutseq = cut>v->cutseq ? cut : v->cutseq;
+            c->rebuilt = jsonint(jsonget(j, "rebuilt"), 0) != 0;
+            Buf cb(&v->aux, 64);
+            for (Json *x = jsonget(j, "changed")->child; x; x = x->next) {
+                print(&cb, cb.len ? Str(", ") : Str(""));
+                print(&cb, jsonstr(x));
+            }
+            c->changed = finish(&cb);
             text = jsonstr(jsonget(j, "summary"));
             // A /compact's focus heads the card and its body, so what was
             // asked stays visible beside what came of it
@@ -2933,6 +3598,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         jb.call     = clone(&v->aux, jsonstr(jsonget(j, "call")));
         jb.command  = clone(&v->aux, jsonstr(jsonget(j, "command")));
         jb.summary  = oneline(&v->aux, jb.command);
+        Str desc    = jsonstr(jsonget(j, "description"));
+        jb.desc     = trim(desc).len ? oneline(&v->aux, desc) : Str{};
         jb.spill    = clone(&v->aux, jsonstr(jsonget(j, "spill")));
         jb.start    = r->ts;
         jb.deadline = jsonint(jsonget(j, "deadline"), 0);
@@ -3256,6 +3923,8 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             Buf   b(&a, 128 + err.len);
             print(&b, why=="cancel"      ? Str("Cancelled.") :
                       why=="interrupted" ? Str("Interrupted: the harness stopped during this turn.") :
+                      why=="paused"      ? Str("Paused when the harness stopped: its "
+                                               "commands ended, but the pause stays.") :
                       why=="budget"      ? Str("Stopped at the step budget.") :
                       why=="side"        ? Str("This side chat began here, while the "
                                                "main session's turn went on there.") :
@@ -3268,6 +3937,9 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
             v->msgs[i].seq   = r->seq;
             v->msgs[i].label = why=="error" ? Str("Error") :
                                why=="side"  ? Str("Side chat") : Str("Turn ended");
+            if (why!="side" && !v->endcompact) {
+                v->contmsg = i + 1;  // Continue, below it
+            }
         }
         clampsel(v);
     } return 1;
@@ -3291,6 +3963,7 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         copybytes(v->relay, relay.data, relay.len);
         v->relaylen   = (i32)relay.len;
         v->relayuntil = jsonint(jsonget(j, "relay_until"), 0);
+        v->relaywin   = jsonint(jsonget(j, "relay_window"), 0) != 0;
         v->state    = livestate(jsonstr(jsonget(j, "state")));
         v->novision = jsonint(jsonget(j, "novision"), 0) != 0;
         v->queuepos = (i32)jsonint(jsonget(j, "queue_pos"), 0);
@@ -3384,6 +4057,13 @@ static Doc *msgdoc(View *v, i32 i)
     if (m->doc && m->docver==m->ver && m->docgen==c->gen) {
         return m->doc;
     }
+    if (m->lines) {
+        i32 tokoff = (i32)(m->text.data - v->body.data);
+        m->doc    = parsesource(&c->arena, m->text, v->toks, tokoff);
+        m->docver = m->ver;
+        m->docgen = c->gen;
+        return m->doc;
+    }
     switch (m->role) {
     case VIEW_USER:
         // What the user typed, or a parent's task: markdown, each line
@@ -3408,7 +4088,7 @@ static Doc *msgdoc(View *v, i32 i)
         }
         break;
     default:
-        m->doc = parsedoc(&c->arena, m->text, &c->memo);
+        m->doc = parsedoc(&c->arena, m->text, &c->memo, 0, m->front);
     }
     m->docver = m->ver;
     m->docgen = c->gen;
@@ -3517,18 +4197,21 @@ static f32 msgfoot(View *v, ViewMsg *m)
     if (th.h > 0) {
         return th.h + v->thumbpad;
     }
-    return (ask || force) && !v->readonly ? v->foot : 0;
+    b32 cont = v->contmsg && m==&v->msgs[v->contmsg-1] && !v->busy;
+    return (ask || force || cont) && !v->readonly ? v->foot : 0;
 }
 
 // Lay out message i at the width, updating its height. A collapsed
-// or hidden message has no content.
+// or hidden message has no content, but for one showing its tail, laid
+// out whole, its height its window's at most.
 static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
 {
     ViewMsg   *m = &v->msgs[i];
     ViewCache *c = v->c;
     if (m->layoutver!=m->ver || m->layoutgen!=c->gen || m->layoutw!=width ||
             !m->measured) {
-        if (m->collapsed || msghidden(v, m) || (m->role==VIEW_ASK && !m->text.len)) {
+        if ((m->collapsed && !m->peek) || msghidden(v, m) ||
+                (m->role==VIEW_ASK && !m->text.len)) {
             // An ask with no text (questions, which their form shows)
             m->layout = {};
             m->layout.width = width;
@@ -3540,25 +4223,58 @@ static MsgLayout *msglayout(View *v, i32 i, Measure *ms, f32 width, f32 scale)
         m->layoutver = m->ver;
         m->layoutgen = c->gen;
         m->layoutw   = width;
-        if (!m->measured || m->h!=m->layout.h) {
+        f32 h   = m->layout.h;
+        f32 win = peekwin(v, m);
+        h = m->collapsed && h>win ? win : h;
+        if (!m->measured || m->h!=h) {
             v->topsdirty = 1;
         }
-        m->h        = m->layout.h;
+        m->h        = h;
         m->measured = 1;
     }
     return &m->layout;
 }
 
 // Height estimate for a message not yet laid out: its lines, plus its
-// bytes wrapped at a typical character width.
-static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh)
+// bytes wrapped at a typical character width, at most a tail's window
+// (peekwin) for one showing its tail.
+static f32 estimate(ViewMsg *m, f32 width, f32 charw, f32 lineh, f32 peekh)
 {
-    if (m->collapsed || (m->role==VIEW_ASK && !m->text.len)) {
+    if ((m->collapsed && !m->peek) || (m->role==VIEW_ASK && !m->text.len)) {
         return 0;
     }
+    charw = charw>=1 ? charw : 1;  // a face whose 'n' has no width
     i64 perline = width>charw ? (i64)(width/charw) : 1;
+    if (m->lines) {
+        // A file's lines: a row each, a chunk's final '\n' ending its
+        // last, and more for each line wider than a row, in columns as
+        // layout counts code (a code point each, tabs to stops of 4,
+        // trailing spaces hanging past the edge), so that it's exact for
+        // lines that fit, as all do unwrapped
+        if (m->estper != perline) {
+            m->estper  = perline;
+            m->estrows = 0;
+            for (Str rest = m->text;;) {
+                Cut c    = cut(rest, '\n');
+                i64 col  = 0;
+                i64 used = 0;  // columns up to the last non-space
+                for (iz i = 0; i < c.head.len;) {
+                    i32 cp = utf8decode(c.head, &i);
+                    col  = cp=='\t' ? (col/4 + 1)*4 : col+1;
+                    used = cp==' ' ? used : col;
+                }
+                m->estrows += used>perline ? (used+perline-1)/perline : 1;
+                if (!c.ok || !c.tail.len) {
+                    break;
+                }
+                rest = c.tail;
+            }
+        }
+        return (f32)m->estrows * lineh;
+    }
     i64 lines   = m->nl + 1 + m->text.len/perline;
-    return (f32)lines * lineh;
+    f32 h       = (f32)lines * lineh;
+    return m->collapsed && h>peekh ? peekh : h;
 }
 
 // Recompute message tops if anything moved. Returns the total height.
@@ -3570,7 +4286,7 @@ static f64 viewtops(View *v, f32 width, f32 charw, f32 lineh)
             ViewMsg *m = &v->msgs[i];
             if (!m->measured || m->layoutw!=width) {
                 m->measured = 0;
-                m->h = estimate(m, width, charw, lineh);
+                m->h = estimate(m, width, charw, lineh, peekwin(v, m));
             }
             m->top = y;
             if (!msghidden(v, m)) {
@@ -3615,10 +4331,78 @@ static i32 viewfind(View *v, f64 y)
 static void togglemsg(View *v, i32 i)
 {
     ViewMsg *m = &v->msgs[i];
+    unhold(m);  // folded already, but showing: it opens
     m->chosen    = 1;
     m->collapsed = !m->collapsed;
+    m->peek      = 0;
     m->ver++;
     v->topsdirty = 1;
+    v->foldkeep  = 1;
+}
+
+// Show a streaming message's tail, as the user chose (Ctrl+click), or
+// fold one that shows it. Returns 0 for a message that does not stream,
+// which is left alone.
+static b32 viewpeek(View *v, i32 i)
+{
+    ViewMsg *m = &v->msgs[i];
+    if (!msglive(v, m)) {
+        return 0;
+    }
+    m->chosen    = 1;
+    m->peek      = !(m->collapsed && m->peek);
+    m->collapsed = 1;
+    m->measured  = 0;
+    m->ver++;
+    v->topsdirty = 1;
+    v->foldkeep  = 1;
+    return 1;
+}
+
+// The height of a tail's window: a message showing its tail is laid out
+// again at the new one.
+static void viewpeekh(View *v, f32 h)
+{
+    if (v->peekh == h) {
+        return;
+    }
+    v->peekh = h;
+    for (iz i = 0; i < v->msgs.len; i++) {
+        if (v->msgs[i].peek) {
+            v->msgs[i].measured = 0;
+            v->topsdirty = 1;
+        }
+    }
+}
+
+// Folds that waited (holdfold) and whose moment is past by the clock
+// (now, epoch ms) fold. A moment further off than a hold's whole wait is
+// another computer's clock, ahead: it is cut to a wait from now. Returns
+// the next one's moment, 0 if none waits: perhaps the moment of one a
+// click or a setting took over, which costs a frame.
+static i64 viewsettle(View *v, i64 now)
+{
+    if (!v->holdnext || (now<v->holdnext && v->holdnext-now<=FOLD_HOLD)) {
+        return v->holdnext;
+    }
+    v->holdnext = 0;
+    for (iz i = 0; i < v->msgs.len; i++) {
+        ViewMsg *m = &v->msgs[i];
+        if (!m->holdto) {
+            continue;
+        }
+        m->holdto = m->holdto-now>FOLD_HOLD ? now+FOLD_HOLD : m->holdto;
+        if (now >= m->holdto) {
+            unhold(m);
+            m->peek     = 0;
+            m->measured = 0;
+            m->ver++;
+            v->topsdirty = 1;
+        } else {
+            v->holdnext = v->holdnext && v->holdnext<m->holdto ? v->holdnext : m->holdto;
+        }
+    }
+    return v->holdnext;
 }
 
 // What is at a height in the transcript, as a place in the source that a
@@ -3871,10 +4655,16 @@ static void blockmarker(Buf *b, DocBlock *k)
 }
 
 // The selected part [s, e) of a message as plain text: piece texts, code
-// byte-exact, with list markers and block separators restored.
-static void copytext(Buf *b, Doc *d, i32 s, i32 e)
+// byte-exact, with list markers and block separators restored. A list
+// item's marker, which is never drawn selected, goes with more than the
+// item (more blocks, or more messages if lone is false): a double click
+// on an item's first word copies just the word.
+static void copytext(Buf *b, Doc *d, i32 s, i32 e, b32 lone)
 {
-    DocBlock *prev = 0;
+    DocBlock *prev  = 0;
+    iz        mark0 = -1;  // the first block's item marker, if copied
+    iz        mark1 = -1;
+    i32       nblk  = 0;
     for (iz i = 0; i < d->blocks.len; i++) {
         DocBlock *k = &d->blocks[i];
         if (k->off1<s || k->off0>e) {
@@ -3891,7 +4681,12 @@ static void copytext(Buf *b, Doc *d, i32 s, i32 e)
         }
         b32 any = 0;
         if ((k->item || k->type==DOC_HR) && starts) {
+            iz m = b->len;
             blockmarker(b, k);
+            if (!prev && k->item) {
+                mark0 = m;
+                mark1 = b->len;
+            }
             any = 1;
         }
         if (!k->npiece && starts) {
@@ -3907,6 +4702,14 @@ static void copytext(Buf *b, Doc *d, i32 s, i32 e)
             continue;
         }
         prev = k;
+        nblk++;
+    }
+    if (lone && nblk==1 && mark0>=0) {
+        iz cut = mark1 - mark0;
+        for (iz i = mark1; i < b->len; i++) {
+            b->data[i-cut] = b->data[i];
+        }
+        b->len -= cut;
     }
 }
 
@@ -3982,18 +4785,31 @@ static Str copysel(View *v, Arena *perm, i32 how)
         return {};
     }
     Buf b(perm, 1<<12);
-    for (i32 i = r.beg.msg; i <= r.end.msg; i++) {
+    for (i32 i = r.beg.msg; i<=r.end.msg && i<v->msgs.len; i++) {
         ViewMsg *m = &v->msgs[i];
         i32  s = i==r.beg.msg ? r.beg.off : 0;
         i32  e = i==r.end.msg ? r.end.off : (i32)m->text.len;
+        if (m->lines) {
+            // A file's lines: the source bytes exactly, blank lines and
+            // all, with chunks, each ending in its '\n', joined as is
+            s = s<0 ? 0 : s>m->text.len ? (i32)m->text.len : s;
+            e = e<s ? s : e>m->text.len ? (i32)m->text.len : e;
+            print(&b, span(m->text.data+s, m->text.data+e));
+            continue;
+        }
         if (i > r.beg.msg) {
             print(&b, "\n\n");
         }
         Doc *d = msgdoc(v, i);
+        // Within its text now: a running command's output, or a plan
+        // read again, may have replaced it with a shorter one
+        i32 n = (i32)d->src.len;
+        s = s<0 ? 0 : s>n ? n : s;
+        e = e<s ? s : e>n ? n : e;
         if (how == COPY_MARKDOWN) {
             copymarkdown(&b, d, s, e);
         } else {
-            copytext(&b, d, s, e);
+            copytext(&b, d, s, e, r.beg.msg==r.end.msg);
         }
     }
     return finish(&b);
@@ -4008,7 +4824,7 @@ static Str copyblock(View *v, Arena *perm, i32 msg, i32 block)
     Doc      *d = msgdoc(v, msg);
     DocBlock *k = &d->blocks[block];
     Buf       b(perm, k->off1 - k->off0 + 64);
-    copytext(&b, d, k->off0, k->off1);
+    copytext(&b, d, k->off0, k->off1, 1);
     return finish(&b);
 }
 
@@ -4023,6 +4839,14 @@ struct FindHit {
     i32 msg;
     i32 off;
     i32 len;
+};
+
+// A message's find hits, in order, and which of them is current, -1
+// if none.
+struct Marks {
+    FindHit *h;
+    iz       n;
+    iz       cur;
 };
 
 // A message as a search last saw it.
@@ -4045,6 +4869,8 @@ struct ViewSearch {
     Slice<FindHit>   hits;      // in order
     Slice<FindSeen>  seen;      // the messages searched, in order
     i32              cur;       // the current hit, -1 if none
+    iz               hitmax;    // hits kept at most, 0 for no limit
+    b32              full;      // hitmax kept, and more found
 };
 
 static ViewSearch *newsearch(Arena *perm, Region *hits, Region *seen, iz qmax)
@@ -4073,24 +4899,32 @@ static b32 findnorm(u8 *c, u8 prev)
     return 1;
 }
 
-// Search a view for q from the start, as searchstep goes on to.
-static void searchreset(ViewSearch *s, View *v, Str q)
+// A query as a search compares it, findnorm'd into dst, cut at qmax
+// bytes of q. Returns its length.
+static iz findq(u8 *dst, Str q, iz qmax)
 {
-    q = q.len>s->qmax ? takehead(q, s->qmax) : q;
+    q = q.len>qmax ? takehead(q, qmax) : q;
     iz n = 0;
     for (iz i = 0; i < q.len; i++) {
         u8 c = q[i];
-        if (findnorm(&c, n ? s->q.data[n-1] : 0)) {
-            s->q.data[n++] = c;
+        if (findnorm(&c, n ? dst[n-1] : 0)) {
+            dst[n++] = c;
         }
     }
-    s->q.len      = n;
+    return n;
+}
+
+// Search a view for q from the start, as searchstep goes on to.
+static void searchreset(ViewSearch *s, View *v, Str q)
+{
+    s->q.len      = findq(s->q.data, q, s->qmax);
     s->v          = v;
     s->hitmem.beg = s->hitbase;
     s->seenmem.beg = s->seenbase;
     s->hits       = {};
     s->seen       = {};
     s->cur        = -1;
+    s->full       = 0;
 }
 
 static FindSeen seenof(View *v, ViewMsg *m)
@@ -4175,6 +5009,7 @@ static FindText findtext(Arena *a, Doc *d)
 // A message is searched in what it shows (findtext), from its document,
 // which stays in the cache for the next search, a text typed further,
 // and for showing it; one not made yet costs its parse too.
+// Past hitmax hits (if not 0) it stops, full, until a message changes.
 // Returns whether they are, else it goes on from there next call.
 static b32 searchstep(ViewSearch *s, Arena scratch, iz budget)
 {
@@ -4193,10 +5028,11 @@ static b32 searchstep(ViewSearch *s, Arena scratch, iz budget)
         s->hits.len = k;
         s->seen.len = first;
         s->cur      = s->cur<k ? s->cur : (i32)k-1;
+        s->full     = 0;
     }
 
     Str q = s->q;
-    for (iz i = s->seen.len; i < v->msgs.len; i++) {
+    for (iz i = s->seen.len; i<v->msgs.len && !s->full; i++) {
         if (budget <= 0) {
             return 0;
         }
@@ -4210,13 +5046,15 @@ static b32 searchstep(ViewSearch *s, Arena scratch, iz budget)
         Arena    a = scratch;
         FindText t = findtext(&a, msgdoc(v, (i32)i));
         u8       q0 = q[0];
-        for (iz at = 0; at+q.len <= t.len; at++) {
+        for (iz at = 0; at+q.len<=t.len && !s->full; at++) {
             if (t.text[at] != q0) {
                 continue;
             }
             iz k = 1;
             for (; k<q.len && t.text[at+k]==q[k]; k++) {}
-            if (k == q.len) {
+            if (k==q.len && s->hitmax && s->hits.len==s->hitmax) {
+                s->full = 1;
+            } else if (k == q.len) {
                 i32 beg = t.beg[at];
                 i32 end = t.end[at+q.len-1];
                 FindHit h = {(i32)i, beg, end>beg ? end-beg : 0};
@@ -4228,14 +5066,14 @@ static b32 searchstep(ViewSearch *s, Arena scratch, iz budget)
     return 1;
 }
 
-// The first hit in a message at or after an offset, else the next
-// message's, else hits.len.
-static iz searchfrom(ViewSearch *s, i32 msg, i32 off)
+// The first of hits in a message at or after an offset, or holding it,
+// else the next message's, else hits.len.
+static iz hitfrom(Slice<FindHit> hits, i32 msg, i32 off)
 {
-    iz lo = 0, hi = s->hits.len;
+    iz lo = 0, hi = hits.len;
     while (lo < hi) {
         iz mid = lo + (hi - lo)/2;
-        FindHit *h = &s->hits[mid];
+        FindHit *h = &hits[mid];
         if (h->msg<msg || (h->msg==msg && h->off+h->len<=off)) {
             lo = mid + 1;
         } else {
@@ -4243,6 +5081,26 @@ static iz searchfrom(ViewSearch *s, i32 msg, i32 off)
         }
     }
     return lo;
+}
+
+// A message's hits, and which of them is current, cur being an index
+// into hits, -1 for none.
+static Marks hitmarks(Slice<FindHit> hits, iz cur, i32 msg)
+{
+    iz    lo = hitfrom(hits, msg, 0);
+    iz    hi = hitfrom(hits, msg+1, 0);
+    Marks r  = {};
+    r.h   = hits.data + lo;
+    r.n   = hi - lo;
+    r.cur = cur>=lo && cur<hi ? cur-lo : -1;
+    return r;
+}
+
+// The first hit in a message at or after an offset, else the next
+// message's, else hits.len.
+static iz searchfrom(ViewSearch *s, i32 msg, i32 off)
+{
+    return hitfrom(s->hits, msg, off);
 }
 
 
@@ -4418,6 +5276,13 @@ static void viewexport(Buf *b, View *v, Str sid, b32 think, b32 tools, b32 outpu
                          t->always                 ? Str(" (allowed always)") :
                          t->answer==VASK_ALLOWED ? Str(" (allowed)") :
                          t->answer==VASK_DENIED  ? Str(" (denied)")  : Str(""));
+                if (t->note.len && t->by=="user" && !t->qs.len) {
+                    print(b, t->answer==VASK_ALLOWED ? Str(", note: ") : Str(", instead: "));
+                    Str note = trim(t->note);  // whole, on this line
+                    for (iz i = 0; i < note.len; i++) {
+                        putbyte(b, note[i]=='\n' ? ' ' : note[i]);
+                    }
+                }
             } else if (t->status != VTOOL_OK) {
                 print(b, " (");
                 print(b, vtoolnames[t->status]);
@@ -4442,7 +5307,9 @@ static void viewexport(Buf *b, View *v, Str sid, b32 think, b32 tools, b32 outpu
                 continue;
             }
             print(b, "\n_");
-            print(b, m->label.len ? m->label : m->role==VIEW_COMPACT ? Str("Compacted")
+            b32 clr = m->role==VIEW_COMPACT && m->card && m->card->why=="plan";
+            print(b, m->label.len ? m->label : clr ? Str("Context cleared")
+                                             : m->role==VIEW_COMPACT ? Str("Compacted")
                                              : m->role==VIEW_REWIND  ? Str("Rewound")
                                                                      : Str("Note"));
             print(b, ":_ ");

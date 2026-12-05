@@ -160,6 +160,105 @@ static void test_view(Test *t)
                "```diff\n--- f.lua\n+++ f.lua\n@@ -3,1 +3,2 @@\n-\n+\n+T = {}\n```\n");
     }
 
+    // The file a tool row is about, which its path links to (toolfileref),
+    // from the arguments and results the tools take and give
+    {
+        Arena a = perm;
+        struct {
+            Str name;
+            Str args;
+            Str result;
+            Str want;  // "path:line0-line1", or "-" for no file
+        } cases[] = {
+            {"read", R"({"path":"src/a.c"})", "", "src/a.c:0-0"},
+            {"read", R"({"path":"src/a.c","offset":20,"limit":5})", "", "src/a.c:20-24"},
+            {"read", R"({"path":"src/a.c","offset":20})", "", "src/a.c:20-20"},
+            {"read", R"({"path":"src/a.c","limit":5})", "", "src/a.c:0-0"},
+            {"read", R"({"path":"/abs/a.c","offset":"7","limit":"2"})", "", "/abs/a.c:7-8"},
+            {"read", R"({"path":"a.c","offset":0,"limit":3})", "", "a.c:0-0"},
+            {"read", R"({"path":"a.c","offset":99999999})", "", "a.c:0-0"},
+            {"read", R"({"path":"a.c","offset":5,"limit":99999999})", "", "a.c:5-2004"},
+            {"read", R"({"path":"a.c","offset":5,"limit":5000})", "", "a.c:5-2004"},
+            {"read", R"({"path":"a.c","offset":9999999,"limit":5})", "", "a.c:9999999-10000000"},
+            {"read", R"({"path":"a.c","offset":9223372036854775807,"limit":2})", "", "a.c:0-0"},
+            {"read", R"({"path":"a.c","offset":"9223372036854775807","limit":2})", "", "a.c:0-0"},
+            {"read", R"({"path":"src"})", "Directory src (2 entries):\na.c\nb.c\n", "-"},
+            {"read", R"({"path":"src"})", "     1\tDirectory ", "src:0-0"},
+            {"write", R"({"path":"n.txt","content":"a\nb\n"})", "Created n.txt", "n.txt:0-0"},
+            {"edit", R"({"path":"f.lua","old_string":"x\ny","new_string":"a\nb\nc"})",
+             "Edited f.lua: replaced 1 match at line 12.", "f.lua:12-14"},
+            {"edit", R"({"path":"f.lua","old_string":"x","new_string":"a\nb\n"})",
+             "Edited f.lua: replaced 3 matches, the first at line 7.", "f.lua:7-8"},
+            {"edit", R"({"path":"f.lua","old_string":"x","new_string":""})",
+             "Edited f.lua: replaced 1 match at line 4 (matched ignoring indentation).",
+             "f.lua:4-4"},
+            {"edit", R"({"path":"line 9.lua","old_string":"x","new_string":"y"})",
+             "Edited line 9.lua: replaced 1 match at line 2, approximately.", "line 9.lua:2-2"},
+            {"edit", R"({"path":"f.lua","old_string":"x","new_string":"y"})", "", "f.lua:0-0"},
+            {"edit", R"({"path":"a.c","tag":"AB12","edits":[{"op":"replace","line":9,"end":9,)"
+                     R"("text":"q\n"},{"op":"replace","line":2,"end":3,"text":"z\nw\nv\n"}]})",
+             "", "a.c:2-4"},
+            {"edit", R"({"path":"a.c","tag":"AB12","edits":[{"op":"insert","line":0,"text":"t\nu"}]})",
+             "", "a.c:1-2"},
+            {"edit", R"({"path":"a.c","tag":"AB12","edits":[{"op":"delete","line":5,"end":8}]})",
+             "", "a.c:5-5"},
+            {"edit", R"({"path":"a.c","tag":"AB12","edits":"[{\"op\":\"replace\",\"line\":\"6\",)"
+                     R"(\"text\":\"k\"}]"})", "", "a.c:6-6"},
+            {"edit", R"({"path":"a.c","tag":"AB12","edits":{"op":"replace","line":3,"text":"k"}})",
+             "", "a.c:3-3"},
+            {"edit", R"({"patch":"*** Begin Patch\n*** Update File: a.c\n@@ f\n-x\n+y\n)"
+                     R"(*** End Patch"})", "", "a.c:0-0"},
+            {"edit", R"({"patch":"*** Begin Patch\n*** Update File: a.c\n*** Move to: b.c\n)"
+                     R"(@@ f\n-x\n+y\n*** End Patch"})", "", "b.c:0-0"},
+            {"edit", R"({"patch":"*** Begin Patch\n*** Update File: a.c\n@@ f\n-x\n+y\n)"
+                     R"(*** Delete File: b.c\n*** End Patch"})", "", "-"},
+            {"edit", R"({"patch":"not a patch"})", "", "-"},
+            {"edit", R"({"path":"a.c","patch":"*** Begin Patch\n*** Update File: b.c\n@@ f\n)"
+                     R"(-x\n+y\n*** End Patch"})", "", "b.c:0-0"},
+            {"edit", R"({"path":"a.c","patch":"*** Begin Patch\n*** Delete File: old.c\n)"
+                     R"(*** End Patch"})", "", "-"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":"insert","line":9223372036854775807,)"
+                     R"("text":"x"},{"op":"replace","line":9223372036854775806,"text":"y\nz"}]})",
+             "", "a.c:0-0"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":"insert_after","line":4,"text":"x\n"}]})",
+             "", "a.c:5-5"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":" Append","line":0,"text":"x"}]})",
+             "", "a.c:1-1"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":"Remove","line":6,"end":9}]})",
+             "", "a.c:6-6"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":"insert","line":3,"text":"x"},)"
+                     R"({"op":"replace","line":3,"end":3,"text":"y"}]})", "", "a.c:3-3"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":"replace","line":3,"text":"y"},)"
+                     R"({"op":"insert","line":2,"text":"x"}]})", "", "a.c:3-3"},
+            {"edit", R"({"path":"a.c","tag":"T","edits":[{"op":"bogus","line":1,"text":"y"},)"
+                     R"({"op":"delete","line":7}]})", "", "a.c:7-7"},
+            {"write", "{\"path\":\"n.txt\",\"content\":\"a\nb\"}", "", "n.txt:0-0"},
+            {"write", R"("{\"path\":\"n.txt\",\"content\":\"a\"}")", "", "n.txt:0-0"},
+            {"shell", R"({"command":"cat a.c"})", "", "-"},
+            {"grep", R"({"pattern":"x","path":"src"})", "", "-"},
+            {"read", R"({"offset":3})", "", "-"},
+            {"read", "not json", "", "-"},
+        };
+        for (i32 i = 0; i < countof(cases); i++) {
+            Arena   s = a;
+            FileRef r = toolfileref(&s, cases[i].name, cases[i].args, cases[i].result);
+            Buf     b(&s, 128);
+            if (r.kind != FREF_PATH) {
+                print(&b, "-");
+            } else {
+                print(&b, r.path);
+                putbyte(&b, ':');
+                print(&b, (i64)r.line0);
+                putbyte(&b, '-');
+                print(&b, (i64)r.line1);
+            }
+            Buf n(&s, 32);
+            print(&n, "view.toolfileref ");
+            print(&n, (i64)i);
+            expect(t, finish(&n), finish(&b), cases[i].want);
+        }
+    }
+
     // A turn: deltas grow provisional messages, which the committed
     // record replaces, reclaiming their text
     {
@@ -337,6 +436,39 @@ static void test_view(Test *t)
         // Empty
         selset(v, 0, 3, 0, 3);
         expect(t, "view.copyempty", copysel(v, &a, COPY_TEXT), "");
+
+        // A selection to the end of a message whose text then gets shorter,
+        // as a running command's output tail can, copies what is there
+        selset(v, 1, 5, 1, 18);
+        settext(v, &v->msgs[1], "short", 0);
+        expect(t, "view.copyshrunk", copysel(v, &a, COPY_MARKDOWN), "");
+        selset(v, 0, 0, 1, 18);
+        expect(t, "view.copyshrunk2", istr(&a, endswith(copysel(v, &a, COPY_MARKDOWN),
+                                                        "\n\nshort")), "1");
+    }
+
+    // A list item's marker, never drawn selected, is copied only with
+    // more than the item: a double click on its first word, or the item
+    // whole, copies the text alone
+    {
+        Arena a  = perm;
+        View *v  = testview(&a);
+        Str   md = "1. `3cd8ebe` \xe2\x80\x94 **out-of-bounds write**\n2. `392cd0c` next\n";
+        addmsg(v, VIEW_ASSISTANT, md);
+        addmsg(v, VIEW_USER, "after");
+        i32 w = (i32)find(md, "3cd8ebe");
+        selset(v, 0, w, 0, w+7);
+        expect(t, "view.copyitemword", copysel(v, &a, COPY_TEXT), "3cd8ebe");
+        i32 n = (i32)find(md, "write")+5;
+        selset(v, 0, w, 0, n);
+        expect(t, "view.copyitemwhole", copysel(v, &a, COPY_TEXT),
+               "3cd8ebe \xe2\x80\x94 out-of-bounds write");
+        selset(v, 0, w, 0, (i32)find(md, "next"));
+        expect(t, "view.copyitems", copysel(v, &a, COPY_TEXT),
+               "1. 3cd8ebe \xe2\x80\x94 out-of-bounds write\n2. 392cd0c ");
+        i32 x = (i32)find(md, "392cd0c");
+        selset(v, 0, x, 1, 3);
+        expect(t, "view.copyitemmsgs", copysel(v, &a, COPY_TEXT), "2. 392cd0c next\n\naft");
     }
 
     // Copy as markdown: the source within a block, whole blocks' lines
@@ -407,6 +539,10 @@ static void test_view(Test *t)
         expect(t, "view.diff", v->msgs[2].text,
                "```diff\n--- a.c\n+++ a.c\n@@ -12,2 +12,1 @@\n-x\n-y\n+z\n```\n");
         expect(t, "view.diffmd", istr(&a, v->msgs[2].md*10 + v->msgs[2].collapsed), "10");
+        FileRef *ef = &v->msgs[2].tool->file;
+        expect(t, "view.editfile", concat(&a, ef->path, concat(&a, ":", istr(&a, ef->line0*100 +
+               ef->line1))), "a.c:1212");
+        expect(t, "view.shellfile", istr(&a, v->msgs[1].tool->file.kind), istr(&a, FREF_BAD));
         apply(v, a, R"({"sid":"s","seq":10,"ts":0,"ev":"turn.end","turn":1,"why":"done"})");
         expect(t, "view.done", istr(&a, v->busy*10 + v->state), "0");
     }
@@ -437,6 +573,70 @@ static void test_view(Test *t)
         expect(t, "view.denied", msgsshow(&a, v),
                "X[write ../y denied]:Denied.;K:outside\nNearest path inside the workspace: /w/y;");
         expect(t, "view.deniedopen", istr(&a, v->msgs[0].collapsed), "0");
+    }
+
+    // Deny with note: the user's note stays in the ask's text, once
+    // however often the answer comes, and in the export (#121)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"c3","name":"write","args":"{\"path\":\"../y\",\"content\":\"a\"}"}]})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"ask","req":"c3/ask","call":"c3","kind":"path",)"
+                    R"("tool":"write","path":"/x/y","detail":"outside","deadline":30000,"dflt":"deny"})");
+        Str ans = R"({"sid":"s","seq":3,"ts":0,"ev":"answer","req":"c3/ask","decision":"deny",)"
+                  R"("by":"user","note":"write it in /w instead"})";
+        apply(v, a, ans);
+        apply(v, a, ans);
+        expect(t, "view.denynote", v->msgs[1].text, "outside\n\nInstead: write it in /w instead");
+        Buf ex(&a, 4096);
+        viewexport(&ex, v, "s", 0, 1, 0);
+        expect(t, "view.denynote export",
+               istr(&a, find(finish(&ex), "(denied), instead: write it in /w instead\n")>=0), "1");
+    }
+
+    // A command tool's call ([command]): its ask says what it would do
+    // with the path; its tool.start's argv makes the row a shell row,
+    // its command the program's base name and the words, and a link to
+    // the first path it writes, else one it reads other than the cwd
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        v->foldshell = 1;
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"d1","name":"rg","args":"{\"args\":[\"-n\",\"x y\",\"../o\"]}"}]})");
+        expect(t, "view.cmdcall", istr(&a, v->msgs[0].tool->direct), "0");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"ask","req":"d1/ask","call":"d1","kind":"path",)"
+                    R"("tool":"rg","use":"read","path":"/o","detail":"outside\nIt would run: rg -n 'x y' /o",)"
+                    R"("deadline":30000,"dflt":"deny"})");
+        ViewTool *k = v->msgs[1].tool;
+        expect(t, "view.cmdask", concat(&a, k->tool, concat(&a, " ", k->use)), "rg read");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"answer","req":"d1/ask","decision":"allow","by":"user"})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"tool.start","call":"d1","name":"rg",)"
+                    R"("args":"{\"args\":[\"-n\",\"x y\",\"../o\"]}","cwd":"/w",)"
+                    R"("argv":["/usr/bin/rg","--no-config","-n","--","x y","/o","."],)"
+                    R"("paths":[{"path":"/w","use":"read"},{"path":"/o","use":"read"}]})");
+        ViewTool *d = v->msgs[0].tool;
+        expect(t, "view.cmddirect", istr(&a, d->direct*10 + v->msgs[0].collapsed), "11");
+        expect(t, "view.cmdline", d->cmd, "rg --no-config -n -- 'x y' /o .");
+        expect(t, "view.cmdsummary", d->summary, d->cmd);
+        expect(t, "view.cmdfile", d->file.path, "/o");
+        expect(t, "view.cmdrunning", v->msgs[0].text, "rg --no-config -n -- 'x y' /o .\n");
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"tool.end","call":"d1","status":"error","exit":1,"text":"","ms":3})");
+        // Shell output folded, as a shell row's is, failed or not
+        expect(t, "view.cmdend", istr(&a, v->msgs[0].collapsed), "1");
+        Doc *dd = msgdoc(v, 0);
+        expect(t, "view.cmddoc", istr(&a, dd->blocks.len && dd->blocks[0].type==DOC_CODE), "1");
+
+        // A write path wins over the reads before it
+        apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[)"
+                    R"({"t":"call","id":"d2","name":"ctags","args":"{}"}]})");
+        apply(v, a, R"({"sid":"s","seq":7,"ts":0,"ev":"tool.start","call":"d2","name":"ctags","args":"{}",)"
+                    R"("cwd":"/w","argv":["/bin/ctags","-R","-f","/w/tags","src"],)"
+                    R"("paths":[{"path":"/w/src","use":"read"},{"path":"/w/tags","use":"write"}]})");
+        ViewTool *w = v->msgs[2].tool;
+        expect(t, "view.cmdwrite", w->file.path, "/w/tags");
+        expect(t, "view.cmdshellish", istr(&a, toolshellish(w)), "1");
     }
 
     // The agent's questions: no text while they wait, the form's height
@@ -624,6 +824,93 @@ static void test_view(Test *t)
         expect(t, "view.fork", concat(&a, v->forkedfrom, concat(&a, " ", istr(&a, v->forkturn))),
                "o 2");
         expect(t, "view.scratch", v->scratch, "/t/prospero-1/s");
+        expect(t, "view.notmoved", concat(&a, msgcwd(v, 0), concat(&a, "|", v->movedfrom)), "/w|");
+    }
+
+    // A fork into another folder: its session record names the folder
+    // it moved from, where the messages before its "moved" notice were
+    // written, and so their links' paths are from (msgcwd)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"session","forked_from":"o","fork_turn":1,)"
+                    R"("cwd":"/new","moved_from":"/old"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"user","text":"q","via":"prompt"})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"turn","n":1})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
+                    R"("blocks":[{"t":"text","text":"See [a](a.c:3)."}]})");
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"turn.end","turn":1,"why":"done"})");
+        expect(t, "view.moved.before", concat(&a, msgcwd(v, 1), concat(&a, "|", v->movedfrom)),
+               "/old|/old");  // by fork_turn, with no notice yet
+        apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"notice","kind":"moved","text":"Moved."})");
+        apply(v, a, R"({"sid":"s","seq":7,"ts":0,"ev":"user","text":"r","via":"prompt"})");
+        apply(v, a, R"({"sid":"s","seq":8,"ts":0,"ev":"turn","n":2})");
+        apply(v, a, R"({"sid":"s","seq":9,"ts":0,"ev":"assistant","turn":2,"attempt":1,)"
+                    R"("blocks":[{"t":"text","text":"See [b](b.c:4)."}]})");
+        Buf b(&a, 64);
+        for (i32 i = 0; i < v->msgs.len; i++) {
+            print(&b, i ? Str(" ") : Str(""));
+            print(&b, msgcwd(v, i));
+        }
+        expect(t, "view.moved.msgcwd", finish(&b), "/old /old /new /new /new");
+        expect(t, "view.moved.range", concat(&a, msgcwd(v, -1), msgcwd(v, 99)), "/new/new");
+
+        // A compaction tells it again, the same notice: still the same
+        // move, the messages since it in the new folder
+        apply(v, a, R"({"sid":"s","seq":10,"ts":0,"ev":"notice","kind":"moved","text":"Moved."})");
+        Buf c(&a, 64);
+        for (i32 i = 0; i < v->msgs.len; i++) {
+            print(&c, i ? Str(" ") : Str(""));
+            print(&c, msgcwd(v, i));
+        }
+        expect(t, "view.moved.again", finish(&c), "/old /old /new /new /new /new");
+
+        // Another move (a moved fork of it) is a notice of its own: what
+        // came before it was written in the folder it moved from now
+        apply(v, a, R"({"sid":"s","seq":11,"ts":0,"ev":"notice","kind":"moved","text":"Moved on."})");
+        expect(t, "view.moved.anew",
+               concat(&a, msgcwd(v, 4), concat(&a, " ", msgcwd(v, 6))), "/old /new");
+    }
+
+    // A notice that comes while a reply streams goes before the
+    // provisional text, and keeps its place once the reply commits and
+    // the provisional messages go (dropprov moves movedat with them)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"session","forked_from":"o","fork_turn":0,)"
+                    R"("cwd":"/new","moved_from":"/old"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"user","text":"q","via":"prompt"})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"turn","n":1})");
+        apply(v, a, R"({"sid":"s","ts":0,"ev":"delta","turn":1,"kind":"text","text":"Hal"})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"notice","kind":"moved","text":"Moved."})");
+        i32 at = v->movedat;
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
+                    R"("blocks":[{"t":"text","text":"Hello"}]})");
+        Buf b(&a, 64);
+        for (i32 i = 0; i < v->msgs.len; i++) {
+            print(&b, i ? Str(" ") : Str(""));
+            print(&b, v->msgs[i].role==VIEW_NOTE ? Str("N") : Str("-"));
+            print(&b, i+1==v->movedat ? Str("*") : Str(""));
+        }
+        expect(t, "view.moved.prov", concat(&a, istr(&a, at), concat(&a, " ", finish(&b))),
+               "2 - N* -");
+    }
+
+    // A plain fork of that fork keeps moved_from, and its own fork_turn,
+    // later than the move: the notice it copied still marks the move
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"session","forked_from":"m","fork_turn":2,)"
+                    R"("cwd":"/new","moved_from":"/old"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"user","text":"q","via":"prompt"})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"turn","n":1})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"notice","kind":"moved","text":"Moved."})");
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"user","text":"r","via":"prompt"})");
+        apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"turn","n":2})");
+        expect(t, "view.moved.refork",
+               concat(&a, msgcwd(v, 0), concat(&a, " ", msgcwd(v, 2))), "/old /new");
     }
 
     // Plan mode: the mode record sets it, the plan's ask holds the plan
@@ -928,15 +1215,21 @@ static void test_viewpanels(Test *t)
                     R"("tools":["read","grep"],"prompt":"Look."})");
         expect(t, "panels.parent", concat(&a, concat(&a, v->parent, " "), v->pcall), "p c7");
         expect(t, "panels.tools", v->tools, "read grep");
+        apply(v, a, R"({"sid":"k","seq":2,"ts":0,"ev":"prefix","system":"","tools":"[]",)"
+                    R"("commands":[{"name":"ripwire","program":"/bin/rw","forms":["ripwire"]},)"
+                    R"({"name":"rg","program":"/bin/rg","forms":["rg <p>"]}]})");
+        expect(t, "panels.cmds", v->cmds, "ripwire rg");
+        apply(v, a, R"({"sid":"k","seq":3,"ts":0,"ev":"prefix","system":"","tools":"[]"})");
+        expect(t, "panels.cmdsgone", v->cmds, "");
         expect(t, "panels.depth", istr(&a, v->depth), "1");
-        apply(v, a, R"({"sid":"k","seq":2,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
+        apply(v, a, R"({"sid":"k","seq":4,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
                     R"("blocks":[{"t":"call","id":"c1","name":"todo_write","args":)"
                     R"("{\"todos\":\"[{\\\"content\\\":\\\"a\\\",\\\"status\\\":\\\"done\\\"},)"
                     R"({\\\"content\\\":\\\"b\\\",\\\"status\\\":\\\"in_progress\\\"}]\"}"}]})");
         expect(t, "panels.todorow", msgsshow(&a, v),
                "X[todo_write 2 items, 1 done, 1 in progress called]:;");
         expect(t, "panels.todofolded", istr(&a, v->msgs[0].collapsed), "1");
-        apply(v, a, R"({"sid":"k","seq":3,"ts":0,"ev":"todo","call":"c1","items":[)"
+        apply(v, a, R"({"sid":"k","seq":5,"ts":0,"ev":"todo","call":"c1","items":[)"
                     R"({"content":"a","status":"done"},{"content":"b","status":"in_progress"},)"
                     R"({"content":"c","status":"pending"}]})");
         Buf b(&a, 64);
@@ -945,7 +1238,7 @@ static void test_viewpanels(Test *t)
             print(&b, (i64)v->todos[i].status);
         }
         expect(t, "panels.todo", finish(&b), "a2b1c0");
-        apply(v, a, R"({"sid":"k","seq":4,"ts":0,"ev":"todo","call":"c2","items":[]})");
+        apply(v, a, R"({"sid":"k","seq":6,"ts":0,"ev":"todo","call":"c2","items":[]})");
         expect(t, "panels.todoempty", istr(&a, v->todos.len), "0");
     }
 
@@ -962,11 +1255,13 @@ static void test_viewpanels(Test *t)
         apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"tool.end","call":"c1","status":"ok",)"
                     R"("text":"Started background job 1.","job":1,"ms":3})");
         apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"job.start","job":2,"call":"c2",)"
-                    R"("command":"b","spill":"out/c1b.log","deadline":9000})");
+                    R"("command":"b","description":" Build it\n","spill":"out/c1b.log","deadline":9000})");
         b32 out = apply(v, a, R"({"sid":"s","ts":0,"ev":"job.out","job":1,"call":"c1","tail":"one\ntwo\n","bytes":8})");
         ViewJob *j = findjob(v, 1);
         expect(t, "panels.jobout", concat(&a, istr(&a, out), Str{j->tail, j->taillen}), "1one\ntwo\n");
         expect(t, "panels.jobsummary", j->summary, "make\xe2\x80\xa6");
+        expect(t, "panels.jobnodesc", istr(&a, j->desc.data != 0), "0");
+        expect(t, "panels.jobdesc", findjob(v, 2)->desc, "Build it");
         expect(t, "panels.jobrun", istr(&a, v->jobsrun), "2");
         expect(t, "panels.jobrow", istr(&a, v->msgs[0].tool->job*10 + v->msgs[0].collapsed), "11");
         apply(v, a, R"({"sid":"s","seq":6,"ts":0,"ev":"job.end","job":1,"call":"c1","status":"exited",)"
@@ -1102,6 +1397,18 @@ static void test_viewpanels(Test *t)
         c = &v->msgs[v->msgs.len-1];
         expect(t, "panels.summary", concat(&a, c->text, istr(&a, c->card->count)), "## Goal\nGo.2");
         expect(t, "panels.cut", concat(&a, c->card->why, istr(&a, v->cutseq)), "overflow5");
+    }
+
+    // A model's title: no mark, and its tokens count with the session's
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"session","cwd":"/w","model":"m","endpoint":"http://a/"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"title","text":"Fix it","by":"model",)"
+                    R"("usage":{"in":900,"out":5,"cached":880}})");
+        expect(t, "title.model", concat(&a, v->title, istr(&a, v->msgs.len)), "Fix it0");
+        expect(t, "title.usage", concat(&a, istr(&a, v->work.in), istr(&a, v->work.cached)),
+               "900880");
     }
 
     // A compaction the user asked for: its turn starts at no message,
@@ -1242,6 +1549,19 @@ static void test_viewpanels(Test *t)
                "one<0 wait>1 A1>1 note>2 A2>2 two<3 A4>4 three<4 A5>5 ");
     }
 
+    // A nudge folds like a notice, named by its kind (#118)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"session","cwd":"/w","model":"m"})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"nudge","kind":"todo_reminder","n":1,"cap":2,"text":"Update."})");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"nudge","kind":"novel","text":"Go."})");
+        expect(t, "panels.nudge",
+               concat(&a, v->msgs[0].label, istr(&a, v->msgs[0].fold*10 + v->msgs[0].collapsed)),
+               "To the agent: todo reminder11");
+        expect(t, "panels.nudgeother", v->msgs[1].label, "To the agent: a reminder");
+    }
+
     // A turn the session began by itself, its notice folded; liveness
     {
         Arena a = perm;
@@ -1329,6 +1649,24 @@ static void test_viewpanels(Test *t)
                     R"("files":[{"name":"files/3-r.pdf.txt","bytes":9,"lines":2},)"
                     R"({"name":"f","bytes":1,"lines":1}]})");
         expect(t, "panels.pdfnote", v->msgs[v->msgs.len-1].label, "Attached: r.pdf, ");
+    }
+
+    // A prompt's folded notes (files, sessions, a skill) come after it,
+    // and it still begins its turn, so it can be rewound to (#98)
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","via":"prompt","skill":"pdf",)"
+                    R"("args":"x","text":"<skill name=\"pdf\">\nRead it.\n</skill>\n\nx",)"
+                    R"("files":[{"name":"files/1-a.txt","bytes":1,"lines":1}],)"
+                    R"("sessions":[{"sid":"t","title":"T"}]})");
+        apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+        expect(t, "panels.notesturn", concat(&a, istr(&a, v->msgs.len),
+                                             istr(&a, v->msgs[0].startsturn)), "41");
+        apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"turn.end","turn":1,"why":"done"})");
+        apply(v, a, R"({"sid":"s","seq":4,"ts":0,"ev":"user","via":"prompt","skill":"pdf","text":"y"})");
+        apply(v, a, R"({"sid":"s","seq":5,"ts":0,"ev":"turn","n":2})");
+        expect(t, "panels.skillturn", istr(&a, v->msgs[v->msgs.len-2].startsturn), "2");
     }
 
     // Instruction files, each once as last told; a task's report as
@@ -1480,7 +1818,8 @@ static Str thinkshow(Arena *a, View *v)
         if (m->role != VIEW_THINK) {
             continue;
         }
-        print(&b, msghidden(v, m) ? Str("h") : m->collapsed ? Str("f") : Str("o"));
+        print(&b, msghidden(v, m) ? Str("h") : m->collapsed && m->peek ? Str("t") :
+                  m->collapsed ? Str("f") : Str("o"));
         if (m->chosen) putbyte(&b, '*');
         if (m->prov)   putbyte(&b, '~');
         putbyte(&b, ' ');
@@ -1691,6 +2030,38 @@ static void test_viewwork(Test *t)
            "12000/3000/5000/400/22000/20000/0/3010/405/2300/3 A0 A30000 A4000");
 }
 
+// An agent message's time: its last delta while it streams, through a
+// call's arguments streaming after it, then its record's on commit.
+static void test_viewmsgtime(Test *t)
+{
+    Arena a = t->perm;
+    View *v = testview(&a);
+    apply(v, a, R"({"sid":"s","seq":1,"ts":0,"ev":"user","text":"hi"})");
+    apply(v, a, R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})");
+    apply(v, a, R"({"sid":"s","seq":3,"ts":0,"ev":"attempt","turn":1,"n":1})");
+    apply(v, a, R"({"sid":"s","ts":5000,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Let me"})");
+    apply(v, a, R"({"sid":"s","ts":5200,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":" look."})");
+    apply(v, a, R"({"sid":"s","ts":5300,"ev":"delta","turn":1,"attempt":1,"kind":"args",)"
+                R"("block":1,"id":"c1","name":"read","text":"{"})");
+    apply(v, a, R"({"sid":"s","ts":8000,"ev":"delta","turn":1,"attempt":1,"kind":"args",)"
+                R"("block":1,"text":"}"})");
+    auto when = [&](Str name, i64 want) {
+        i64 got = -1;
+        for (iz i = 0; i < v->msgs.len; i++) {
+            got = v->msgs[i].role==VIEW_ASSISTANT ? v->msgs[i].ts : got;
+        }
+        Buf gb(&a, 32);
+        Buf wb(&a, 32);
+        print(&gb, got);
+        print(&wb, want);
+        expect(t, name, finish(&gb), finish(&wb));
+    };
+    when("msgtime.streamed", 5200);
+    apply(v, a, R"({"sid":"s","seq":4,"ts":9000,"ev":"assistant","turn":1,"attempt":1,)"
+                R"("blocks":[{"t":"text","text":"Let me look."},{"t":"call","id":"c1","name":"read","args":"{}"}]})");
+    when("msgtime.committed", 9000);
+}
+
 static void test_viewthinking(Test *t)
 {
     Arena perm = t->perm;
@@ -1704,13 +2075,16 @@ static void test_viewthinking(Test *t)
                  R"("blocks":[{"t":"think","text":"Hm, café ok"},{"t":"text","text":"Hi"}]})";
 
     // Each setting, streamed then committed: folded from the first delta
-    // (fold), open throughout (open), or hidden (hide); counted in code
-    // points, and timed from the first delta to the last
+    // (fold), open throughout (open), hidden (hide), or folded once the
+    // answer began (tail); counted in code points, and timed from the
+    // first delta to the last
     Str want[][2] = {
         {"f~ 11/3 3;", "f 11/3 3;"},
         {"o~ 11/3 3;", "o 11/3 3;"},
         {"h~ 11/3 3;", "h 11/3 3;"},
+        {"f~ 11/3 3;", "f 11/3 3;"},
     };
+    static_assert(countof(want) == THINK_COUNT);
     for (i32 mode = 0; mode < THINK_COUNT; mode++) {
         Arena a = perm;
         View *v = testview(&a);
@@ -1778,6 +2152,115 @@ static void test_viewthinking(Test *t)
         expect(t, "thinking.twocommitted", thinkshow(&a, v), "f 3/1 0;o* 4/1 0;");
     }
 
+    // Tail: reasoning shows its tail while it is the stream, as tall as
+    // its text up to the window, and folds a moment after the answer
+    // begins, as tall as it was meanwhile, through its commit. The
+    // session's toggle opens it and gives it back. Ctrl+click (viewpeek)
+    // tails one that streams, or folds its tail, under any setting, and
+    // leaves one that doesn't alone.
+    {
+        Arena   a  = perm;
+        View   *v  = testview(&a);
+        Measure ms = fixedmeasure();
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        apply(v, a, user);
+        apply(v, a, turn);
+        apply(v, a, att);
+        apply(v, a, d1);
+        expect(t, "tail.streaming", thinkshow(&a, v), "t~ 8/2 0;");
+        msglayout(v, 1, &ms, 400, 1);
+        f32 one = v->msgs[1].h;
+        expect(t, "tail.short", istr(&a, one>0 && one<30), "1");
+        apply(v, a, R"({"sid":"s","ts":2000,"ev":"delta","turn":1,"attempt":1,"kind":"think",)"
+                    R"("text":"\n1\n2\n3\n4\n5\n6\n7\n8"})");
+        msglayout(v, 1, &ms, 400, 1);
+        expect(t, "tail.window", istr(&a, (i64)v->msgs[1].h), "30");
+        expect(t, "tail.whole", istr(&a, v->msgs[1].layout.h > 30), "1");
+        viewshowthink(v, 1);
+        expect(t, "tail.toggle", thinkshow(&a, v), "o~ 24/10 1;");
+        viewshowthink(v, 0);
+        expect(t, "tail.back", thinkshow(&a, v), "t~ 24/10 1;");
+        apply(v, a, d3);
+        expect(t, "tail.answer", thinkshow(&a, v), "t~ 24/10 1;");
+        msglayout(v, 1, &ms, 400, 1);
+        expect(t, "tail.waits", istr(&a, (i64)v->msgs[1].h), "30");
+        expect(t, "tail.notlive", istr(&a, viewpeek(v, 1)), "0");
+        expect(t, "tail.next", istr(&a, viewsettle(v, 5999)), "6000");
+        expect(t, "tail.waiting", thinkshow(&a, v), "t~ 24/10 1;");
+        apply(v, a, done);
+        expect(t, "tail.committed", thinkshow(&a, v), "t 11/3 1;");
+        expect(t, "tail.settled", istr(&a, viewsettle(v, 6000)), "0");
+        expect(t, "tail.folded", thinkshow(&a, v), "f 11/3 1;");
+        msglayout(v, 1, &ms, 400, 1);
+        expect(t, "tail.gone", istr(&a, (i64)v->msgs[1].h), "0");
+    }
+
+    // A tail's waiting fold: a setting folds it at once, as does a record
+    // with no time, and a click opens it
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        Str rs[] = {user, turn, att, d1, d2};
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, d3);
+        expect(t, "tailhold.waits", thinkshow(&a, v), "t~ 11/3 3;");
+        viewthink(v, THINK_FOLD);
+        expect(t, "tailhold.setting", thinkshow(&a, v), "f~ 11/3 3;");
+        viewsettle(v, 6000);
+        expect(t, "tailhold.none", thinkshow(&a, v), "f~ 11/3 3;");
+
+        a = perm;
+        v = testview(&a);
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, R"({"sid":"s","ts":0,"ev":"delta","turn":1,"attempt":1,"kind":"text","text":"Hi"})");
+        expect(t, "tailhold.notime", thinkshow(&a, v), "f~ 11/3 3;");
+
+        a = perm;
+        v = testview(&a);
+        viewthink(v, THINK_TAIL);
+        viewpeekh(v, 30);
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, d3);
+        togglemsg(v, 1);
+        expect(t, "tailhold.click", thinkshow(&a, v), "o*~ 11/3 3;");
+        viewsettle(v, 6000);
+        expect(t, "tailhold.clicked", thinkshow(&a, v), "o*~ 11/3 3;");
+    }
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        apply(v, a, user);
+        apply(v, a, turn);
+        apply(v, a, att);
+        apply(v, a, d1);
+        expect(t, "peek.fold", thinkshow(&a, v), "f~ 8/2 0;");
+        viewpeek(v, 1);
+        expect(t, "peek.on", thinkshow(&a, v), "t*~ 8/2 0;");
+        viewpeek(v, 1);
+        expect(t, "peek.off", thinkshow(&a, v), "f*~ 8/2 0;");
+        togglemsg(v, 1);
+        viewpeek(v, 1);
+        expect(t, "peek.fromopen", thinkshow(&a, v), "t*~ 8/2 0;");
+        togglemsg(v, 1);
+        expect(t, "peek.opened", thinkshow(&a, v), "o*~ 8/2 0;");
+        viewpeek(v, 1);
+        viewthink(v, THINK_OPEN);
+        expect(t, "peek.kept", thinkshow(&a, v), "t*~ 8/2 0;");
+        apply(v, a, d2);
+        apply(v, a, d3);
+        expect(t, "peek.ended", thinkshow(&a, v), "f*~ 11/3 3;");
+        apply(v, a, done);
+        expect(t, "peek.committed", thinkshow(&a, v), "f* 11/3 3;");
+    }
+
     // Hidden, reasoning takes no space and is never the message at a
     // height, even last; folded, it takes its header's. Copying across
     // it still takes its text.
@@ -1806,8 +2289,8 @@ static void test_viewthinking(Test *t)
     }
 }
 
-// Tool rows and reasoning as each message has it: f folded or o open, h
-// hidden, then * if the user chose.
+// Tool rows and reasoning as each message has it: f folded, t folded
+// with its tail showing, or o open, h hidden, then * if the user chose.
 static Str foldshow(Arena *a, View *v)
 {
     Buf b(a, 128);
@@ -1816,7 +2299,8 @@ static Str foldshow(Arena *a, View *v)
         if (m->role!=VIEW_TOOL && m->role!=VIEW_THINK) {
             continue;
         }
-        print(&b, msghidden(v, m) ? Str("h") : m->collapsed ? Str("f") : Str("o"));
+        print(&b, msghidden(v, m) ? Str("h") : m->collapsed && m->peek ? Str("t") :
+                  m->collapsed ? Str("f") : Str("o"));
         if (m->chosen) putbyte(&b, '*');
         putbyte(&b, ';');
     }
@@ -1867,7 +2351,8 @@ static void test_viewtranscript(Test *t)
     // the failure; fold and open apply to every row; a row the user
     // opened or closed keeps it through its end and every mode
     {
-        Str want[] = {"f;f;f;o;", "f;f;f;f;", "f;o;o;o;"};
+        Str want[] = {"f;f;f;o;", "f;f;f;f;", "f;o;o;o;", "f;f;f;o;"};
+        static_assert(countof(want) == TOOLS_COUNT);
         for (i32 mode = 0; mode < TOOLS_COUNT; mode++) {
             Arena a = perm;
             View *v = testview(&a);
@@ -1906,6 +2391,124 @@ static void test_viewtranscript(Test *t)
         expect(t, "toggle.off", foldshow(&a, v), "h;f*;f*;f*;");
     }
 
+    // tools = tail: a command's row shows its tail while it runs, called
+    // or started, then folds as auto would (long output) or opens (a
+    // failure). The session's toggles take it over while on. Under auto,
+    // Ctrl+click tails a running one, which folds once it ends.
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        viewtools(v, TOOLS_TAIL);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        expect(t, "tail.running", foldshow(&a, v), "f;f;t;t;");
+        viewshowtools(v, 1);
+        expect(t, "tail.showtools", foldshow(&a, v), "f;o;o;o;");
+        viewshowtools(v, 0);
+        viewfoldshell(v, 1);
+        expect(t, "tail.foldshell", foldshow(&a, v), "f;f;f;f;");
+        viewfoldshell(v, 0);
+        expect(t, "tail.back", foldshow(&a, v), "f;f;t;t;");
+        apply(v, a, end2);
+        apply(v, a, end3);
+        expect(t, "tail.ended", foldshow(&a, v), "f;f;f;o;");
+
+        a = perm;
+        v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        expect(t, "peek.notcmd", istr(&a, viewpeek(v, 2)), "0");
+        viewpeek(v, 3);
+        expect(t, "peek.running", foldshow(&a, v), "f;f;t*;o;");
+        apply(v, a, end2);
+        expect(t, "peek.endedtool", foldshow(&a, v), "f;f;f*;o;");
+    }
+
+    // A fold the view makes by itself as a call ends waits a moment, the
+    // row as tall as it was drawn: a long output under auto, a job's
+    // start, a tail's end. A click opens one at once and a toggle folds
+    // one at once. A moment further off than a whole wait, another
+    // computer's clock, is cut to a wait from now.
+    {
+        Str end2t = R"({"sid":"s","seq":8,"ts":2000,"ev":"tool.end","call":"c2","status":"ok","text":)"
+                    R"("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25\n26\n"})";
+        Str job3  = R"({"sid":"s","seq":9,"ts":2500,"ev":"tool.end","call":"c3","status":"ok",)"
+                    R"("job":1,"text":"Moved to the background as job 1."})";
+        Str ahead = R"({"sid":"s","seq":8,"ts":100000,"ev":"tool.end","call":"c2","status":"ok","text":)"
+                    R"("1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n21\n22\n23\n24\n25\n26\n"})";
+        Arena a = perm;
+        View *v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);  // as drawn, each as tall as it is
+        f32 h0 = v->msgs[3].h;
+        apply(v, a, end2t);
+        expect(t, "hold.long", foldshow(&a, v), "f;f;t;o;");
+        viewtops(v, 400, 10, 10);
+        expect(t, "hold.height", istr(&a, v->msgs[3].h==h0 && h0>0), "1");
+        apply(v, a, job3);
+        expect(t, "hold.job", foldshow(&a, v), "f;f;t;t;");
+        expect(t, "hold.next", istr(&a, viewsettle(v, 2999)), "3000");
+        expect(t, "hold.waiting", foldshow(&a, v), "f;f;t;t;");
+        expect(t, "hold.then", istr(&a, viewsettle(v, 3000)), "3500");
+        expect(t, "hold.first", foldshow(&a, v), "f;f;f;t;");
+        expect(t, "hold.last", istr(&a, viewsettle(v, 3500)), "0");
+        expect(t, "hold.done", foldshow(&a, v), "f;f;f;f;");
+        viewtops(v, 400, 10, 10);
+        expect(t, "hold.gone", istr(&a, (i64)v->msgs[3].h), "0");
+
+        a = perm;
+        v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, end2t);
+        apply(v, a, job3);
+        togglemsg(v, 3);
+        expect(t, "hold.click", foldshow(&a, v), "f;f;o*;t;");
+        viewfoldshell(v, 1);
+        expect(t, "hold.toggle", foldshow(&a, v), "f;f;o*;f;");
+        viewsettle(v, 4000);
+        expect(t, "hold.cancelled", foldshow(&a, v), "f;f;o*;f;");
+        viewfoldshell(v, 0);
+        expect(t, "hold.toggleoff", foldshow(&a, v), "f;f;o*;f;");
+
+        a = perm;
+        v = testview(&a);
+        viewtools(v, TOOLS_TAIL);
+        viewpeekh(v, 30);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, end2t);
+        expect(t, "hold.tail", istr(&a, v->msgs[3].holdto), "3000");
+        viewsettle(v, 3000);
+        expect(t, "hold.tailended", foldshow(&a, v), "f;f;f;t;");
+
+        a = perm;
+        v = testview(&a);
+        for (iz i = 0; i < countof(recs); i++) apply(v, a, recs[i]);
+        viewtops(v, 400, 10, 10);
+        apply(v, a, ahead);
+        expect(t, "hold.ahead", istr(&a, viewsettle(v, 2000)), "3000");
+    }
+
+    // The Shell output toggle folds grep's rows too, short ones as well,
+    // and leaves other tools' rows as they were
+    {
+        Str rs[] = {
+            R"({"sid":"s","seq":1,"ts":0,"ev":"tool.start","call":"g","name":"grep","args":"{}"})",
+            R"({"sid":"s","seq":2,"ts":0,"ev":"tool.end","call":"g","status":"ok","text":"a.c:1:x"})",
+            R"({"sid":"s","seq":3,"ts":0,"ev":"tool.start","call":"h","name":"shell","args":"{}"})",
+            R"({"sid":"s","seq":4,"ts":0,"ev":"tool.end","call":"h","status":"ok","text":"ok"})",
+            R"({"sid":"s","seq":5,"ts":0,"ev":"tool.start","call":"l","name":"glob","args":"{}"})",
+            R"({"sid":"s","seq":6,"ts":0,"ev":"tool.end","call":"l","status":"ok","text":"a.c"})",
+        };
+        Arena a = perm;
+        View *v = testview(&a);
+        for (iz i = 0; i < countof(rs); i++) apply(v, a, rs[i]);
+        expect(t, "foldshell.off", foldshow(&a, v), "o;o;o;");
+        viewfoldshell(v, 1);
+        expect(t, "foldshell.on", foldshow(&a, v), "f;f;o;");
+        viewfoldshell(v, 0);
+        expect(t, "foldshell.back", foldshow(&a, v), "o;o;o;");
+    }
+
     // A skill's instructions fold in every mode and with the toggle on,
     // but a failure to load one shows, and the user may open it
     {
@@ -1921,7 +2524,8 @@ static void test_viewtranscript(Test *t)
             R"({"sid":"s","seq":7,"ts":0,"ev":"tool.start","call":"c2","name":"skill","args":"{}"})",
             R"({"sid":"s","seq":8,"ts":0,"ev":"tool.end","call":"c2","status":"error","text":"no skill b"})",
         };
-        Str want[] = {"f;o;", "f;f;", "f;o;"};
+        Str want[] = {"f;o;", "f;f;", "f;o;", "f;o;"};
+        static_assert(countof(want) == TOOLS_COUNT);
         for (i32 mode = 0; mode < TOOLS_COUNT; mode++) {
             Arena a = perm;
             View *v = testview(&a);
@@ -1994,6 +2598,41 @@ static void test_viewtranscript(Test *t)
         expect(t, "find.empty", istr(&a, s->hits.len), "0");
     }
 
+    // Hits by message and offset: the first at or after an offset, or
+    // holding it, else the next message's; a message's hits as marked,
+    // and which is current, if one of them
+    {
+        Arena   a      = perm;
+        FindHit mem[]  = {{0, 2, 3}, {0, 10, 1}, {2, 0, 4}, {2, 8, 2}, {5, 1, 1}};
+        Slice<FindHit> hits = {mem, countof(mem), countof(mem)};
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 0, 0)), "0");
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 0, 4)), "0");  // inside
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 0, 5)), "1");
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 0, 11)), "2");
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 1, 0)), "2");
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 2, 9)), "3");
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 5, 2)), "5");  // past
+        expect(t, "find.hitfrom", istr(&a, hitfrom(hits, 9, 0)), "5");
+        expect(t, "find.hitfrom", istr(&a, hitfrom({}, 0, 0)), "0");
+
+        auto marks = [&](iz cur, i32 msg) {
+            Marks mk = hitmarks(hits, cur, msg);
+            Buf   b(&a, 64);
+            print(&b, (i64)(mk.h - hits.data));
+            putbyte(&b, '+');
+            print(&b, (i64)mk.n);
+            putbyte(&b, '@');
+            print(&b, (i64)mk.cur);
+            return finish(&b);
+        };
+        expect(t, "find.hitmarks", marks(3, 2), "2+2@1");
+        expect(t, "find.hitmarks", marks(0, 2), "2+2@-1");
+        expect(t, "find.hitmarks", marks(1, 0), "0+2@1");
+        expect(t, "find.hitmarks", marks(-1, 5), "4+1@-1");
+        expect(t, "find.hitmarks", marks(4, 1), "2+0@-1");  // none
+        expect(t, "find.hitmarks", marks(4, 7), "5+0@-1");
+    }
+
     // Find: in what messages show, as copied text has it, whatever the
     // markdown, case and spacing; hits are the source they cover
     {
@@ -2023,6 +2662,24 @@ static void test_viewtranscript(Test *t)
         expect(t, "view.findspace", hits("line a line b"), "1:Line A\nline  B;");
         expect(t, "view.findmarkup", hits("**"), "");
         expect(t, "view.findmany", hits("O"), "0:o;0:o;0:o;0:o;0:o;0:o;");
+        expect(t, "find.unfull", istr(&a, s->full), "0");
+
+        // Capped: hitmax kept, then full, done; searched again, it is
+        // not, nor once a message it searched changes
+        s->hitmax = 4;
+        expect(t, "find.capped", hits("o"), "0:o;0:o;0:o;0:o;");
+        expect(t, "find.full", istr(&a, s->full), "1");
+        expect(t, "find.fulldone", istr(&a, searchstep(s, a, 1)), "1");
+        expect(t, "find.capfew", hits("line"), "1:Line;1:line;");
+        expect(t, "find.capfewfull", istr(&a, s->full), "0");
+        hits("o");
+        v->msgs[0].ver++;
+        searchstep(s, a, 0);
+        expect(t, "find.cutunfull", istr(&a, s->full), "0");
+        expect(t, "find.cutkept", istr(&a, s->hits.len), "0");
+        searchstep(s, a, 1<<20);
+        expect(t, "find.refull", istr(&a, s->full), "1");
+        s->hitmax = 0;
     }
 
     // The context gauge: usage, then the engine's own numbers
@@ -2113,5 +2770,205 @@ static void test_viewtranscript(Test *t)
         Anchor h = viewanchor(v, &m, 250, 1, head, v->msgs[2].top + 5);
         expect(t, "anchor.header", istr(&a, h.msg*1000 + h.off*100 + (i32)h.dy), "1905");
         expect(t, "anchor.headery", istr(&a, (i64)(anchory(v, h, &m, 250, 1, head) - v->msgs[2].top)), "5");
+    }
+}
+
+// A lines view, a file's: chunks sliced from one text, sharing its tokens
+static void test_viewlines(Test *t)
+{
+    Arena perm = t->perm;
+
+    // Copy is the selection's source bytes: blank lines kept, chunks
+    // joined with nothing between
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        v->body = "a\n\n\nb\n\n\nc\nd";
+        i32 m0 = addlines(v, takehead(v->body, 6), 1);
+        i32 m1 = addlines(v, cuthead(v->body, 6), 5);
+        expect(t, "view.lines.add", istr(&a, m0*10 + m1), "1");
+        expect(t, "view.lines.shared",
+               istr(&a, v->msgs[1].text.data == v->body.data+6), "1");
+        expect(t, "view.lines.line0", istr(&a, v->msgs[1].line0), "5");
+        selset(v, 0, 0, 0, 5);
+        expect(t, "view.copylines.blanks", copysel(v, &a, COPY_TEXT), "a\n\n\nb");
+        selset(v, 0, 2, 0, 5);
+        expect(t, "view.copylines.fromblank", copysel(v, &a, COPY_TEXT), "\n\nb");
+        selset(v, 0, 4, 1, 3);
+        expect(t, "view.copylines.chunks", copysel(v, &a, COPY_TEXT), "b\n\n\nc");
+        selset(v, 1, 3, 0, 1);
+        expect(t, "view.copylines.rev", copysel(v, &a, COPY_MARKDOWN), "\n\n\nb\n\n\nc");
+        selset(v, 0, 0, 1, 5);
+        expect(t, "view.copylines.all", copysel(v, &a, COPY_TEXT), v->body);
+
+        Doc *d = msgdoc(v, m1);
+        expect(t, "view.lines.doc", docshow(&a, d), "S:\nS:\nS: c:c\nS: c:d\n");
+    }
+
+    // A chunk's Doc takes its slice of the view's tokens
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        v->body = "/* a\nb */ x\n";
+        v->toks = hlsource(&a, "c", v->body);
+        addlines(v, takehead(v->body, 5), 1);
+        addlines(v, cuthead(v->body, 5), 2);
+        expect(t, "view.lines.toks", docshow(&a, msgdoc(v, 1)), "S: c/c:b */|c: x\n");
+    }
+
+    // Heights: a row a line, a final '\n' ending the last line, more for
+    // lines longer than a row; exact when nothing wraps
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        v->body = "a\n\n\nb\n" "0123456789abcdefghijklmnopqrstu\n\n" "";
+        addlines(v, takehead(v->body, 6), 1);
+        addlines(v, cuthead(v->body, 6), 5);
+        addlines(v, cuthead(v->body, v->body.len), 7);
+        Buf b(&a, 64);
+        for (i32 i = 0; i < 3; i++) {
+            print(&b, (i64)estimate(&v->msgs[i], 100, 10, 14, 0));
+            putbyte(&b, ' ');
+            print(&b, (i64)estimate(&v->msgs[i], 10000, 10, 14, 0));
+            putbyte(&b, ' ');
+        }
+        expect(t, "view.estimate.lines", finish(&b), "56 56 70 28 14 14 ");
+    }
+
+    // Columns as layout counts them: tabs to stops of 4, a code point
+    // each, trailing spaces never wrapping
+    {
+        Arena a = perm;
+        View *v = testview(&a);
+        v->body = "\t\t\tabc\n"
+                  "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\n"
+                  "x                         \n";
+        addlines(v, v->body, 1);
+        Buf b(&a, 64);
+        print(&b, (i64)estimate(&v->msgs[0], 100, 10, 14, 0));
+        putbyte(&b, ' ');
+        print(&b, (i64)estimate(&v->msgs[0], 10000, 10, 14, 0));
+        expect(t, "view.estimate.columns", finish(&b), "56 42");
+    }
+}
+// The view's spend, as "usd/unpriced/priced copyusd/copyunpriced in/out"
+// then each subagent's "sid:usd:unpriced", with "r" if reported and "c"
+// if copied.
+static Str costshow(Arena *a, View *v)
+{
+    ViewWork *w = &v->work;
+    Buf b(a, 256);
+    print(&b, w->usd);  putbyte(&b, '/');
+    print(&b, w->unpriced);  putbyte(&b, '/');
+    print(&b, w->priced);  putbyte(&b, ' ');
+    print(&b, w->copyusd);  putbyte(&b, '/');
+    print(&b, w->copyunpriced);  putbyte(&b, ' ');
+    print(&b, w->in);  putbyte(&b, '/');
+    print(&b, w->out);
+    for (iz i = 0; i < v->kids.len; i++) {
+        ViewKid *k = &v->kids[i];
+        putbyte(&b, ' ');
+        print(&b, k->sid);  putbyte(&b, ':');
+        print(&b, k->usd);  putbyte(&b, ':');
+        print(&b, k->unpriced);
+        print(&b, k->reported ? Str("r") : Str{});
+        print(&b, k->copied ? Str("c") : Str{});
+    }
+    return finish(&b);
+}
+
+static void test_viewcost(Test *t)
+{
+    Arena perm = t->perm;
+
+    // A fork of a fork: the copy runs to the title marking its own
+    // original, past the earlier copy's marker. Then every record with
+    // usage counts, and each subagent's last report.
+    {
+        Str recs[] = {
+            R"({"sid":"s","seq":1,"ts":0,"ev":"session","forked_from":"A","fork_turn":1})",
+            R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})",
+            R"({"sid":"s","seq":3,"ts":0,"ev":"assistant","turn":1,"attempt":1,)"
+            R"("blocks":[{"t":"call","id":"c0","name":"task","args":"{}"}],)"
+            R"("usage":{"in":10,"out":1,"cached":0,"microusd":100}})",
+            R"({"sid":"s","seq":4,"ts":0,"ev":"tool.end","call":"c0","status":"ok","text":"x",)"
+            R"("child":"k0","child_microusd":50,"child_unpriced":0})",
+            R"({"sid":"s","seq":5,"ts":0,"ev":"title","text":"T","by":"auto","copy_of":"Z"})",
+            R"({"sid":"s","seq":6,"ts":0,"ev":"usage","purpose":"title",)"
+            R"("usage":{"in":1,"out":1,"cached":0,"microusd":7}})",
+            R"({"sid":"s","seq":7,"ts":0,"ev":"title","text":"T fork","by":"auto","copy_of":"A"})",
+            R"({"sid":"s","seq":8,"ts":0,"ev":"turn","n":2})",
+            R"({"sid":"s","seq":9,"ts":0,"ev":"retry","turn":2,"attempt":1,)"
+            R"("usage":{"in":100,"out":0,"cached":0,"microusd":30}})",
+            R"({"sid":"s","seq":10,"ts":0,"ev":"assistant","turn":2,"attempt":2,)"
+            R"("blocks":[{"t":"call","id":"c1","name":"task","args":"{}"}],"finish":"interrupted",)"
+            R"("usage":{"in":1000,"out":50,"cached":0,"microusd":1000},"ms":10,"first_ms":5})",
+            R"({"sid":"s","seq":11,"ts":0,"ev":"usage","purpose":"compact",)"
+            R"("usage":{"in":200,"out":20,"cached":0,"microusd":20}})",
+            R"({"sid":"s","seq":12,"ts":0,"ev":"usage","purpose":"chat",)"
+            R"("usage":{"in":5,"out":0,"cached":0}})",
+            R"({"sid":"s","seq":13,"ts":0,"ev":"tool.end","call":"c1","status":"ok","text":"x",)"
+            R"("child":"k1","child_microusd":400,"child_unpriced":1})",
+            R"({"sid":"s","seq":14,"ts":0,"ev":"notice","kind":"task","text":"n","child":"k2",)"
+            R"("child_microusd":200,"child_unpriced":0})",
+            R"({"sid":"s","seq":15,"ts":0,"ev":"notice","kind":"task","text":"n","child":"k2",)"
+            R"("child_microusd":250,"child_unpriced":0})",
+            R"({"sid":"s","seq":16,"ts":0,"ev":"title","text":"Named","by":"model",)"
+            R"("usage":{"in":3,"out":2,"cached":0,"microusd":5}})",
+            R"({"sid":"s","seq":17,"ts":0,"ev":"tool.end","call":"c9","status":"ok","text":"x",)"
+            R"("usage":{"in":4000,"out":30,"cached":0,"microusd":10050}})",
+            // A report from before costs: its subagent, but no spend
+            R"({"sid":"s","seq":18,"ts":0,"ev":"notice","kind":"task","text":"n","child":"k3"})",
+            // A subagent's report to its parent elsewhere is not a request
+            R"({"sid":"s","seq":19,"ts":0,"ev":"task.report","status":"ok","text":"r",)"
+            R"("usage":{"in":9,"out":9,"cached":0,"microusd":9}})",
+        };
+        Arena a = perm;
+        View *v = testview(&a);
+        for (Str r : recs) {
+            apply(v, a, r);
+        }
+        expect(t, "cost fork", costshow(&a, v),
+               "11105/1/5 107/0 5319/104 k0:50:0rc k1:400:1r k2:250:0r k3:0:0");
+        // An interrupted response's output is a guess: no rate from it
+        expect(t, "cost rate", istr(&a, v->work.genout), "0");
+    }
+
+    // A copy from before copy_of: its turns, to fork_turn, are the copy's
+    {
+        Str recs[] = {
+            R"({"sid":"s","seq":1,"ts":0,"ev":"session","forked_from":"A","fork_turn":1})",
+            R"({"sid":"s","seq":2,"ts":0,"ev":"turn","n":1})",
+            R"({"sid":"s","seq":3,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[],)"
+            R"("usage":{"in":1,"out":1,"cached":0,"microusd":5}})",
+            R"({"sid":"s","seq":4,"ts":0,"ev":"title","text":"T fork","by":"auto"})",
+            R"({"sid":"s","seq":5,"ts":0,"ev":"turn","n":2})",
+            R"({"sid":"s","seq":6,"ts":0,"ev":"assistant","turn":2,"attempt":1,"blocks":[],)"
+            R"("usage":{"in":1,"out":1,"cached":0,"microusd":9}})",
+        };
+        Arena a = perm;
+        View *v = testview(&a);
+        for (Str r : recs) {
+            apply(v, a, r);
+        }
+        expect(t, "cost old fork", costshow(&a, v), "9/0/1 5/0 2/2");
+    }
+
+    // A fork into another folder is all its own; so is a session that
+    // was never copied, whose records before costs are unpriced
+    {
+        Str recs[] = {
+            R"({"sid":"s","seq":1,"ts":0,"ev":"session","forked_from":"A","fork_turn":1,"moved_from":"/w"})",
+            R"({"sid":"s","seq":2,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[],)"
+            R"("usage":{"in":1,"out":1,"cached":0,"microusd":5}})",
+            R"({"sid":"s","seq":3,"ts":0,"ev":"assistant","turn":1,"attempt":1,"blocks":[],)"
+            R"("usage":{"in":1,"out":1,"cached":0}})",
+        };
+        Arena a = perm;
+        View *v = testview(&a);
+        for (Str r : recs) {
+            apply(v, a, r);
+        }
+        expect(t, "cost moved", costshow(&a, v), "5/1/1 0/0 2/2");
     }
 }

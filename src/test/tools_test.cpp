@@ -29,6 +29,11 @@ static Str argsshow(Arena *a, i32 tool, Str raw)
         print(&b, r.command);
         putbyte(&b, ' ');
         print(&b, r.timeout);
+        if (r.desc.data) {
+            print(&b, " [");
+            print(&b, r.desc);
+            putbyte(&b, ']');
+        }
         break;
     case TOOL_WRITE:
         print(&b, r.path);
@@ -115,6 +120,23 @@ static void test_tools(Test *t)
                                                           "\"background\":true}"), "ls 7200");
         expect(t, "job clamped", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\",\"timeout\":9999,"
                                                           "\"background\":\"yes\"}"), "ls 7200");
+        // A description is a job's name: one line, spaces collapsed,
+        // cut on a UTF-8 boundary, nothing if only space
+        expect(t, "shell desc", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\","
+                                                         "\"description\":\"  Run\\n\\tthe  tests \"}"),
+               "ls -1 [Run the tests]");
+        expect(t, "shell desc blank", argsshow(a, TOOL_SHELL, "{\"command\":\"ls\","
+                                                               "\"description\":\" \\n \"}"), "ls -1");
+        {
+            Buf d(a, 256);
+            print(&d, "{\"command\":\"ls\",\"description\":\"");
+            for (i32 i = 0; i < 39; i++) print(&d, "x");
+            for (i32 i = 0; i < 30; i++) print(&d, "\xc3\xa9");  // é, 2 bytes
+            print(&d, "\"}");
+            Str r = argsshow(a, TOOL_SHELL, finish(&d));
+            // 39 + 2*20 = 79 bytes: the 80th would split an é
+            expect(t, "shell desc cut", istr(a, r.len - 8), "79");
+        }
         expect(t, "grep pattern", argsshow(a, TOOL_GREP, "{\"pattern\":\"\"}"),
                "pattern: must not be empty; ");
         expect(t, "grep no pattern", argsshow(a, TOOL_GREP, "{\"path\":\"x\"}"),
@@ -129,7 +151,13 @@ static void test_tools(Test *t)
                "pattern: must not be empty; ");
         expect(t, "todo missing", argsshow(a, TOOL_TODO, "{}"),
                "todos: give todos, the whole list, or the changes to it: done, start, "
-               "add or remove; ");
+               "add, remove or rename; ");
+        expect(t, "todo bad renames",
+               argsshow(a, TOOL_TODO, "{\"rename\":[{\"from\":\"x\"},{\"from\":\" \",\"to\":\"y\"}]}"),
+               "rename[0]: must be an object with from and to, both text; "
+               "rename[1].from: must name an item by its text; ");
+        expect(t, "todo rename not array", argsshow(a, TOOL_TODO, "{\"rename\":5}"),
+               "rename: must be an array of {from, to} objects; ");
         expect(t, "todo bad names", argsshow(a, TOOL_TODO, "{\"done\":[\"\",3],\"start\":\" \"}"),
                "done[0]: must name an item by its text; done[1]: must name an item by "
                "its text; start: must name an item by its text; ");
@@ -171,6 +199,32 @@ static void test_tools(Test *t)
         expect(t, "not an object", argsshow(a, TOOL_WRITE, "[1]"),
                "the arguments are not a valid JSON object; ");
 
+        // read under other tools' names (#117): stand-ins when offset
+        // or limit is absent, others ignored, and a note says which
+        expect(t, "read start_line", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"start_line\":1200,\"lines\":50}"), "p 1200 50");
+        expect(t, "read end_line", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"start_line\":10,\"end_line\":19}"), "p 10 10");
+        expect(t, "read end_line alone", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"end_line\":5}"), "p 0 5");
+        expect(t, "read end before start", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"line\":9,\"end\":3}"), "p 9 1");
+        expect(t, "read offset wins", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"offset\":7,\"line\":3}"), "p 7 0");
+        expect(t, "read bad alias", argsshow(a, TOOL_READ,
+               "{\"path\":\"p\",\"start\":\"x\"}"), "start: must be an integer; ");
+        {
+            Args n = parseargs(a, TOOL_READ,
+                "{\"path\":\"p\",\"offset\":7,\"line\":3,\"lines\":4,\"why\":1}",
+                EDIT_REPLACE);
+            expect(t, "read note", n.note,
+                   "[read takes path, offset (the line to start from, default 1) "
+                   "and limit (how many lines, default and at most 2000). Taken as "
+                   "offset or limit: lines. Ignored: line, why.]\n");
+            n = parseargs(a, TOOL_READ, "{\"path\":\"p\",\"offset\":7}", EDIT_REPLACE);
+            expect(t, "read no note", istr(a, n.note.len), "0");
+        }
+
         Args bad = parseargs(a, TOOL_READ, "{}", EDIT_REPLACE);
         Str  err = argserror(a, "read", "{}", &bad);
         expect(t, "argserror says how", istr(a, find(err, "Invalid arguments for tool \"read\"")==0 &&
@@ -185,11 +239,11 @@ static void test_tools(Test *t)
                ~((u32)1<<TOOL_READ | (u32)1<<TOOL_GREP | (u32)1<<TOOL_GLOB)));
         expect(t, "tooldeny all but desktop", istr(a, tooldeny("read write edit "
                "shell grep glob todo_write jobs job_output job_kill task skill sessions "
-               "send_message memory web_search web_fetch")),
+               "send_message memory web_search web_fetch read_terminal open_mcp_server")),
                istr(a, TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK));
         expect(t, "tooldeny all", istr(a, tooldeny("read write edit shell grep glob "
                "todo_write jobs job_output job_kill task desktop skill sessions "
-               "send_message memory web_search web_fetch")),
+               "send_message memory web_search web_fetch read_terminal open_mcp_server")),
                istr(a, TOOL_PLANMASK|TOOL_ASKMASK));
         expect(t, "tooldeny none", istr(a, tooldeny("")), istr(a, ((u32)1<<TOOL_COUNT) - 1));
         expect(t, "unknown for the role", unknowntool(a, "write", deny),
@@ -198,6 +252,23 @@ static void test_tools(Test *t)
         expect(t, "no alias outside the role", unknowntool(a, "bash", deny),
                "No tool named \"bash\" is available, so nothing was run. The "
                "tools are: read, grep, glob.");
+
+        // Commands: listed after the built-in tools, suggested for a
+        // namespaced name before an alias (rg is grep's), and a command
+        // of the user's that the session does not offer said to be so
+        Str cmds[] = {"rg", "ctags"};
+        expect(t, "unknown with commands", unknowntool(a, "functions.rg", deny, {cmds, 2, 2}),
+               "No tool named \"functions.rg\" is available, so nothing was run. "
+               "The tools are: read, grep, glob, rg, ctags. Did you mean \"rg\"?");
+        expect(t, "rg is grep's without commands",
+               istr(a, find(unknowntool(a, "functions.rg", deny), "Did you mean \"grep\"?")>0), "1");
+        expect(t, "a command not offered", unknowntool(a, "lint", deny, {cmds, 2, 2}, 1),
+               "No tool named \"lint\" is available, so nothing was run. The "
+               "tools are: read, grep, glob, rg, ctags. [command lint] is not "
+               "among this session's tools.");
+        expect(t, "only commands", unknowntool(a, "x", ~(u32)0, {cmds, 1, 1}),
+               "No tool named \"x\" is available, so nothing was run. The tools "
+               "are: rg.");
 
         // task: description is forgiven, the prompt is not
         Args ta = parseargs(a, TOOL_TASK, "{\"description\":\" Find it \","
@@ -221,6 +292,7 @@ static void test_tools(Test *t)
         expect(t, "task cwd without host", tf.issues.len ? tf.issues[0] : Str{},
                "cwd: only with host or image: here, a subagent works in your working "
                "directory");
+        expect(t, "task cwd here", istr(a, tf.cwdhere*10 + td.cwdhere), "10");
         Args tg = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\",\"host\":\"\"}", EDIT_REPLACE);
         expect(t, "task empty host", istr(a, !tg.host.data && !tg.issues.len), "1");
         // image: not with host; copy and network only with it
@@ -241,6 +313,18 @@ static void test_tools(Test *t)
                             EDIT_REPLACE);
         expect(t, "task network without image", tk.issues.len ? tk.issues[0] : Str{},
                "network: only with image");
+        // worktree: here only
+        Args tw = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\",\"worktree\":true}",
+                            EDIT_REPLACE);
+        expect(t, "task worktree", istr(a, tw.worktree*10 + tw.issues.len), "10");
+        Args tx = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\",\"worktree\":true,"
+                            "\"host\":\"deb\"}", EDIT_REPLACE);
+        expect(t, "task worktree and host", tx.issues.len ? tx.issues[0] : Str{},
+               "worktree: not with host or image: a worktree is for a subagent here");
+        Args ty = parseargs(a, TOOL_TASK, "{\"prompt\":\"p\",\"worktree\":true,"
+                            "\"image\":\"debian:12\"}", EDIT_REPLACE);
+        expect(t, "task worktree and image", ty.issues.len ? ty.issues[0] : Str{},
+               "worktree: not with host or image: a worktree is for a subagent here");
 
         // send_message: a target and some text, at most 16 KiB of it
         Args ma = parseargs(a, TOOL_MESSAGE, "{\"to\":\" k1 \",\"text\":\"hi\"}", EDIT_REPLACE);
@@ -402,6 +486,12 @@ static void test_tools(Test *t)
         o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
         expect(t, "read window", o.text,
                "     2\tsecond\n[Showing lines 2-2 of 3. To read more, call read with offset=3.]\n");
+        r.note = "[note]\n";
+        o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
+        expect(t, "read with note", o.text,
+               "     2\tsecond\n[Showing lines 2-2 of 3. To read more, call read with "
+               "offset=3.]\n[note]\n");
+        r.note   = {};
         r.offset = 9;
         o = toolread(os, a, "/w", "/w/r.txt", &r, 0);
         expect(t, "read past the end", o.text, "The file has only 3 lines, so offset 9 is past its end.");
@@ -613,6 +703,22 @@ static void test_tools(Test *t)
                                                   startswith(plan.text, "The patch was not applied, "
                                                   "and no file was changed: *** Delete File: File "
                                                   "not found: none.c")), "1");
+        // One file under two spellings that differ in case: on macOS,
+        // where a volume ignores case, the same file, and refused
+        os_write(os, *a, "/w/Foo.c", "a\n");
+        Args pd = parseargs(a, TOOL_EDIT, "{\"patch\":\"*** Begin Patch\\n*** Update File: Foo.c\\n"
+                            "@@\\n-a\\n+b\\n*** Update File: foo.c\\n@@\\n-a\\n+c\\n"
+                            "*** End Patch\"}", EDIT_PATCH);
+        pd.patch.files[0].file = "/w/Foo.c";
+        pd.patch.files[1].file = "/w/foo.c";
+        plan = planpatch(os, a, "/w", &pd.patch);
+#ifdef __APPLE__
+        Str folded = "1";
+#else
+        Str folded = "0";
+#endif
+        expect(t, "patch case twice", istr(a, !plan.ok && find(plan.text, "appears twice")>=0),
+               folded);
         Args pb = parseargs(a, TOOL_EDIT, "{\"input\":\"*** Begin Patch\\n*** End Patch\"}", EDIT_PATCH);
         expect(t, "patch bad args", pb.issues.len ? pb.issues[0] : Str{},
                "patch: not a valid patch: it changes no files");
@@ -654,6 +760,14 @@ static void test_tools(Test *t)
             key    |= equalfold(cut(wenv[i], '=').head, "my_key");
         }
         expect(t, "env windows", istr(a, !gitdir && drive && utf8 && !key), "1");
+
+        // An entry with no '=' is no variable, PATH's or another's
+        {
+            Str bare[] = {"PATH", "HOME", "PATH=/usr/bin"};
+            Slice<Str> e = {bare, countof(bare), countof(bare)};
+            expect(t, "env bare path", envpath(e, 0), "/usr/bin");
+            expect(t, "env bare get", istr(a, envget(e, "HOME", 0).data==0), "1");
+        }
 
         // A window the desktop started: the login shell's environment
         expect(t, "login wanted", istr(a, loginwanted("/usr/bin:/bin:/usr/sbin:/sbin")), "1");
@@ -719,7 +833,7 @@ static void test_tools(Test *t)
         struct { Str path; i32 flavor; Str has; Str hasnt; } sh[] = {
             {"/bin/sh",                        FLAVOR_NONE,    "/bin/sh -c (a POSIX shell). Each", "busybox"},
             {"/usr/bin/zsh",                   FLAVOR_NONE,    "/usr/bin/zsh -c. Each", "POSIX shell"},
-            {"C:\\w64devkit\\bin\\sh.exe",     FLAVOR_BUSYBOX, "It is not bash", "cygpath"},
+            {"C:\\w64devkit\\bin\\sh.exe",     FLAVOR_BUSYBOX, "sh.exe -c, w64devkit's shell, with the usual Unix tools. Write POSIX sh", "not bash"},
             {"C:\\w64devkit\\bin\\sh.exe",     FLAVOR_BUSYBOX, "/c/x and /cygdrive/c/x do not exist", "(a POSIX"},
             {"C:\\msys64\\usr\\bin\\bash.exe", FLAVOR_MSYS,    "an MSYS2 shell", "do not exist"},
             {"C:\\msys64\\usr\\bin\\bash.exe", FLAVOR_MSYS,    "cygpath -m prints", "/cygdrive/c/x"},
@@ -746,7 +860,8 @@ static void test_tools(Test *t)
         te.shell.kind   = SHELL_BUSYBOX;
         te.shell.flavor = FLAVOR_BUSYBOX;
         expect(t, "busybox description", istr(a, find(shelldesc(a, &te),
-               "busybox.exe sh -c, busybox-w32's ash")>0), "1");
+               "busybox.exe sh -c, busybox-w32's ash with the usual Unix tools "
+               "built in. It is not bash: write POSIX sh")>0), "1");
 
         // A login shell, and a description from its section
         te.shell.login = 1;
@@ -817,6 +932,175 @@ static void test_tools(Test *t)
                    "Your shell, zsh (/bin/zsh), is not found now, so commands run "
                    "in sh, the one the shell tool names, from now on.");
             expect(t, "sameshell", istr(a, sameshell(&pre, &pre)*10 + sameshell(&pre, &now)), "10");
+        }
+
+        // bash (builtin): cd carries, and exports too only where the
+        // library reports them; on Windows its Unix tools by their
+        // flavor, which counts only with a root, or none at all
+        {
+            struct {
+                b32 win; Str tools; Str root; i32 flavor; b32 exports;
+                Str has; Str hasnt;
+            } bt[] = {
+                {0, "", "", FLAVOR_NONE, 0,
+                 "Run a command with bash (builtin), Prospero's own bash 5.3 "
+                 "(bash -c). Each command starts in the directory the last one "
+                 "ended in, but variables don't carry over; a directory outside "
+                 "your workspace starts the next one back in the working "
+                 "directory.", "exported functions"},
+                {0, "", "", FLAVOR_NONE, 1,
+                 "ended in, with its exports and exported functions: other "
+                 "functions, aliases and unexported variables don't carry over;",
+                 ", but variables"},
+                {0, "", "", FLAVOR_NONE, 0,
+                 "its #! interpreter, and bash or sh as a command is the "
+                 "system's own.", "Unix tools"},
+                {1, "", "", FLAVOR_NONE, 0,
+                 "(sh and bash scripts in this shell), and bash or sh as a "
+                 "command is another program, if any. There are no Unix tools "
+                 "here: no ls, grep or sed", "Its Unix tools"},
+                {1, "", "", FLAVOR_NONE, 0,
+                 "/ is the root of the drive it starts on, which a cd to "
+                 "another drive changes.", "cygpath"},
+                {1, "C:/Git/usr/bin", "C:/Git/usr/bin", FLAVOR_MSYS, 0,
+                 "Its Unix tools are in C:/Git/usr/bin, MSYS2's, as Git Bash "
+                 "has them. It names drives as /c/x, as they do.", "no ls"},
+                {1, "C:/Git/usr/bin", "C:/Git/usr/bin", FLAVOR_MSYS, 0,
+                 "like /tmp or ~, what cygpath -m prints.", "/cygdrive"},
+                {1, "C:/cygwin64/bin", "C:/cygwin64/bin", FLAVOR_CYGWIN, 0,
+                 "Its Unix tools are in C:/cygwin64/bin, Cygwin's. It names "
+                 "drives as /c/x, and they as /cygdrive/c/x.", "MSYS2"},
+                {1, "C:/w64devkit/bin", "C:/w64devkit/bin", FLAVOR_BUSYBOX, 0,
+                 "Its Unix tools are in C:/w64devkit/bin, busybox's (w64devkit), "
+                 "with fewer options than GNU's.", "cygpath"},
+                {1, "C:/tools", "", FLAVOR_NONE, 0,
+                 "Its Unix tools are in C:/tools. It names drives as /c/x. Give "
+                 "the file tools Windows paths: C:/x for /c/x.", "no ls"},
+                {1, "C:/tools", "", FLAVOR_MSYS, 0,  // not an install's: no root
+                 "Its Unix tools are in C:/tools. It names", "MSYS2"},
+            };
+            for (iz i = 0; i < countof(bt); i++) {
+                ToolEnv be = {};
+                be.shell.name    = BUILTIN_NAME;
+                be.shell.path    = "/exe/prospero";
+                be.shell.kind    = SHELL_BUILTIN;
+                be.shell.win     = bt[i].win;
+                be.shell.tools   = bt[i].tools;
+                be.shell.root    = bt[i].root;
+                be.shell.flavor  = bt[i].flavor;
+                be.shell.exports = bt[i].exports;
+                be.windows       = bt[i].win;
+                Str desc = shelldesc(a, &be);
+                Str name = concat(a, istr(a, i), concat(a, ": ", bt[i].has));
+                expect(t, concat(a, "builtin description has ", name),
+                       istr(a, find(desc, bt[i].has)>=0), "1");
+                expect(t, concat(a, "builtin description lacks ",
+                                 concat(a, istr(a, i), concat(a, ": ", bt[i].hasnt))),
+                       istr(a, find(desc, bt[i].hasnt)<0), "1");
+                // The shared clause says that cd carries, as said above
+                expect(t, concat(a, "builtin description, clause ", istr(a, i)),
+                       istr(a, find(desc, ". Each command runs in a fresh shell, "
+                                    "where the last one ended, as said. There is "
+                                    "no input")>0), "1");
+                expect(t, concat(a, "builtin description, no fresh cd ", istr(a, i)),
+                       istr(a, find(desc, "cd does not carry over")<0), "1");
+            }
+
+            // With no builtin anywhere, the shared clause is as it always
+            // was, byte for byte, with shells listed or not; with one
+            // listed, it says which carries
+            Str same = " Each command runs in the working directory, in a fresh "
+                       "shell (cd does not carry over). There is no input or "
+                       "terminal: use non-interactive flags. GIT_EDITOR is true.";
+            Shell sv[3] = {};
+            sv[0].name = "sh";  sv[0].path = "/bin/sh";  sv[0].kind = SHELL_SH;
+            sv[1].name = "zsh"; sv[1].path = "/bin/zsh"; sv[1].kind = SHELL_SH;
+            sv[2].name = BUILTIN_NAME; sv[2].path = "/exe/prospero";
+            sv[2].kind = SHELL_BUILTIN;
+            ToolEnv pe = {};
+            pe.shell = sv[0];
+            expect(t, "plain description, shared clause",
+                   istr(a, find(shelldesc(a, &pe), concat(a, "(a POSIX shell).", same))>0), "1");
+            pe.shells = {sv, 2, 2};
+            expect(t, "plain description, shared clause, shells",
+                   istr(a, find(shelldesc(a, &pe), concat(a, "(a POSIX shell).", same))>0), "1");
+            Shell lv[2] = {sv[0], sv[2]};
+            pe.shells = {lv, 2, 2};
+            Str ld = shelldesc(a, &pe);
+            expect(t, "plain description, builtin listed",
+                   istr(a, find(ld, "(a POSIX shell). Each command runs in the working "
+                                "directory, in a fresh shell (cd does not carry over, "
+                                "but in bash (builtin)). There is no input")>0 &&
+                           find(ld, "(cd does not carry over).")<0 &&
+                           find(ld, "\n- bash (builtin): Run a command with bash "
+                                "(builtin), Prospero's own bash 5.3 (bash -c). Each "
+                                "command starts in the directory the last one ended "
+                                "in")>0), "1");
+
+            // The builtin first, with another listed: cd carries only in it,
+            // which the listed one's own entry never says
+            Shell bv[2] = {sv[2], sv[1]};
+            ToolEnv bo = {};
+            bo.shell  = sv[2];
+            bo.shells = {bv, 2, 2};
+            Str bd = shelldesc(a, &bo);
+            expect(t, "builtin description, others listed",
+                   istr(a, find(bd, ". Each command runs in a fresh shell, in bash "
+                                "(builtin) where the last one there ended, as said, "
+                                "and in another shell in the working directory (cd "
+                                "does not carry over). There is no input")>0 &&
+                           find(bd, "where the last one ended, as said.")<0), "1");
+            bo.shells = {bv, 1, 1};
+            expect(t, "builtin description, alone listed",
+                   istr(a, find(shelldesc(a, &bo), "where the last one ended, as "
+                                "said. There is no input")>0), "1");
+
+            // Two builtins are the same shell by name, wherever Prospero is
+            Shell moved = sv[2];
+            moved.path  = "/new/prospero";
+            Shell other = sv[2];
+            other.name  = "mine";
+            expect(t, "sameshell, builtin", istr(a, sameshell(&sv[2], &moved)*100 +
+                   sameshell(&sv[2], &other)*10 + sameshell(&sv[2], &sv[0])), "100");
+
+            // Notices: a builtin not in this build, by its name and not
+            // its path, the default in its place; switching away from it,
+            // the cd rule as it now is; switching to it, its own
+            Shell none = {};
+            expect(t, "shell notice, builtin gone",
+                   shellnotice(a, &sv[0], &sv[2], &sv[2], 0),
+                   "Your shell, bash (builtin), is not in this build of Prospero, "
+                   "so commands run in sh. It replaces the one the shell tool "
+                   "names, whose other rules still hold. Run a command with "
+                   "/bin/sh -c (a POSIX shell). Each command starts in the working "
+                   "directory: cd does not carry over.");
+            expect(t, "shell notice, builtin gone, back",
+                   shellnotice(a, &sv[0], &sv[0], &sv[2], 0),
+                   "Your shell, bash (builtin), is not in this build of Prospero, "
+                   "so commands run in sh, the one the shell tool names, from now on.");
+            expect(t, "shell notice, from builtin",
+                   shellnotice(a, &sv[1], &sv[2], &none, 1),
+                   "The user switched your shell to zsh. It replaces the one the "
+                   "shell tool names, whose other rules still hold. Run a command "
+                   "with /bin/zsh -c. Each command starts in the working "
+                   "directory: cd does not carry over.");
+            Str to = shellnotice(a, &sv[2], &sv[0], &none, 1);
+            expect(t, "shell notice, to builtin",
+                   istr(a, startswith(to, "The user switched your shell to bash "
+                                      "(builtin). It replaces the one the shell "
+                                      "tool names, whose other rules still hold. "
+                                      "Run a command with bash (builtin)") &&
+                           find(to, "Each command starts in the directory the "
+                                "last one ended in")>0 &&
+                           find(to, "cd does not carry over")<0), "1");
+            // From a builtin to a shell the tool lists: the tool said that
+            // cd carries, so the notice must say it no longer does
+            Shell bl[2] = {sv[2], sv[1]};
+            Str  fl = shellnotice(a, &sv[1], &sv[2], &none, 1, {bl, 2, 2});
+            expect(t, "shell notice, from builtin to listed",
+                   istr(a, startswith(fl, "The user switched your shell to zsh, one "
+                                      "of the shells the shell tool lists") &&
+                           find(fl, "cd does not carry over")>0), "1");
         }
 
         Slice<Str> ev = {};
@@ -917,6 +1201,26 @@ static void test_tools(Test *t)
                "own settings and permissions, in cwd, and only its report comes back; "
                "role and model are that host's.\n- deb: Linux (WSL) on this machine")), "1");
         te.hosts = {};
+
+        // In a git repository: worktree offered, and told of; else not
+        expect(t, "task no worktree", istr(a, jsonget(props, "worktree")->type==JSON_MISSING &&
+               find(jsonstr(jsonget(task, "description")), "worktree")<0), "1");
+        te.wt = 1;
+        JsonDoc w  = jsonparse(a, tooljson(a, &te));
+        Json   *wt = jsonget(jsonat(w.root, 2), "function");
+        Json   *wp = jsonget(jsonget(wt, "parameters"), "properties");
+        Str     wd = jsonstr(jsonget(wt, "description"));
+        expect(t, "task worktree param", jsonstr(jsonget(jsonget(wp, "worktree"), "type")),
+               "boolean");
+        expect(t, "task worktree described", istr(a, find(wd, "Subagents share your files, "
+               "unless given worktree true, which makes each its own git worktree and "
+               "branch (Worktrees, below): never")>0 && find(wd, "\nWorktrees: with "
+               "worktree true,")>0 && find(wd, "make none yourself (no git worktree "
+               "add)")>0 && find(wd, "git init and commit first")>0), "1");
+        expect(t, "task worktree param made", jsonstr(jsonget(jsonget(wp, "worktree"),
+               "description")), "Run it in a new git worktree and branch of its own, "
+               "made for it: make none yourself");
+        te.wt = 0;
 
         // With shells to pick: the shell tool lists them, and takes one
         // last, by its enum; else, no shell parameter
@@ -1040,9 +1344,10 @@ static void test_tools(Test *t)
         expect(t, "ask detail", istr(a, find(questiondetail(a, q.questions), "Which?")>=0 &&
                find(questiondetail(a, q.questions), "Allow takes the recommended")>=0), "1");
 
-        // Offered only by the engine: no tool list names it
+        // Never with "*" or "default", only by name
         expect(t, "ask in no list", istr(a, (tooldeny("*") & TOOL_ASKMASK) != 0 &&
-               toolbits("ask_user")==0), "1");
+               (tooldeny("default") & TOOL_ASKMASK) != 0 &&
+               (tooldeny("read ask_user") & TOOL_ASKMASK) == 0), "1");
         ToolEnv qe = {};
         qe.deny = TOOL_OFFMASK;
         Str with = systemprompt(a, "/w", &qe);
@@ -1050,6 +1355,27 @@ static void test_tools(Test *t)
         Str without = systemprompt(a, "/w", &qe);
         expect(t, "ask in the system prompt", istr(a, find(with, "ask with ask_user")>=0 &&
                find(without, "cannot answer questions")>=0 && find(without, "ask_user")<0), "1");
+
+        // File links, only where asked for, as the last guideline but for
+        // the Run button's, which needs read_terminal too
+        ToolEnv re   = qe;
+        re.deny     |= TOOL_TERMMASK;
+        Str links  = systemprompt(a, "/w", &re, 0, 1);
+        Str bullet = "- When you mention files in replies, link them in Markdown";
+        iz  at     = find(links, bullet);
+        expect(t, "file links in the system prompt", istr(a, at>=0 &&
+               find(links, "around a path with spaces.\n\nWorking directory: /w\n")>at &&
+               find(with, bullet)<0 && find(without, bullet)<0), "1");
+        re.deny &= ~(u32)TOOL_TERMMASK;
+        Str run    = "- When the user must run a command themselves";
+        Str runs   = systemprompt(a, "/w", &re, 0, 1);
+        expect(t, "run blocks in the system prompt",
+               istr(a, find(runs, run)>find(runs, bullet) &&
+                       find(runs, "(sh, bash, or zsh)")>=0 &&
+                       find(systemprompt(a, "/w", &re, 0, 0), run)<0 && find(links, run)<0), "1");
+        re.windows = 1;
+        expect(t, "run blocks on Windows",
+               istr(a, find(systemprompt(a, "/w", &re, 0, 1), "(powershell, cmd, or sh)")>=0), "1");
         expect(t, "ask alias", istr(a, find(unknowntool(a, "AskUserQuestion", TOOL_ASKMASK),
                                             "cannot ask the user")>=0), "1");
         expect(t, "ask in tooljson", istr(a, find(tooljson(a, &qe), "\"ask_user\"")<0), "1");
@@ -1064,9 +1390,16 @@ static void test_tools(Test *t)
         old = push(a, old, x);
         old = push(a, old, y);
         expect(t, "todoshow", todoshow(a, old),
-               "Todo list, 0 of 2 done, left:\n[>] write (in progress)\n[ ] test\n");
+               "Todo list, 0 of 2 done; in progress: write.\n");
         expect(t, "todoleft", todoleft(a, old), "[>] write\n[ ] test\n");
         expect(t, "todoshow empty", todoshow(a, now), "The todo list is empty now.");
+        {
+            Slice<TodoItem> one = {};
+            TodoItem s1 = {"Write the lexer.", TODO_ACTIVE};
+            one = push(a, one, s1);
+            expect(t, "todoshow one period", todoshow(a, one),
+                   "Todo list, 0 of 1 done; in progress: Write the lexer.\n");
+        }
         expect(t, "todo same", istr(a, todoprogress(old, old)), "0");
         x.status = TODO_DONE;
         y.status = TODO_ACTIVE;
@@ -1087,6 +1420,32 @@ static void test_tools(Test *t)
         alldone = push(a, alldone, d1);
         alldone = push(a, alldone, d2);
         expect(t, "todoshow all done", todoshow(a, alldone), "Todo list, 2 of 2 done.\n");
+
+        // What the summary hides: an item added past open ones, and the
+        // item in progress set back by starting another (the "1a" case)
+        {
+            Slice<TodoItem> three = {};
+            TodoItem m1 = {"1. Scaffold", TODO_ACTIVE}, m2 = {"2. Rules", TODO_PENDING},
+                     m3 = {"3. Saving", TODO_PENDING};
+            three = push(a, three, m1);
+            three = push(a, three, m2);
+            three = push(a, three, m3);
+            Str  json = "{\"add\":[\"1a. part\"],\"start\":\"1a. part\"}";
+            Args r    = parseargs(a, TOOL_TODO, json, EDIT_REPLACE);
+            Str  err  = {};
+            Slice<TodoItem> l = todoapply(a, three, &r, &err);
+            expect(t, "todomoved 1a", todomoved(a, three, l, &r),
+                   "The added item is at the end, after \"3. Saving\": add puts "
+                   "items there. \"1. Scaffold\" is pending again, as one item "
+                   "is in progress at a time. To note progress on an item still "
+                   "underway, rename it.\n");
+            Args r2 = parseargs(a, TOOL_TODO, "{\"done\":[\"1. Scaffold\"]}", EDIT_REPLACE);
+            Slice<TodoItem> l2 = todoapply(a, three, &r2, &err);
+            expect(t, "todomoved done", istr(a, !todomoved(a, three, l2, &r2).data), "1");
+            Args r3 = parseargs(a, TOOL_TODO, "{\"add\":[\"4. Sound\"]}", EDIT_REPLACE);
+            Slice<TodoItem> l3 = todoapply(a, alldone, &r3, &err);
+            expect(t, "todomoved after done", istr(a, !todomoved(a, alldone, l3, &r3).data), "1");
+        }
 
         // Changes applied to a list, by name
         auto apply = [&](Slice<TodoItem> cur, Str json) -> Str {
@@ -1110,6 +1469,23 @@ static void test_tools(Test *t)
         expect(t, "todo add remove", apply(three, "{\"add\":[\"Ship\",\"fix  THE bug\"],"
                                                   "\"remove\":\"Run tests\"}"),
                "[>] Read the parser (in progress)\n[ ] Fix the bug\n[ ] Ship\n");
+        // #81: an item added and started in one call
+        expect(t, "todo add then start", apply(three, "{\"add\":\"Ship it\",\"start\":\"ship it\"}"),
+               "[ ] Read the parser\n[ ] Fix the bug\n[ ] Run tests\n[>] Ship it (in progress)\n");
+        expect(t, "todo add with status",
+               apply(three, "{\"add\":[{\"content\":\"Bisect\",\"status\":\"done\"},"
+                            "{\"content\":\"Ship\",\"status\":\"in_progress\"},"
+                            "{\"content\":\"Tag\",\"status\":\"in_progress\"},"
+                            "{\"content\":\"Announce\"}]}"),
+               "[ ] Read the parser\n[ ] Fix the bug\n[ ] Run tests\n[x] Bisect\n"
+               "[>] Ship (in progress)\n[ ] Tag\n[ ] Announce\n");
+        expect(t, "todo add status, start wins",
+               apply(three, "{\"add\":{\"content\":\"Ship\",\"status\":\"in_progress\"},"
+                            "\"start\":\"Run tests\"}"),
+               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run tests (in progress)\n[ ] Ship\n");
+        expect(t, "todo add bad status",
+               argsshow(a, TOOL_TODO, "{\"add\":[{\"content\":\"Ship\",\"status\":\"soon\"}]}"),
+               "add[0]: status must be pending, in_progress or done; ");
         expect(t, "todo unknown", apply(three, "{\"done\":[\"parser\",\"deploy\"],\"start\":\"the\"}"),
                "error: done: no item \"deploy\"\nstart: more than one item matches \"the\"\n"
                "The list is unchanged:\n[>] Read the parser (in progress)\n[ ] Fix the bug\n"
@@ -1119,6 +1495,28 @@ static void test_tools(Test *t)
                             "{\"content\":\"b2\",\"status\":\"in_progress\"},"
                             "{\"content\":\"c3\",\"status\":\"in_progress\"}],\"done\":\"b2\"}"),
                "[ ] a1\n[x] b2\n[>] c3 (in progress)\n");
+        expect(t, "todo rename in place",
+               apply(three, "{\"rename\":[{\"from\":\"fix the bug\",\"to\":\"Fix the lexer bug\"}]}"),
+               "[>] Read the parser (in progress)\n[ ] Fix the lexer bug\n[ ] Run tests\n");
+        expect(t, "todo rename then done by old name",
+               apply(three, "{\"rename\":{\"old\":\"Run tests\",\"new\":\"Run all tests\"},"
+                            "\"done\":[\"Read the parser\",\"Run tests\"]}"),
+               "[x] Read the parser\n[>] Fix the bug (in progress)\n[x] Run all tests\n");
+        expect(t, "todo rename start by new name",
+               apply(three, "{\"rename\":[[\"Run tests\",\"Run all tests\"]],\"start\":\"run all tests\"}"),
+               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run all tests (in progress)\n");
+        expect(t, "todo rename pair as string",
+               apply(three, "{\"rename\":\"[\\\"Fix the bug\\\",\\\"Fix it\\\"]\"}"),
+               "[>] Read the parser (in progress)\n[ ] Fix it\n[ ] Run tests\n");
+        expect(t, "todo rename errors",
+               apply(three, "{\"rename\":[{\"from\":\"deploy\",\"to\":\"x\"},"
+                            "{\"from\":\"Run tests\",\"to\":\"fix THE bug\"}]}"),
+               "error: rename: no item \"deploy\"\nrename: another item is already \"fix THE bug\"\n"
+               "The list is unchanged:\n[>] Read the parser (in progress)\n[ ] Fix the bug\n"
+               "[ ] Run tests\nName items by their text, as listed.");
+        expect(t, "todo rename case only",
+               apply(three, "{\"rename\":{\"from\":\"Run tests\",\"to\":\"Run TESTS\"}}"),
+               "[>] Read the parser (in progress)\n[ ] Fix the bug\n[ ] Run TESTS\n");
         {
             // An item quoting a command, its name with backslashes doubled
             Slice<TodoItem> q1 = {};
@@ -1128,6 +1526,27 @@ static void test_tools(Test *t)
                    apply(q1, "{\"done\":\"Check printf \\\\\\\"a b\\\\\\\\n\\\\\\\" | ./wc\"}"),
                    "[x] Check printf \"a b\\n\" | ./wc\n");
         }
+        // #96: names wrapped in quote marks, the item's own quotes first
+        expect(t, "todo quoted start",
+               apply(three, "{\"start\":\"\\\"Run tests\\\"\",\"done\":[\"'Read the parser'\"],"
+                            "\"remove\":[\"`fix the bug`\"]}"),
+               "[x] Read the parser\n[>] Run tests (in progress)\n");
+        expect(t, "todo quoted renamed",
+               apply(three, "{\"rename\":{\"from\":\"Run tests\",\"to\":\"Run all\"},"
+                            "\"start\":\"\\\"Run tests\\\"\"}"),
+               "[ ] Read the parser\n[ ] Fix the bug\n[>] Run all (in progress)\n");
+        {
+            Slice<TodoItem> q2 = {};
+            TodoItem e1 = {"\"Run tests\"", TODO_PENDING}, e2 = {"Run tests", TODO_ACTIVE};
+            q2 = push(a, q2, e1);
+            q2 = push(a, q2, e2);
+            expect(t, "todo quoted item exact", apply(q2, "{\"done\":\"\\\"Run tests\\\"\"}"),
+                   "[x] \"Run tests\"\n[>] Run tests (in progress)\n");
+        }
+        expect(t, "todo quoted unknown", apply(three, "{\"done\":\"\\\"deploy\\\"\"}"),
+               "error: done: no item \"\"deploy\"\"\nThe list is unchanged:\n"
+               "[>] Read the parser (in progress)\n[ ] Fix the bug\n[ ] Run tests\n"
+               "Name items by their text, as listed.");
         {
             Args w = parseargs(a, TOOL_TODO, "{\"todos\":[{\"content\":\"Read the parser\","
                 "\"status\":\"done\"},{\"content\":\"Fix the bug\",\"status\":\"pending\"},"
@@ -1135,6 +1554,14 @@ static void test_tools(Test *t)
             Args d = parseargs(a, TOOL_TODO, "{\"done\":\"Run tests\"}", EDIT_REPLACE);
             expect(t, "todo resent", istr(a, todoresent(three, &w)*100 + todoresent({}, &w)*10 +
                                              todoresent(three, &d)), "100");
+            Args rw = parseargs(a, TOOL_TODO, "{\"todos\":[{\"content\":\"Read the parser\","
+                "\"status\":\"done\"},{\"content\":\"Fix the lexer bug\",\"status\":\"pending\"},"
+                "{\"content\":\"Run tests\",\"status\":\"pending\"}]}", EDIT_REPLACE);
+            Args nw = parseargs(a, TOOL_TODO, "{\"todos\":[{\"content\":\"a\","
+                "\"status\":\"done\"},{\"content\":\"b\",\"status\":\"pending\"},"
+                "{\"content\":\"Run tests\",\"status\":\"pending\"}]}", EDIT_REPLACE);
+            expect(t, "todo reworded", istr(a, todoresent(three, &rw)*10 + todoresent(three, &nw)),
+                   istr(a, TODO_REWORDED*10));
         }
         expect(t, "todo first pending starts",
                apply({}, "{\"todos\":[{\"content\":\"a1\",\"status\":\"pending\"}]}"),
@@ -1200,12 +1627,33 @@ static void test_tools(Test *t)
                "it, but go on with other work, or end your turn if there is nothing "
                "else to do. Use job_output to read more of its output, and job_kill "
                "to stop it]");
+        e.moved      = 0;
+        e.nojobtools = 1;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "a job without the job tools", o.text, "[still running after 2 "
+               "minutes, so it continues in the background as job 3. You will be "
+               "told when it ends, at your next request after that: do not poll it "
+               "or wait for it, but go on with other work, or end your turn if there "
+               "is nothing else to do.]");
         e = {};
         e.timedout = 1;
         e.nojob    = 1;
         e.timeout  = 5;
         o = shellresult(os, a, "/s/none.log", &e);
         expect(t, "no room for a job", istr(a, find(o.text, "too many background jobs")>0), "1");
+        e.direct = 1;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "no room for a command's job", istr(a, find(o.text, "too many background jobs")>0), "1");
+        e.nojob = 0;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "a command timed out", o.text, "[timed out after 5 seconds: the "
+               "command was killed. Give it less to do at once, as fewer or narrower "
+               "paths]");
+        e.direct = 0;
+        o = shellresult(os, a, "/s/none.log", &e);
+        expect(t, "the shell timed out", o.text, "[timed out after 5 seconds: the "
+               "command was killed. Run long jobs with a larger timeout, or in "
+               "smaller steps]");
 
         e = {};
         e.ms = 3249;

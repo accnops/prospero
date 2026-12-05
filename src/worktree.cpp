@@ -23,6 +23,13 @@
 // BASE (for a detached base: still at OID) and checked out nowhere.
 // What stays, and why, is in the answer.
 //
+// In merged mode (a subagent's worktree), a removal waits until BRANCH
+// is merged, answering "waiting" until then, and touching nothing.
+//
+// check: what a subagent left in its worktree as it reports, reading
+// only: BRANCH's commit, its commits since OID, the files not
+// committed, and the branch the worktree is on.
+//
 // This is free and unencumbered software released into the public domain.
 
 enum : i64 {
@@ -38,9 +45,10 @@ enum : i64 {
 enum : i32 {
     WT_MAKE,
     WT_REMOVE,
+    WT_CHECK,
 };
 
-static Str wtkinds[] = {"make", "remove"};
+static Str wtkinds[] = {"make", "remove", "check"};
 
 // A job, as the worker takes it.
 struct WtAsk {
@@ -53,6 +61,7 @@ struct WtAsk {
     Str        base;     // the branch it was cut from, null if detached
     Str        oid;      // the commit it was cut from
     Str        tip;      // make: the branch's commit when it was removed
+    b32        merged;   // remove: only once BRANCH is merged
     Str        git;      // [tools] git
     Str        home;
     Str        errpath;  // for git's standard error
@@ -65,7 +74,8 @@ static WtAsk wtparseask(Arena *a, Str record)
     WtAsk   q = {};
     JsonDoc d = jsonparse(a, clone(a, record));
     q.id      = jsonint(jsonget(d.root, "id"), 0);
-    q.kind    = jsonstr(jsonget(d.root, "kind"))=="remove" ? WT_REMOVE : WT_MAKE;
+    Str kind  = jsonstr(jsonget(d.root, "kind"));
+    q.kind    = kind=="remove" ? WT_REMOVE : kind=="check" ? WT_CHECK : WT_MAKE;
     q.sid     = jsonstr(jsonget(d.root, "sid"));
     q.main    = jsonstr(jsonget(d.root, "main"));
     q.path    = jsonstr(jsonget(d.root, "path"));
@@ -73,6 +83,7 @@ static WtAsk wtparseask(Arena *a, Str record)
     q.base    = jsonstr(jsonget(d.root, "base"));
     q.oid     = jsonstr(jsonget(d.root, "oid"));
     q.tip     = jsonstr(jsonget(d.root, "tip"));
+    q.merged  = jsonflag(jsonget(d.root, "merged"), 0);
     q.git     = jsonstr(jsonget(d.root, "git"));
     q.home    = jsonstr(jsonget(d.root, "home"));
     q.errpath = jsonstr(jsonget(d.root, "errpath"));
@@ -86,11 +97,17 @@ static WtAsk wtparseask(Arena *a, Str record)
 // What a job did, for the engine.
 struct WtDone {
     b32 ok;
-    Str err;     // why not
-    Str did;     // remove: removed, kept, or gone (no worktree there)
-    Str why;     // kept: dirty, submodules, locked, in use, branch, or error
-    Str tip;     // remove: the branch's commit then
-    Str branch;  // remove: deleted, unmerged, or null if none
+    Str err;      // why not
+    Str did;      // remove: removed, kept, gone (no worktree there), or
+                  // waiting (merged mode); check: there, or gone
+    Str why;      // kept: dirty, submodules, locked, in use, branch, or error
+    Str tip;      // remove, check: the branch's commit then
+    Str branch;   // remove: deleted, unmerged, or null if none
+    i64 commits;  // check: the branch's since OID, -1 if not known
+    i64 dirty;    // check: the files not committed, -1 if not known
+    Str head;     // check: the branch the worktree is on, if not BRANCH
+    Str headoid;  // and its commit
+    Str baseoid;  // remove, waiting: the base's commit then
 };
 
 static Str wtdonejson(Arena *a, WtAsk *q, WtDone *d)
@@ -108,6 +125,13 @@ static Str wtdonejson(Arena *a, WtAsk *q, WtDone *d)
     if (d->why.len) putstrkey(&w, "why", d->why);
     if (d->tip.len) putstrkey(&w, "tip", d->tip);
     if (d->branch.len) putstrkey(&w, "branch", d->branch);
+    if (d->baseoid.len) putstrkey(&w, "baseoid", d->baseoid);
+    if (q->kind == WT_CHECK) {
+        putintkey(&w, "commits", d->commits);
+        putintkey(&w, "dirty", d->dirty);
+        if (d->head.len) putstrkey(&w, "head", d->head);
+        if (d->headoid.len) putstrkey(&w, "headoid", d->headoid);
+    }
     putend(&w);
     return finish(&b);
 }
@@ -307,11 +331,38 @@ static Str wtwhy(Str err)
     return "error";
 }
 
+// Whether the branch's commit, tip, is merged into the base, or for a
+// detached base, still where it was cut.
+static b32 wtmerged(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog, Str tip)
+{
+    if (!q->base.len) {
+        return tip == q->oid;
+    }
+    Slice<Str> args = {};
+    args = wtargs(&scratch, args, "merge-base");
+    args = wtargs(&scratch, args, "--is-ancestor");
+    args = wtargs(&scratch, args, tip);
+    args = wtargs(&scratch, args, concat(&scratch, "refs/heads/", q->base));
+    GitRun r = wtgit(w, a, scratch, q, prog, args, WT_GITWAIT);
+    return r.spawned && !r.timeout && !r.quit && r.code==0;
+}
+
 static WtDone wtremove(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
 {
     WtDone d   = {};
     Os    *os  = w->os;
     Str    ref = concat(&scratch, "refs/heads/", q->branch);
+
+    if (q->merged) {
+        Str tip = wtbranchoid(w, a, scratch, q, prog, q->branch);
+        if (tip.len && !wtmerged(w, a, scratch, q, prog, tip)) {
+            d.ok      = 1;
+            d.did     = "waiting";
+            d.tip     = clone(a, tip);
+            d.baseoid = q->base.len ? wtbranchoid(w, a, scratch, q, prog, q->base) : Str{};
+            return d;
+        }
+    }
 
     Slice<GitTree> trees = wtlist(w, a, scratch, q, prog, &d.err);
     if (d.err.len) {
@@ -375,19 +426,7 @@ static WtDone wtremove(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
         return d;
     }
     d.tip = clone(a, tip);
-    b32 merged = 0;
-    if (q->base.len) {
-        Slice<Str> args = {};
-        args = wtargs(&scratch, args, "merge-base");
-        args = wtargs(&scratch, args, "--is-ancestor");
-        args = wtargs(&scratch, args, tip);
-        args = wtargs(&scratch, args, concat(&scratch, "refs/heads/", q->base));
-        GitRun r = wtgit(w, a, scratch, q, prog, args, WT_GITWAIT);
-        merged = r.spawned && !r.timeout && !r.quit && r.code==0;
-    } else {
-        merged = tip == q->oid;
-    }
-    if (!merged) {
+    if (!wtmerged(w, a, scratch, q, prog, tip)) {
         d.branch = "unmerged";
         return d;
     }
@@ -402,6 +441,64 @@ static WtDone wtremove(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
     return d;
 }
 
+// The number of lines in a run's output.
+static i64 wtlines(Str out)
+{
+    i64 n = 0;
+    for (iz i = 0; i < out.len; i++) {
+        n += out[i]=='\n' || (i==out.len-1 && out[i]!='\n');
+    }
+    return n;
+}
+
+static WtDone wtcheck(GitWork *w, Arena *a, Arena scratch, WtAsk *q, Str prog)
+{
+    WtDone d   = {};
+    Os    *os  = w->os;
+    Str    ref = concat(&scratch, "refs/heads/", q->branch);
+    d.commits  = d.dirty = -1;
+
+    Slice<GitTree> trees = wtlist(w, a, scratch, q, prog, &d.err);
+    if (d.err.len) {
+        d.err = clone(a, d.err);
+        return d;
+    }
+    GitTree *ours = 0;
+    for (iz i = 0; i < trees.len; i++) {
+        ours = wtsame(os, scratch, trees[i].path, q->path, q->win) ? &trees[i] : ours;
+    }
+    d.ok  = 1;
+    d.did = ours && !ours->prunable ? Str("there") : Str("gone");
+    d.tip = wtbranchoid(w, a, scratch, q, prog, q->branch);
+    if (d.tip.len) {
+        Slice<Str> args = {};
+        args = wtargs(&scratch, args, "rev-list");
+        args = wtargs(&scratch, args, "--count");
+        args = wtargs(&scratch, args, concat(&scratch, concat(&scratch, q->oid, ".."),
+                                             d.tip));
+        GitRun r = wtgit(w, a, scratch, q, prog, args, WT_GITWAIT);
+        Str    n = gitclean(r.out);
+        Int    c = parseint(n);
+        d.commits = !r.code && c.ok ? c.val : -1;
+    }
+    if (d.did == "gone") {
+        return d;
+    } else if (ours->branch != ref) {
+        Str head  = ours->branch;
+        d.head    = startswith(head, "refs/heads/") ? cuthead(head, 11) : head;
+        d.head    = d.head.len ? clone(a, d.head) : Str("(detached)");
+        d.headoid = clone(a, ours->oid);
+    }
+    Slice<Str> args = {};
+    args = wtargs(&scratch, args, "-C");
+    args = wtargs(&scratch, args, q->path);
+    args = wtargs(&scratch, args, "status");
+    args = wtargs(&scratch, args, "--porcelain");
+    GitRun r = wtgit(w, a, scratch, q, prog, args, WT_GITWAIT);
+    d.dirty  = !r.code && r.spawned && !r.timeout ? wtlines(r.out) : -1;
+    return d;
+}
+
 static Str wtjob(GitWork *w, Arena *a, Arena scratch, WtAsk *q)
 {
     WtDone  d    = {};
@@ -412,6 +509,8 @@ static Str wtjob(GitWork *w, Arena *a, Arena scratch, WtAsk *q)
         d.err = gitmissing(a, q->git, prog.shim);
     } else if (q->kind == WT_REMOVE) {
         d = wtremove(w, a, scratch, q, prog.path);
+    } else if (q->kind == WT_CHECK) {
+        d = wtcheck(w, a, scratch, q, prog.path);
     } else {
         d = wtmake(w, a, scratch, q, prog.path);
     }
@@ -522,6 +621,38 @@ static Str wtrandom(Arena *a, u64 r)
     return concat(a, concat(a, adj, "-"), noun);
 }
 
+// A name from a subagent's task, as "Fix the parser" gives
+// fix-the-parser: the description's letters and digits, in lowercase,
+// with '-' for each run of anything else between them, cut to at most
+// max characters after a whole word, should one fit. It may be empty,
+// or a name no worktree may have (wtname): a device's.
+static Str wtslug(Arena *a, Str desc, iz max)
+{
+    Buf b(a, max + 2);
+    b32 gap = 0;
+    for (iz i = 0; i<desc.len && b.len<=max; i++) {
+        u8 c = desc[i]>='A' && desc[i]<='Z' ? (u8)(desc[i] + 32) : desc[i];
+        if ((c>='a' && c<='z') || (c>='0' && c<='9')) {
+            if (gap && b.len) {
+                putbyte(&b, '-');
+            }
+            putbyte(&b, c);
+            gap = 0;
+        } else {
+            gap = 1;
+        }
+    }
+    Str s = finish(&b);
+    if (s.len > max) {
+        iz at = max;
+        while (at>0 && s[at]!='-') {
+            at--;
+        }
+        s = takehead(s, at ? at : max);  // one long word: cut in it
+    }
+    return s;
+}
+
 // A path in the host's own form: on Windows with '\'.
 static Str wtnative(Arena *a, Str path, b32 win)
 {
@@ -567,6 +698,31 @@ static Str wtmainof(Os *os, Arena *a, Str path, b32 win)
         return path;
     }
     return c.ok ? concat(a, concat(a, main, sep), c.tail) : main;
+}
+
+// Whether path is dir or below it, as copyremap compares them.
+static b32 wtunder(Arena scratch, Str path, Str dir, b32 win)
+{
+    return copyremap(&scratch, path, dir, "/", win).len > 0;
+}
+
+// A path as the same place in another checkout of the repository, to: a
+// path in from's checkout, or in the main checkout, main, as in to. Any
+// other as it is: one outside the repository, or in another worktree.
+// With win, either separator, and in any case (copyremap). So a grant
+// of a subagent's parent follows it into the subagent's worktree.
+static Str wtinto(Arena *a, Str path, Str from, Str main, Str to, b32 win)
+{
+    Arena t     = *a;
+    Str   trees = concat(&t, main, win ? Str("\\.prospero\\worktrees")
+                                       : Str("/.prospero/worktrees"));
+    b32   tree  = wtunder(t, path, trees, win);  // in some worktree
+    b32   own   = from.len && (!tree || wtunder(t, from, trees, win));
+    Str   r     = own ? copyremap(a, path, from, to, win) : Str{};
+    if (!r.len && !tree) {
+        r = copyremap(a, path, main, to, win);
+    }
+    return r.len ? r : path;
 }
 
 // Where a worktree session can start from a folder: the repository's
@@ -647,8 +803,7 @@ static b32 wtrecorded(Engine *e, Arena scratch, Str main, Str name, b32 win)
         if (!d->isdir) continue;
         Arena t    = scratch;
         Str   path = join(&t, join(&t, dir, d->name), "events.jsonl");
-        Read  rd   = os_readat(e->os, &t, path, 0, 4096);
-        EvRec rec  = evparse(&t, cut(rd.data, '\n').head);
+        EvRec rec  = evparse(&t, loghead(e->os, &t, path).head);
         Json *wt   = jsonget(rec.root, "worktree");
         Str   m    = jsonstr(jsonget(wt, "main"));
         if (rec.ok && rec.ev==EV_SESSION && jsonstr(jsonget(wt, "name"))==name &&
@@ -659,11 +814,58 @@ static b32 wtrecorded(Engine *e, Arena scratch, Str main, Str name, b32 win)
     return 0;
 }
 
+// The worktrees that session records name, as wtrecorded reads them, in
+// a: read once for the names that a batch of subagents may try.
+static Slice<WtName> wtrecords(Engine *e, Arena *a)
+{
+    Str           dir  = join(a, e->statedir, "sessions");
+    Dirent       *list = os_list(e->os, a, dir);
+    Arena         tmp  = carve(a, 3*LOG_HEADMAX + (1<<18));  // a record's head, read and parsed
+    Slice<WtName> r    = {};
+    for (Dirent *d = list; d; d = d->next) {
+        if (!d->isdir) continue;
+        Arena t    = tmp;
+        Str   path = join(&t, join(&t, dir, d->name), "events.jsonl");
+        EvRec rec  = evparse(&t, loghead(e->os, &t, path).head);
+        Json *wt   = jsonget(rec.root, "worktree");
+        Str   name = jsonstr(jsonget(wt, "name"));
+        if (rec.ok && rec.ev==EV_SESSION && name.len) {
+            WtName n = {clone(a, jsonstr(jsonget(wt, "main"))), clone(a, name)};
+            r = push(a, r, n);
+        }
+    }
+    return r;
+}
+
+static b32 wtnamed(Slice<WtName> *recs, Str main, Str name, b32 win)
+{
+    for (iz i = 0; i < recs->len; i++) {
+        WtName *n = &recs->data[i];
+        if (n->name==name && (win ? equalfold(n->main, main) : n->main==main)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether a session loaded here has the worktree at path, as a subagent
+// started a moment ago has, whatever its record holds.
+static b32 wtloaded(Engine *e, Str path, b32 win)
+{
+    for (Session *s = e->sessions; s; s = s->next) {
+        if (s->wt.name.len && (win ? equalfold(s->wt.path, path) : s->wt.path==path)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Whether a worktree cannot be made by this name: its folder exists,
-// its branch does, or a session has it.
+// its branch does, or a session has it, by the records read (recs), if
+// given, else by reading them.
 enum : i32 {WT_FREE, WT_HASDIR, WT_HASBRANCH, WT_HASSESSION};
 
-static i32 wttaken(Engine *e, Arena scratch, WtPlace *p, Str name)
+static i32 wttaken(Engine *e, Arena scratch, WtPlace *p, Str name, Slice<WtName> *recs = 0)
 {
     b32 win = HOST_WINDOWS;
     Str ref = concat(&scratch, concat(&scratch, "refs/heads/", wtprefix(e)), name);
@@ -674,7 +876,10 @@ static i32 wttaken(Engine *e, Arena scratch, WtPlace *p, Str name)
     Arena oid = carve(&scratch, 128);  // apart from the scratch it reads in
     if (gitrefoid(e->os, &oid, scratch, p->common, ref).len) {
         return WT_HASBRANCH;
-    } else if (wtrecorded(e, scratch, p->main, name, win)) {
+    } else if (wtloaded(e, dir, win)) {
+        return WT_HASSESSION;
+    } else if (recs ? wtnamed(recs, p->main, name, win)
+                    : wtrecorded(e, scratch, p->main, name, win)) {
         return WT_HASSESSION;
     }
     return WT_FREE;
@@ -695,11 +900,12 @@ static Str wttakenwhy(Engine *e, Arena *a, i32 taken, Str name)
 }
 
 // A free name, random, else null.
-static Str wtsuggest(Engine *e, Arena *a, Arena scratch, WtPlace *p)
+static Str wtsuggest(Engine *e, Arena *a, Arena scratch, WtPlace *p,
+                     Slice<WtName> *recs = 0)
 {
     for (i32 i = 0; i < WT_TRIES; i++) {
         Str name = wtrandom(a, os_random(e->os));
-        if (wttaken(e, scratch, p, name) == WT_FREE) {
+        if (wttaken(e, scratch, p, name, recs) == WT_FREE) {
             return name;
         }
     }
@@ -793,6 +999,19 @@ static GitWork *wtwork(Engine *e)
     return w->started ? w : 0;
 }
 
+// Whether a job holds a session's turns: the removal of a subagent's
+// merged worktree, queued while its parent was idle, which the parent's
+// next turn must not see half done.
+static b32 wtholding(Engine *e, Str sid)
+{
+    for (iz i = 0; i < e->wtjobs.len; i++) {
+        if (e->wtjobs[i].holds.len && e->wtjobs[i].holds==sid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // The job under way or waiting for a worktree, if any.
 static WtJob *wtjobfor(Engine *e, Str path)
 {
@@ -814,6 +1033,8 @@ struct WtSpec {
     Str base;
     Str oid;
     Str tip;
+    b32 merged;  // remove: only once the branch is merged
+    Str holds;   // a session whose turns wait for the job
 };
 
 // Queue a job for the worker: null if queued, else why not.
@@ -850,6 +1071,7 @@ static Str wtqueue(Engine *e, Arena scratch, i32 kind, WtSpec *sp)
     putstrkey(&o, "base", sp->base);
     putstrkey(&o, "oid", sp->oid);
     putstrkey(&o, "tip", sp->tip);
+    putintkey(&o, "merged", sp->merged);
     putstrkey(&o, "git", trim(cfgget(e->cfg, "tools", "", "git", 0)));
     putstrkey(&o, "home", e->home);
     putstrkey(&o, "errpath", errpath);
@@ -869,6 +1091,7 @@ static Str wtqueue(Engine *e, Arena scratch, i32 kind, WtSpec *sp)
     job.kind  = kind;
     job.path  = clone(&e->perm, sp->path);
     job.sid   = clone(&e->perm, sp->sid);
+    job.holds = sp->holds.len ? clone(&e->perm, sp->holds) : Str{};
     e->wtjobs = push(&e->perm, e->wtjobs, job);
     return {};
 }
@@ -906,6 +1129,28 @@ static b32 wtexists(Engine *e, Arena scratch, WtSess *wt)
     return os_stat(e->os, scratch, git).type != STAT_MISSING;
 }
 
+// The rest of a worktree's plan, its name free: what the session record
+// keeps, and the working directory, the same place below the
+// worktree's root as below the folder's checkout's, in a.
+static void wtfill(Engine *e, Arena *a, Arena scratch, WtPlace *p, Str name, WtSess *wt,
+                   Str *wcwd)
+{
+    b32 win = HOST_WINDOWS;
+    wt->name   = clone(a, name);
+    wt->main   = clone(a, p->main);
+    wt->branch = concat(a, wtprefix(e), name);
+    wt->base   = clone(a, p->base);
+    wt->oid    = clone(a, p->oid);
+    wt->src    = clone(a, p->h.root);
+    wt->path   = wtpath(a, wt->main, name, win);
+    *wcwd      = wt->path;
+    if (p->sub.len) {
+        Str sub = wtnative(&scratch, p->sub, win);
+        *wcwd = concat(a, concat(a, wt->path, win ? Str("\\") : Str("/")), sub);
+    }
+    wtignore(e->os, scratch, wt->path);
+}
+
 // A worktree as asked ({name?}) from a folder, cwd, in a's arena: what
 // the session record keeps, and the working directory, the same place
 // below the worktree's root, also in a. Null if it can be, else why not.
@@ -932,21 +1177,103 @@ static Str wtplan(Engine *e, Arena *a, Arena scratch, Json *ask, Str cwd, WtSess
     if (taken != WT_FREE) {
         return wttakenwhy(e, a, taken, name);
     }
-
-    wt->name   = clone(a, name);
-    wt->main   = clone(a, p.main);
-    wt->branch = concat(a, wtprefix(e), name);
-    wt->base   = clone(a, p.base);
-    wt->oid    = clone(a, p.oid);
-    wt->src    = clone(a, p.h.root);
-    wt->path   = wtpath(a, wt->main, name, win);
-    *wcwd      = wt->path;
-    if (p.sub.len) {
-        Str sub = wtnative(&keep, p.sub, win);
-        *wcwd = concat(a, concat(a, wt->path, win ? Str("\\") : Str("/")), sub);
-    }
-    wtignore(e->os, scratch, wt->path);
+    wtfill(e, a, scratch, &p, name, wt, wcwd);
     return {};
+}
+
+// A subagent's worktree (task {worktree}), from its parent's folder,
+// cwd, as wtplan's: named after its task's description, desc, with -2
+// to -9 after it should that be taken, else at random. recs is the
+// names that sessions record, read once for the batch (wtrecords).
+// wt->src is the parent's checkout, which its grants are mapped from.
+static Str wttask(Engine *e, Arena *a, Arena scratch, Str cwd, Str desc,
+                  Slice<WtName> *recs, WtSess *wt, Str *wcwd)
+{
+    b32     win  = HOST_WINDOWS;
+    Arena   keep = carve(&scratch, 1<<16);
+    WtPlace p    = wtplace(e->os, &keep, scratch, cwd, win);
+    if (p.err.len && !p.h.repo) {
+        // Offered before there was one (wtoffer): say how to make it
+        return concat(a, p.err, ": git init and commit, then start it again");
+    } else if (p.err.len && !p.oid.len && p.base.len) {
+        return concat(a, p.err, ": commit, then start it again");
+    } else if (p.err.len) {
+        return clone(a, p.err);
+    }
+    Str name = wtslug(&keep, desc, WT_NAMEMAX);
+    if (!wtname(name) || wttaken(e, scratch, &p, name, recs)!=WT_FREE) {
+        name = {};
+    }
+    Str stem = wtslug(&keep, desc, WT_NAMEMAX-2);  // room for -N
+    for (i32 n = 2; !name.len && stem.len && n<=9; n++) {
+        Buf b(&keep, WT_NAMEMAX + 1);
+        print(&b, stem);
+        putbyte(&b, '-');
+        print(&b, (i64)n);
+        Str next = finish(&b);
+        if (wtname(next) && wttaken(e, scratch, &p, next, recs)==WT_FREE) {
+            name = next;
+        }
+    }
+    name = name.len ? name : wtsuggest(e, &keep, scratch, &p, recs);
+    if (!name.len) {
+        return "no free name was found for the worktree";
+    }
+    wtfill(e, a, scratch, &p, name, wt, wcwd);
+    return {};
+}
+
+// Whether task may start a subagent in a worktree from a folder: one in
+// a repository with a main checkout, not a submodule's or a bare
+// repository's worktree, or in none yet, which a new project's first
+// turn may make before it starts subagents. What may change, as the
+// repository itself, an operation under way or an unborn HEAD, is
+// checked when it is called (wttask).
+static b32 wtoffer(Os *os, Arena scratch, Str cwd, b32 win)
+{
+    GitHead h = githead(os, &scratch, cwd, {}, win);
+    if (!h.repo) {
+        return 1;
+    } else if (h.reftable) {
+        return 0;
+    }
+    Str root = normpath(&scratch, h.root, ".", win);
+    Str gd   = normpath(&scratch, h.gitdir, ".", win);
+    Str own  = normpath(&scratch, root, ".git", win);
+    return (win ? equalfold(gd, own) : gd==own) || memmain(os, &scratch, root, win).len;
+}
+
+// A path of a session's, whose checkout is from (null if none), as the
+// worktree subagent to has it (wtinto): to any other, as it is.
+static Str wtfor(Session *to, Arena *a, Str from, Str path)
+{
+    if (!to->wt.name.len || !to->psid.len || to->wt.from.len || !path.len) {
+        return path;
+    }
+    return wtinto(a, path, from, to->wt.main, to->wt.path, HOST_WINDOWS);
+}
+
+// A worktree subagent, s, started by p: listed with its parent and their
+// parent, whose turns' ends may find its branch merged.
+static void wtkidput(Session *s, Session *p)
+{
+    Engine *e = s->e;
+    WtKid   k = {};
+    k.sid    = clone(&e->perm, s->sid);
+    k.parent = clone(&e->perm, p->sid);
+    k.grand  = p->psid.len ? clone(&e->perm, p->psid) : Str{};
+    e->wtkids = push(&e->perm, e->wtkids, k);
+}
+
+// Whether a session has a worktree subagent below it, as wtkids lists.
+static b32 wtkidof(Engine *e, Str sid)
+{
+    for (iz i = 0; i < e->wtkids.len; i++) {
+        if (e->wtkids[i].parent==sid || e->wtkids[i].grand==sid) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // A new session's worktree (new {worktree: {name?}}), from the folder
@@ -1119,6 +1446,12 @@ static Str wtpromptline(Session *s, Arena *a)
                   "or when asked, report it to that session with send_message: "
                   "the branch, its commits and what they change, so that it "
                   "can review and merge them.");
+    } else if (s->psid.len && !s->wt.from.len) {
+        // A subagent's (task {worktree})
+        print(&b, " The agent that started you reviews this branch and merges "
+                  "it: commit your work on it before you report, and name the "
+                  "branch and its commits in your report. What you leave "
+                  "uncommitted is not merged.");
     }
     return finish(&b);
 }
@@ -1191,6 +1524,9 @@ static void wtready(Session *s, Arena scratch)
     if (built && s->shellwarn.len) {
         note(s, scratch, "warn", s->shellwarn);
     }
+    if (built) {
+        loadheed(s, scratch);
+    }
 }
 
 // Ask git to make a session's worktree: null if asked, else why not.
@@ -1216,7 +1552,10 @@ static Str wtask(Session *s, Arena scratch)
 static b32 wtgate(Session *s, Arena scratch, b32 turn)
 {
     Engine *e = s->e;
-    if (!s->wt.name.len || s->readonly) {
+    if (turn && wtholding(e, s->sid)) {
+        setstate(s, S_WORKTREE);  // until wtdone
+        return 0;
+    } else if (!s->wt.name.len || s->readonly) {
         return 1;
     } else if (wtexists(e, scratch, &s->wt) && !wtjobfor(e, s->wt.path)) {
         wtready(s, scratch);
@@ -1244,8 +1583,7 @@ static Slice<Str> wtrecorders(Engine *e, Arena *a, Str path)
         if (!d->isdir || !validsid(d->name)) continue;
         Arena  t   = *a;
         Str    log = join(&t, join(&t, dir, d->name), "events.jsonl");
-        Read   rd  = os_readat(e->os, &t, log, 0, 4096);
-        EvRec  rec = evparse(&t, cut(rd.data, '\n').head);
+        EvRec  rec = evparse(&t, loghead(e->os, &t, log).head);
         WtSess wt  = rec.ok && rec.ev==EV_SESSION ? wtfrom(&t, jsonget(rec.root, "worktree"))
                                                   : WtSess{};
         if (wt.path == path) {
@@ -1258,9 +1596,21 @@ static Slice<Str> wtrecorders(Engine *e, Arena *a, Str path)
 // A worktree made, or not: the sessions in it go on, and those waiting
 // for it begin their turns, or end them with git's reason. Made, it is
 // no longer marked as removed or kept.
+static void wtforget(Engine *e, Str path)
+{
+    for (iz i = 0; i < e->wtwaits.len; i++) {
+        if (e->wtwaits[i].path == path) {
+            e->wtwaits[i] = e->wtwaits[e->wtwaits.len-1];
+            e->wtwaits.len--;
+            return;
+        }
+    }
+}
+
 static void wtmade(Engine *e, Arena scratch, Str sid, Str path, b32 ok, Str err)
 {
     wtsay(e, scratch, sid, path, ok ? Str("made") : Str("failed"), {}, err, {});
+    wtforget(e, path);
     Slice<Str> sids = ok ? wtrecorders(e, &scratch, path) : Slice<Str>{};
     for (iz i = 0; i < sids.len; i++) {
         sidecarput(e, scratch, sids[i], "worktree", {});
@@ -1275,6 +1625,9 @@ static void wtmade(Engine *e, Arena scratch, Str sid, Str path, b32 ok, Str err)
             if (ok && s->wtdefer) {
                 wtready(s, a);
             }
+            if (ok && wtkid(s) && !s->intask && !busy(s)) {
+                wtend(e, s->sid);  // a subagent done meanwhile (cancelled)
+            }
         } else if (ok) {
             setstate(s, S_IDLE);
             turnready(s, a);  // through the gate again, as it may be gone
@@ -1282,6 +1635,17 @@ static void wtmade(Engine *e, Arena scratch, Str sid, Str path, b32 ok, Str err)
             setstate(s, S_IDLE);
             Str why = concat(&a, "the worktree cannot be made: ", err);
             endturn(s, a, "error", why);
+        }
+    }
+}
+
+static void wtkiddrop(Engine *e, Str sid)
+{
+    for (iz i = 0; i < e->wtkids.len; i++) {
+        if (e->wtkids[i].sid == sid) {
+            e->wtkids[i] = e->wtkids[e->wtkids.len-1];
+            e->wtkids.len--;
+            return;
         }
     }
 }
@@ -1297,12 +1661,37 @@ static void wtremoved(Engine *e, Arena scratch, Json *answer)
     Str why  = ok ? jsonstr(jsonget(answer, "why")) : Str("error");
     Str path = jsonstr(jsonget(answer, "path"));
     Str tip  = jsonstr(jsonget(answer, "tip"));
+    if (did == "waiting") {
+        // Merged mode, its branch not merged yet: nothing changed, so no
+        // news and no mark, only what to try again once it moves
+        wtforget(e, path);
+        WtWait wait = {};
+        wait.path = clone(&e->perm, path);
+        wait.base = clone(&e->perm, jsonstr(jsonget(answer, "baseoid")));
+        wait.tip  = clone(&e->perm, tip);
+        e->wtwaits = push(&e->perm, e->wtwaits, wait);
+        for (Session *s = e->sessions; s; s = s->next) {
+            if (s->wt.path==path && s->state==S_WORKTREE) {
+                Arena a = scratch;
+                setstate(s, S_IDLE);
+                turnready(s, a);
+            }
+        }
+        return;
+    }
     wtsay(e, scratch, jsonstr(jsonget(answer, "sid")), path, did, why,
           jsonstr(jsonget(answer, "err")), jsonstr(jsonget(answer, "branch")));
+    wtforget(e, path);
     Str        mark = did=="kept" ? Str("kept") : gitoid(tip) ? tip : Str("gone");
     Slice<Str> sids = wtrecorders(e, &scratch, path);
     for (iz i = 0; i < sids.len; i++) {
         sidecarput(e, scratch, sids[i], "worktree", mark);
+    }
+    Str branch = jsonstr(jsonget(answer, "branch"));
+    if (did!="kept" && (!branch.len || branch=="deleted")) {
+        for (iz i = 0; i < sids.len; i++) {
+            wtkiddrop(e, sids[i]);  // nothing of it left to merge
+        }
     }
     for (Session *s = e->sessions; s; s = s->next) {
         if (s->wt.path==path && s->state==S_WORKTREE) {
@@ -1313,14 +1702,48 @@ static void wtremoved(Engine *e, Arena scratch, Json *answer)
     }
 }
 
+// Whether a scanned session is sid or below it.
+static b32 scanunder(SessScan *sc, iz i, Str sid)
+{
+    for (i32 n = 0; i>=0 && n<=TASK_DEPTH+8; n++) {
+        ListEntry *en = &sc->list[i];
+        if (en->sid == sid) {
+            return 1;
+        }
+        iz *p = en->parent.len ? upsert(&sc->bysid, en->parent, (Arena *)0) : 0;
+        i = p ? *p : -1;
+    }
+    return 0;
+}
+
+// Whether a scanned session is a subagent in a worktree of its own.
+static b32 scankid(ListEntry *en)
+{
+    return en->wt.name.len && en->parent.len && !en->wt.src.len;
+}
+
+enum : i32 {
+    WT_ENDTRIES = 30,       // times a merged pass waits for a session to settle
+    WT_ENDWAIT  = 2*SEC,    // between them
+};
+
 // Worktrees no session needs any longer, removed: those of the sessions
 // due (wtdue), or of all sessions ("" in it, as the engine starts), and
 // of those deleted (wtgone). One goes once every session recording it,
 // or working in it, is archived or in the Trash (it or an ancestor:
 // scanaside) or deleted, open in no other process, and idle here, which
-// is then parked, so that its MCP servers let go of the folder. As the
-// engine starts, a worktree marked removed or kept (the worktree
-// sidecar) is left alone, unless it is back, made again by hand.
+// is then parked, so that its MCP servers let go of the folder. A due
+// session names its own worktree, the one it works in, and those of
+// its descendants. As the engine starts, a worktree marked removed or
+// kept (the worktree sidecar) is left alone, unless it is back, made
+// again by hand.
+//
+// Subagents' worktrees, of the sessions in wtends and below them, go
+// once merged: in merged mode, once every session recording or working
+// in one is a finished subagent (idle, its task done), and, should its
+// branch have commits, its parent is idle too, so not while that turn
+// still works in it. One that git found unmerged waits until its base
+// or its branch moves (wtwaits).
 static void wtsweep(Engine *e, Arena scratch)
 {
     b32 win = HOST_WINDOWS;
@@ -1331,6 +1754,7 @@ static void wtsweep(Engine *e, Arena scratch)
     SessScan       sc    = scansessions(e, &scratch);
     Slice<WtSess>  cands = {};
     Slice<b32>     named = {};  // by a session due, or deleted
+    Slice<iz>      ended = {};  // by a session in wtends: its index, else -1
     for (iz k = 0; k < sc.list.len + e->wtgone.len; k++) {
         WtSess *wt   = k<sc.list.len ? &sc.list[k].wt : &e->wtgone[k-sc.list.len];
         b32     gone = k >= sc.list.len;
@@ -1341,6 +1765,7 @@ static void wtsweep(Engine *e, Arena scratch)
         if (wt->name.len && at<0) {
             cands = push(&scratch, cands, *wt);
             named = push(&scratch, named, gone);
+            ended = push(&scratch, ended, (iz)-1);
         } else if (at >= 0) {
             named[at] |= gone;
         }
@@ -1352,20 +1777,64 @@ static void wtsweep(Engine *e, Arena scratch)
             Str p = normpath(&scratch, cands[i].path, ".", win);
             named[i] |= sc.list[*at].wt.path==cands[i].path || within(p, cwd, win);
         }
+        for (iz j = 0; at && j<sc.list.len; j++) {
+            // Its descendants' too, as an archive or the Trash takes them
+            for (iz i = 0; sc.list[j].wt.name.len && i<cands.len; i++) {
+                named[i] |= sc.list[j].wt.path==cands[i].path &&
+                            scanunder(&sc, j, e->wtdue[d]);
+            }
+        }
+    }
+    Slice<WtEnd> ends = e->wtends;
+    b32          any  = 0;  // every subagent's
+    for (iz d = 0; d < ends.len; d++) {
+        any |= !ends[d].sid.len;
+    }
+    for (iz j = 0; ends.len && j<sc.list.len; j++) {
+        ListEntry *en = &sc.list[j];
+        if (!scankid(en)) {
+            continue;
+        }
+        iz by = -1;
+        for (iz d = 0; by<0 && d<ends.len; d++) {
+            by = !ends[d].sid.len || scanunder(&sc, j, ends[d].sid) ? d : -1;
+        }
+        for (iz i = 0; by>=0 && i<cands.len; i++) {
+            ended[i] = en->wt.path==cands[i].path && ended[i]<0 ? by : ended[i];
+        }
+        b32 listed = 0;
+        for (iz i = 0; i < e->wtkids.len; i++) {
+            listed |= e->wtkids[i].sid == en->sid;
+        }
+        if (any && !listed) {
+            // As the engine starts: whose turns' ends may merge it
+            iz *p  = upsert(&sc.bysid, en->parent, (Arena *)0);
+            WtKid k = {};
+            k.sid    = clone(&e->perm, en->sid);
+            k.parent = clone(&e->perm, en->parent);
+            k.grand  = p && sc.list[*p].parent.len ? clone(&e->perm, sc.list[*p].parent)
+                                                   : Str{};
+            e->wtkids = push(&e->perm, e->wtkids, k);
+        }
     }
     e->wtdue.len  = 0;
     e->wtgone.len = 0;
+    e->wtends     = {};
+    i64 now       = os_ticks(e->os);
 
     for (iz c = 0; c < cands.len; c++) {
         WtSess *wt = &cands[c];
-        if ((!all && !named[c]) || wtjobfor(e, wt->path)) {
+        b32     merge = ended[c]>=0 && !named[c];
+        if ((!all && !named[c] && !merge) || wtjobfor(e, wt->path)) {
             continue;
         }
         Arena           t      = scratch;
         Str             p      = normpath(&t, wt->path, ".", win);
         b32             ok     = 1;
         b32             marked = 1;  // every session recording it is
+        b32             settle = 0;  // a session to wait for a moment
         Str             sid    = {};
+        Str             parent = {};
         Slice<Session*> parks  = {};
         for (iz i = 0; ok && i<sc.list.len; i++) {
             ListEntry *en  = &sc.list[i];
@@ -1374,16 +1843,62 @@ static void wtsweep(Engine *e, Arena scratch)
                 continue;
             }
             sid     = rec && !sid.len ? en->sid : sid;
+            parent  = rec && !parent.len ? en->parent : parent;
             marked &= !rec || sidecarget(e, &t, en->sid, "worktree", 128).data!=0;
-            Session *s = findsession(e, en->sid);
-            ok = scanaside(&sc, i) && !en->locked && (!s || (!s->readonly && parkable(s)));
+            Session *s    = findsession(e, en->sid);
+            b32      idle = !s || (!s->readonly && parkable(s));
+            if (merge) {
+                // Only finished subagents, none aside (the archive rule)
+                ok = !scanaside(&sc, i) && !en->locked && en->parent.len && idle &&
+                     (!s || !s->wtcheck);
+                settle |= !ok && s && !busy(s) && !en->locked;
+            } else {
+                ok = scanaside(&sc, i) && !en->locked && idle;
+            }
             if (s && ok) {
                 parks = push(&t, parks, s);
             }
         }
         b32 there = wtexists(e, t, wt);  // not what a removal left
         b32 kept  = sid.len && gitclean(sidecarget(e, &t, sid, "worktree", 128))=="kept";
-        if (!ok || (!named[c] && marked && (!there || kept))) {
+        Str tipnow = {};  // merged mode: the branch's commit, by the refs
+        if (merge && ok && !kept) {
+            Arena oids = carve(&t, 256);  // apart from the scratch they are read in
+            Str   git  = gitcommon(e->os, &t, join(&t, wt->main, ".git"), win);
+            Str   ref  = concat(&t, "refs/heads/", wt->branch);
+            Str   bref = concat(&t, "refs/heads/", wt->base);
+            Str   tip  = gitrefoid(e->os, &oids, t, git, ref);
+            Str   base = wt->base.len ? gitrefoid(e->os, &oids, t, git, bref) : Str{};
+            tipnow = tip;
+            if (!there && !tip.len) {
+                wtkiddrop(e, sid);  // nothing left of it
+                continue;
+            }
+            for (iz i = 0; i < e->wtwaits.len; i++) {
+                WtWait *w = &e->wtwaits[i];
+                ok &= !(w->path==wt->path && tip.len && w->tip==tip && w->base==base);
+            }
+            // With commits, not in its parent's turn, which may still
+            // build or test in it, nor while it is open elsewhere
+            iz      *at = parent.len ? upsert(&sc.bysid, parent, (Arena *)0) : 0;
+            Session *ps = parent.len ? findsession(e, parent) : 0;
+            b32      busyp = (ps && busy(ps)) || (at && sc.list[*at].locked);
+            ok &= tip==wt->oid || !busyp;
+        }
+        b32 again = merge && !ok && settle && ends[ended[c]].tries<WT_ENDTRIES;
+        for (iz i = 0; again && i<e->wtends.len; i++) {
+            again = e->wtends[i].sid != ends[ended[c]].sid;
+        }
+        if (again) {
+            WtEnd d = ends[ended[c]];
+            d.tries++;
+            d.sid = d.sid.len ? clone(&e->perm, d.sid) : Str{};
+            e->wtends   = push(&e->perm, e->wtends, d);
+            e->wtendsat = now + WT_ENDWAIT;  // a title or a notice, settling
+        }
+        if (!ok || (merge && kept)) {
+            continue;
+        } else if (!named[c] && !merge && marked && (!there || kept)) {
             continue;  // as the engine starts: removed, or kept, before
         }
         for (iz i = 0; i < parks.len; i++) {
@@ -1396,6 +1911,8 @@ static void wtsweep(Engine *e, Arena scratch)
         sp.branch = wt->branch;
         sp.base   = wt->base;
         sp.oid    = wt->oid;
+        sp.merged = merge;
+        sp.holds  = merge && !(tipnow==wt->oid) ? parent : Str{};
         wtqueue(e, t, WT_REMOVE, &sp);  // if it cannot, the next sweep tries
     }
 }
@@ -1410,8 +1927,7 @@ static void wtrestore(Engine *e, Arena scratch, Str sid)
         return;
     }
     Str    log = sidecarpath(&scratch, e, sid, "events.jsonl");
-    Read   rd  = os_readat(e->os, &scratch, log, 0, 4096);
-    EvRec  rec = evparse(&scratch, cut(rd.data, '\n').head);
+    EvRec  rec = evparse(&scratch, loghead(e->os, &scratch, log).head);
     WtSess wt  = rec.ok && rec.ev==EV_SESSION ? wtfrom(&scratch, jsonget(rec.root, "worktree"))
                                               : WtSess{};
     if (!wt.name.len || (wtexists(e, scratch, &wt) && !wtjobfor(e, wt.path))) {
@@ -1429,14 +1945,215 @@ static void wtrestore(Engine *e, Arena scratch, Str sid)
     wtqueue(e, scratch, WT_MAKE, &sp);
 }
 
+// Subagents' worktrees
+//
+// A subagent started in a worktree of its own (task {worktree}) commits
+// its work on its branch, which its parent reviews and merges. As it
+// reports, a check job says what it left there, for a line after its
+// report: its commits, and the files it did not commit. The check only
+// reads, as a turn may begin in the worktree while it runs: a message
+// starts one, which waits at the gate for the job, as for any.
+
+// Whether a session is a subagent in a worktree of its own: not a side
+// chat's, which is a copy of another's.
+static b32 wtkid(Session *s)
+{
+    return s->wt.name.len && s->psid.len && !s->wt.from.len;
+}
+
+// Sessions whose worktrees, and their descendants', may go once their
+// branches are merged (wtsweep).
+static void wtend(Engine *e, Str sid)
+{
+    WtEnd d = {};
+    d.sid = sid.len ? clone(&e->perm, sid) : Str{};
+    e->wtends   = push(&e->perm, e->wtends, d);
+    e->wtendsat = 0;  // at once
+}
+
+static Str wtshort(Str oid)
+{
+    return takehead(oid, 7);
+}
+
+// The start of a worktree subagent's line: where it worked.
+static void wtlinehead(Buf *b, WtSess *wt)
+{
+    print(b, "[It worked in the worktree ");
+    print(b, wt->path);
+    print(b, ", on the branch ");
+    print(b, wt->branch);
+    print(b, ", cut from ");
+    if (wt->base.len) {
+        print(b, wt->base);
+        print(b, " at ");
+    }
+    print(b, wtshort(wt->oid));
+}
+
+// A worktree subagent's line, git's check not run: its branch's commit,
+// as the refs have it. Its worktree is not made yet while its prefix
+// waits for it (wtdefer), though git may have begun.
+static Str wtfallback(Session *s, Arena *a)
+{
+    Engine *e   = s->e;
+    b32     win = HOST_WINDOWS;
+    Arena   t   = carve(a, 1<<16);  // apart from the line, built in a
+    Arena   oid = carve(&t, 128);   // apart from the scratch it is read in
+    Str     git = gitcommon(e->os, &t, join(&t, s->wt.main, ".git"), win);
+    Str     ref = concat(&t, "refs/heads/", s->wt.branch);
+    Str     tip = gitrefoid(e->os, &oid, *a, git, ref);  // packed-refs past t
+    Buf     b(a, 512 + s->wt.path.len + 2*s->wt.branch.len);
+    if ((s->wtdefer || !wtexists(e, t, &s->wt)) && (!tip.len || tip==s->wt.oid)) {
+        print(&b, "[Its worktree, ");
+        print(&b, s->wt.path);
+        print(&b, ", was not made yet, so its branch, ");
+        print(&b, s->wt.branch);
+        print(&b, ", has no commits.]");
+        return finish(&b);
+    }
+    wtlinehead(&b, &s->wt);
+    if (tip.len) {
+        print(&b, "; the branch is at ");
+        print(&b, wtshort(tip));
+        print(&b, ".]");
+    } else {
+        print(&b, "; the branch is gone.]");
+    }
+    return finish(&b);
+}
+
+// A worktree subagent's line from git's check of its worktree, and
+// whether nothing in it is to be merged, so that it goes at once.
+static Str wtcheckline(Session *s, Arena *a, Json *ans, b32 *none)
+{
+    Str did     = jsonstr(jsonget(ans, "did"));
+    Str tip     = jsonstr(jsonget(ans, "tip"));
+    i64 commits = jsonint(jsonget(ans, "commits"), -1);
+    i64 dirty   = jsonint(jsonget(ans, "dirty"), -1);
+    Str head    = jsonstr(jsonget(ans, "head"));
+    Str headoid = jsonstr(jsonget(ans, "headoid"));
+    *none = 0;
+    if (jsonint(jsonget(ans, "ok"), 0)!=1 || commits<0 || (did!="gone" && dirty<0)) {
+        return wtfallback(s, a);
+    }
+
+    Buf b(a, 1024 + s->wt.path.len + 2*s->wt.branch.len + head.len);
+    wtlinehead(&b, &s->wt);
+    print(&b, ": ");
+    if (did == "gone") {
+        print(&b, commits ? Str("") : Str("no commits, "));
+        if (commits) {
+            print(&b, commits);
+            print(&b, commits==1 ? Str(" commit, ") : Str(" commits, "));
+            print(&b, "the branch now at ");
+            print(&b, wtshort(tip));
+            print(&b, ", ");
+        }
+        print(&b, "but the worktree is gone.]");
+        return finish(&b);
+    } else if (!commits && !dirty && !head.len) {
+        *none = 1;
+        print(&b, "no commits and nothing uncommitted, so the worktree and "
+                  "the branch are being removed.]");
+        return finish(&b);
+    }
+    if (!commits) {
+        print(&b, "no commits");
+    } else {
+        print(&b, commits);
+        print(&b, commits==1 ? Str(" commit, the branch now at ")
+                             : Str(" commits, the branch now at "));
+        print(&b, wtshort(tip));
+    }
+    if (!dirty) {
+        print(&b, ", nothing left uncommitted");
+    } else {
+        print(&b, ", ");
+        print(&b, dirty);
+        print(&b, dirty==1 ? Str(" file changed but not committed, which stays")
+                           : Str(" files changed but not committed, which stay"));
+        print(&b, " in the worktree");
+    }
+    if (head == "(detached)") {
+        print(&b, "; the worktree is no longer on the branch: its HEAD is "
+                  "detached at ");
+        print(&b, wtshort(headoid));
+    } else if (head.len) {
+        print(&b, "; the worktree is no longer on the branch but on ");
+        print(&b, head);
+        print(&b, ", at ");
+        print(&b, wtshort(headoid));
+    }
+    print(&b, ".]");
+    return finish(&b);
+}
+
+// Ask git to check a worktree subagent's worktree, its task done, before
+// it reports: whether asked. Not when a job for the worktree is under
+// way, whose answer would be taken for the check's (wtqueue).
+static b32 wtcheckask(Session *s, Arena scratch)
+{
+    Engine *e = s->e;
+    if (!wtkid(s) || e->quitting || wtjobfor(e, s->wt.path) ||
+            !wtexists(e, scratch, &s->wt)) {
+        return 0;
+    }
+    WtSpec sp = {};
+    sp.sid    = s->sid;
+    sp.main   = s->wt.main;
+    sp.path   = s->wt.path;
+    sp.branch = s->wt.branch;
+    sp.base   = s->wt.base;
+    sp.oid    = s->wt.oid;
+    if (wtqueue(e, scratch, WT_CHECK, &sp).len) {
+        return 0;
+    }
+    s->wtcheck = 1;
+    return 1;
+}
+
+// git's check of a subagent's worktree: turns waiting at the gate for it
+// go on, and unless the subagent reported already (cancelled), or one
+// of its own turns began meanwhile, whose end checks again, it reports,
+// with a line on what it left. With nothing to merge, the worktree and
+// its branch go at once.
+static void wtchecked(Engine *e, Arena scratch, Json *answer)
+{
+    Str      path = jsonstr(jsonget(answer, "path"));
+    Session *c    = findsession(e, jsonstr(jsonget(answer, "sid")));
+    b32      mine = c && c->wtcheck && c->wt.path==path;
+    if (mine) {
+        c->wtcheck = 0;
+    }
+    for (Session *s = e->sessions; s; s = s->next) {
+        if (s->wt.path==path && s->state==S_WORKTREE) {
+            Arena a = scratch;
+            setstate(s, S_IDLE);
+            turnready(s, a);
+        }
+    }
+    if (!mine || !c->intask || busy(c) || c->wtcheck) {
+        return;
+    }
+    b32 none = 0;
+    Str line = wtcheckline(c, &scratch, answer, &none);
+    taskreport(c, scratch, "done", {}, line);
+    if (none) {
+        wtend(e, c->sid);
+    }
+}
+
 // The worker's answer to a job.
 static void wtdone(Engine *e, Arena scratch, Str answer)
 {
     JsonDoc d    = jsonparse(&scratch, answer);
     i64     id   = jsonint(jsonget(d.root, "id"), 0);
     Str     kind = jsonstr(jsonget(d.root, "kind"));
+    Str     held = {};
     for (iz i = 0; i < e->wtjobs.len; i++) {
         if (e->wtjobs[i].id == id) {
+            held = e->wtjobs[i].holds;
             e->wtjobs[i] = e->wtjobs[e->wtjobs.len-1];
             e->wtjobs.len--;
             break;
@@ -1444,10 +2161,17 @@ static void wtdone(Engine *e, Arena scratch, Str answer)
     }
     if (kind == "remove") {
         wtremoved(e, scratch, d.root);
+    } else if (kind == "check") {
+        wtchecked(e, scratch, d.root);
     } else {
         b32 ok = jsonint(jsonget(d.root, "ok"), 0) == 1;
         wtmade(e, scratch, jsonstr(jsonget(d.root, "sid")),
                jsonstr(jsonget(d.root, "path")), ok, jsonstr(jsonget(d.root, "err")));
+    }
+    Session *h = held.len ? findsession(e, held) : 0;
+    if (h && h->state==S_WORKTREE && !wtholding(e, held)) {
+        setstate(h, S_IDLE);
+        turnready(h, scratch);  // a turn held for the removal goes on
     }
 }
 
@@ -1467,4 +2191,22 @@ static void wtquit(Engine *e)
         __atomic_store_n(&w->quit, 1, __ATOMIC_RELEASE);
         mailpoke(w->req);
     }
+}
+
+// The engine stops, and waits a while for removals: subagents' trees
+// whose branches a turn just merged (wtends), as `prospero run` stops
+// right after that turn, and the jobs removing them. A job to make or
+// check a worktree, which a hook may slow, stops it all at once
+// (wtquit). Whether to wait for git still.
+static b32 wtquitting(Engine *e)
+{
+    GitWork *w       = e->wt;
+    b32      stopped = w && w->started && gitquitting(w);
+    for (iz i = 0; !stopped && i<e->wtjobs.len; i++) {
+        if (e->wtjobs[i].kind != WT_REMOVE) {
+            wtquit(e);
+            stopped = 1;
+        }
+    }
+    return !stopped && (e->wtjobs.len || e->wtends.len);
 }

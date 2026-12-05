@@ -93,6 +93,16 @@ def sc_remote_big(model, n, req):
     yield from finish(model)
 
 
+def sc_remote_flood(model, n, req):
+    """An answer of 24 MB in 64 kB pieces, as fast as they go: a stream
+    that fills any client's queue that takes it slowly."""
+    yield S.head()
+    for i in range(384):
+        words = " ".join(hashlib.sha256(f"{i}.{k}".encode()).hexdigest() for k in range(1000))
+        yield S.data(chunk(model, {"content": f"<{i}> {words}\n"}))
+    yield from finish(model)
+
+
 def sc_remote_search(model, n, req):
     """A web search, then what it found."""
     if n == 0:
@@ -102,10 +112,46 @@ def sc_remote_search(model, n, req):
             fake_provider.tool_results(req)))
 
 
+FETCHURL = "https://docs.example.com/relayed/page"
+
+
+def sc_remote_fetch(model, n, req):
+    """A web page read, then what it said."""
+    if n == 0:
+        yield from fake_provider.tool(model, n, "web_fetch", {"url": FETCHURL})
+    else:
+        yield from fake_provider.answer(model, "Heard: " + " | ".join(
+            fake_provider.tool_results(req)))
+
+
+def sc_remote_skill(model, n, req):
+    """The skill notes, then its ref.txt read from where it was copied,
+    then what both said; a prompt that invokes a skill, just answered."""
+    u = fake_provider.last_user_text(req) or ""
+    k = fake_provider.since_user(req)
+    if u.startswith("<skill"):
+        yield from fake_provider.answer(model, "Invoked.")
+    elif k == 0:
+        yield from fake_provider.tool(model, n, "skill", {"name": "notes", "args": "the args"})
+    elif k == 1:
+        base = ""
+        for line in fake_provider.tool_results(req)[0].split("\n"):
+            if line.startswith("Base directory for this skill: "):
+                base = line.split(": ", 1)[1]
+        yield from fake_provider.tool(model, n, "read", {"path": base + "/ref.txt"})
+    else:
+        yield from fake_provider.answer(model, "Heard: " + " | ".join(
+            fake_provider.tool_results(req)))
+
+
+fake_provider.SCENARIOS["remote_skill"] = sc_remote_skill
 fake_provider.SCENARIOS["remote_slow"] = sc_remote_slow
 fake_provider.SCENARIOS["remote_search"] = sc_remote_search
+fake_provider.SCENARIOS["remote_fetch"] = sc_remote_fetch
 fake_provider.SCENARIOS["remote_tool"] = sc_remote_tool
+fake_provider.SCENARIOS["relay_inline"] = fake_provider.sc_an_plain
 fake_provider.SCENARIOS["remote_big"] = sc_remote_big
+fake_provider.SCENARIOS["remote_flood"] = sc_remote_flood
 fake_provider.SCENARIOS["remote_an"] = fake_provider.sc_an_plain
 
 
@@ -451,7 +497,8 @@ def durable(lines, sid):
 
 
 # The last line of a subagent's call: how long it worked.
-WORKED = re.compile(r"\n\n\[The subagent worked for [0-9][0-9. a-z]*\.\]\Z")
+WORKED = re.compile(r"\n\n\[The subagent worked for [0-9][0-9. a-z]*\."
+                    r"( Its context peaked at [^]\n]* requests?\.)?\]\Z")
 
 
 def report(text):
@@ -631,6 +678,8 @@ def attach_reconnect(t):
     t.check(h.get("proto") == 0 and "host" in h.get("caps", []), f"hello: {h}")
     t.check({"list", "open", "file", "draft"} <= set(h.get("cmds", [])) and
             "subagents" in h.get("caps", []), f"hello names its commands: {h}")
+    # and whether it has pseudoconsoles, for Terminal tabs (XP has none)
+    t.check(h.get("pty") == 1, f"hello's pty: {h}")
     pids = t.hostpids()
     t.check(len(pids) == 1, f"one host registered: {pids}")
     r = c.call("new", cwd=t.work, prompt="go", attended=1)
@@ -1195,6 +1244,8 @@ def checkup(t, c, up):
     # and its home, by which the GUI knows a Windows host and shows ~
     home = up.get("home", "")
     t.check(home and os.path.samefile(home, os.path.expanduser("~")), f"up's home: {up}")
+    # and no pty, which it passes on only as 0, a host with none
+    t.check("pty" not in up, f"up's pty: {up}")
 
 
 @scenario
@@ -1543,6 +1594,192 @@ def file_cmd(t):
 
 
 @scenario
+def fs_cmd(t):
+    """fs.read and fs.stat through the host, with no session: any file by
+    absolute path, in parts, in base64, exactly; paths' types in order;
+    a relative path refused."""
+    c = Client(t)
+    s = c.attach()
+    hello = c.call("hello")
+    t.check(hello.get("ok") == 1, f"hello: {hello}")
+    caps = [r for r in c.all() if r.get("ev") == "hello"]
+    t.check(caps and "fs" in caps[-1].get("caps", []) and
+            "fs.read" in caps[-1].get("cmds", []), "the fs cap and commands")
+    blob = bytes(range(256)) * 40 + b"a\r\nb\r\n\xe2\x82"
+    path = os.path.join(t.work, "fs.bin")
+    with open(path, "wb") as f:
+        f.write(blob)
+    r = c.call("fs.read", path=path)
+    t.check(r.get("ok") == 1 and base64.b64decode(r.get("data", "")) == blob and
+            r.get("size") == len(blob) and r.get("more") == 0 and r.get("mtime", 0) > 0 and
+            r.get("path") == path and "sid" not in r,
+            f"whole: { {k: v for k, v in r.items() if k != 'data'} }")
+    got, off = b"", 0
+    while True:
+        p = c.call("fs.read", path=path, off=off, max=4000)
+        part = base64.b64decode(p.get("data", ""))
+        t.check(p.get("ok") == 1 and p.get("off") == off + len(part) and
+                len(part) == min(4000, len(blob) - off), f"a part at {off}")
+        got, off = got + part, p["off"]
+        if not p.get("more") or p.get("ok") != 1:
+            break
+    t.check(got == blob, "in parts")
+    st = c.call("fs.stat", paths=[path, t.work, os.path.join(t.work, "none"), "rel"])
+    types = [x.get("type") for x in st.get("stats", [])]
+    t.check(st.get("ok") == 1 and types == ["file", "dir", "missing", "bad"] and
+            st["stats"][0].get("size") == len(blob), f"fs.stat: {st}")
+    x = c.call("fs.read", path="rel/x")
+    t.check(x.get("ok") == 0 and "absolute" in x.get("err", ""), f"relative: {x}")
+    s.disconnect()
+
+
+@scenario
+def fs_busy(t):
+    """A part of a file as the GUI asks for it (FILES_PART, 256 KiB), its
+    reply over 340 kB in base64, to a client whose queue a busy stream
+    has filled, on a host that keeps what the i686 one does (16 MiB, its
+    reserve for replies 512 KiB): the reply comes, and the client is
+    never dropped as too far behind."""
+    keep = 16 << 20
+    env = dict(t.env, PROSPERO_TEST_KEEPMAX=str(keep))
+    blob = os.urandom(1 << 20)
+    path = os.path.join(t.work, "fs.bin")
+    with open(path, "wb") as f:
+        f.write(blob)
+    r = Raw(t, env)
+    try:
+        r.write(r.regular({"cmd": "hello", "id": 1, "proto": 0}))
+        regs = r.wait(2)
+        t.check(len(regs) == 2, f"hello: {regs}")
+        r.write(r.regular({"cmd": "new", "id": 2, "cwd": t.work, "prompt": "go",
+                           "model": t.model("remote_flood"), "attended": 1}))
+        # Until the host holds back live records for it, its queue full
+        # but for the reserve
+        deadline = time.monotonic() + 60
+        full = keep - keep // 32 - (128 << 10)
+        kept = 0
+        while kept < full and time.monotonic() < deadline:
+            r.write(HEAD.pack(KEEPALIVE, 0, 0, 0))  # acknowledging nothing
+            time.sleep(0.2)
+            kept = sum(13 + len(d) for d in r.wait(0, 0))
+        t.check(kept >= full, f"the stream filled its queue: {kept} bytes")
+        time.sleep(0.5)
+        n = len(r.wait(0, 0))
+        r.write(r.regular({"cmd": "fs.read", "id": 3, "path": path, "max": 256 << 10}))
+        deadline = time.monotonic() + 30
+        got = None
+        while got is None and time.monotonic() < deadline:
+            for d in r.wait(n + 1, 1)[n:]:
+                rec = json.loads(d)
+                if rec.get("ev") == "reply" and rec.get("id") == 3:
+                    got = rec
+        t.check(got and got.get("ok") == 1 and
+                base64.b64decode(got.get("data", "")) == blob[:256 << 10] and
+                got.get("more") == 1, f"the part: { {k: v for k, v in (got or {}).items() if k != 'data'} }")
+        with open(os.path.join(t.state, "run", "host.log"), encoding="utf-8") as f:
+            log = f.read()
+        t.check("fell too far behind" not in log, f"dropped: {log[-300:]!r}")
+    finally:
+        r.close()
+
+
+@scenario
+def fs_late(t):
+    """fs.read, fs.stat and dir are late commands at the host: a slow
+    read's reply comes after those of a quick read and a ring command
+    sent after it; with the late list held to 4 (PROSPERO_TEST_HOSTLATE),
+    six slow reads lose the two oldest, which say so, and the rest and a
+    ring command still answer. The slow read is a test hook
+    (PROSPERO_TEST_FSSTALL)."""
+    env = dict(t.env, PROSPERO_TEST_FSSTALL="slowfile=1500", PROSPERO_TEST_HOSTLATE="4")
+    slow = os.path.join(t.work, "slowfile.txt")
+    hello = os.path.join(t.work, "hello.txt")
+    for path, text in [(slow, "slow\n"), (hello, "hello\n")]:
+        with open(path, "w", newline="") as f:  # LF on Windows too
+            f.write(text)
+    c = Client(t)
+    s = c.attach(env=env)
+    t.check(c.call("hello").get("ok") == 1, "hello")
+
+    def send(cmd, **fields):
+        c.nextcmd += 1
+        obj = {"cmd": cmd, "id": c.nextcmd}
+        obj.update(fields)
+        s.command(obj)
+        return c.nextcmd
+
+    def reply(i, timeout=20):
+        return s.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i,
+                      timeout, f"reply {i}")
+
+    a = send("fs.read", path=slow)
+    b = send("fs.read", path=hello)
+    r = send("list")
+    got = [reply(i) for i in (a, b, r)]
+    t.check(all(g.get("ok") == 1 for g in got), f"replies: {got}")
+    order = [x.get("id") for x in s.records if x.get("ev") == "reply" and
+             x.get("id") in (a, b, r)]
+    t.check(order.index(a) == 2, f"slowfile's reply last: {order}")
+
+    ids = [send("fs.read", path=slow) for _ in range(6)]
+    res = [reply(i) for i in ids]
+    lost = [x.get("ok") == 0 and "lost" in x.get("err", "") for x in res]
+    t.check(lost == [True, True, False, False, False, False],
+            f"the two oldest lost: {[(x.get('ok'), x.get('err')) for x in res]}")
+    t.check(all(base64.b64decode(x.get("data", "")) == b"slow\n" for x in res[2:]),
+            "the rest read")
+    t.check(c.call("list").get("ok") == 1, "a ring command after")
+    time.sleep(0.5)
+    n = sum(1 for x in s.records if x.get("ev") == "reply" and x.get("id") in ids)
+    t.check(n == 6, f"each answered once: {n}")
+    s.disconnect()
+
+
+@scenario
+def fs_burst(t):
+    """Sixteen reads of a 4 MiB file at once, each at its own offset,
+    their replies far more than the host's inbox (PROSPERO_TEST_HOSTINBOX,
+    1 MiB) holds: each is answered exactly once, with its own part or
+    lost (the reply was lost: try again, which the engine sends for a
+    reply it could not post), and the host still answers after. Whether
+    the inbox overflows depends on scheduling, so the count is shown."""
+    env = dict(t.env, PROSPERO_TEST_HOSTINBOX=str(1 << 20))
+    blob = os.urandom(4 << 20)
+    path = os.path.join(t.work, "big.bin")
+    with open(path, "wb") as f:
+        f.write(blob)
+    c = Client(t)
+    s = c.attach(env=env)
+    t.check(c.call("hello").get("ok") == 1, "hello")
+    ids = []
+    offs = {}
+    for k in range(16):
+        c.nextcmd += 1
+        offs[c.nextcmd] = k * (256 << 10)
+        s.command({"cmd": "fs.read", "id": c.nextcmd, "path": path, "off": offs[c.nextcmd]})
+        ids.append(c.nextcmd)
+    oks = lost = 0
+    for i in ids:
+        r = s.wait(lambda r: r.get("ev") == "reply" and r.get("id") == i, 60, f"reply {i}")
+        if r.get("ok") == 1:
+            off = offs[i]
+            data = base64.b64decode(r.get("data", ""))
+            t.check(data and data == blob[off:off + len(data)] and r.get("off") == off + len(data),
+                    f"read {i} at {off}: {len(data)} bytes, off {r.get('off')}")
+            oks += 1
+        else:
+            t.check("lost" in r.get("err", ""), f"reply {i}: {r}")
+            lost += 1
+    t.check(c.call("hello").get("ok") == 1, "hello after")
+    time.sleep(0.5)
+    counts = [sum(1 for x in s.records if x.get("ev") == "reply" and x.get("id") == i)
+              for i in ids]
+    t.check(counts == [1] * 16, f"each answered once: {counts}")
+    print(f"  fs_burst: {oks} read, {lost} lost", flush=True)
+    s.disconnect()
+
+
+@scenario
 def stop_cmd(t):
     """The stop command, as the tray's "Stop all": the turn ends, and the
     engine runs on."""
@@ -1643,7 +1880,7 @@ def record(path):
 def command(args):
     """ssh's command, after its options and destination."""
     while len(args) > 1:
-        if args[0] == "-o":
+        if args[0] in ("-o", "-p"):  # with a value
             args = args[2:]
         elif args[0].startswith("-"):
             args = args[1:]
@@ -1840,12 +2077,18 @@ sys.exit(p.wait())
 def slow_link(t):
     """A link that carries 40 KB/s, and a reply (the file command's, of
     1 MB) that takes it 26 s to bring, longer than a silent stream is
-    given: its bytes, still arriving, keep the stream, and it comes."""
+    given: its bytes, still arriving, keep the stream, and it comes.
+    Then a part of a file as the GUI fetches one (fs.read of FILES_PART),
+    the link dropped while it comes: once the link is up again, the part
+    asked for again, as the GUI does, comes exactly, as does any reply
+    to the first that came after all."""
     first = Client(t)
     first.attach()
     first.call("hello")
     first.stream.disconnect()
-    prog = program(t, "slowssh", THROTTLE.replace("RATE", "40000"))
+    pidfile = os.path.join(t.root, "ssh.pids")
+    prog = program(t, "slowssh", FAKE + f"record({pidfile!r})\n" +
+                   THROTTLE.replace("RATE", "40000"))
     c = connect(t, ["--ssh", "here", "--ssh-program", prog, "--path", t.prospero,
                     "--remote-state", t.state, "--remote-config", t.config,
                     "--state", os.path.join(t.root, "local")])
@@ -1866,6 +2109,30 @@ def slow_link(t):
     downs = [r.get("msg") for r in c.records if r.get("ev") == "remote"
              and r.get("state") == "down"]
     t.check(not downs, f"never down: {downs}")
+
+    blob = os.urandom(300 << 10)
+    path = os.path.join(t.work, "fetch.bin")
+    with open(path, "wb") as f:
+        f.write(blob)
+    part = 256 << 10
+    lost = c.send("fs.read", path=path, max=part)
+    time.sleep(3)  # about a third of its 350 kB on the way
+    signal_ours(sshpids(pidfile)[-1], P.KILL, lambda p: grandchild(p, c.p.pid), "ssh")
+    c.wait(lambda r: r.get("ev") == "remote" and r.get("state") == "down", what="down")
+    deadline = time.monotonic() + 30
+    while ups(c) < 2:
+        t.check(time.monotonic() < deadline, "up again")
+        time.sleep(0.2)
+    got = c.call("fs.read", path=path, max=part, timeout=60)
+    t.check(got.get("ok") == 1 and base64.b64decode(got.get("data", "")) == blob[:part] and
+            got.get("more") == 1 and got.get("off") == part,
+            f"asked again: { {k: v for k, v in got.items() if k != 'data'} }")
+    rest = c.call("fs.read", path=path, off=part, max=part, timeout=60)
+    t.check(rest.get("ok") == 1 and base64.b64decode(rest.get("data", "")) == blob[part:] and
+            rest.get("more") == 0, "the rest")
+    for r in c.records:
+        if r.get("ev") == "reply" and r.get("id") == lost and r.get("ok") == 1:
+            t.check(base64.b64decode(r.get("data", "")) == blob[:part], "the first, late")
     x = c.call("quit", timeout=60)
     t.check(x.get("ok") == 1, f"quit: {x}")
     t.check(c.close(timeout=60) == 0, "connect exits 0")
@@ -1993,6 +2260,25 @@ def sc_far_task_b(model, n, req):
     yield from F.answer(model, f"Done ({where}): {F.task_prompt(req)}")
 
 
+def sc_relay_far_skill(model, n, req):
+    """One subagent on y, which uses a skill its parent's computer shares."""
+    if F.step(req) == 0:
+        yield from F.tool(model, n, "task", {"description": "Skill", "prompt": "Use it.",
+                                             "host": "y", "cwd": os.environ["FAR_WORK"],
+                                             "model": F.second(model)})
+    else:
+        yield from F.answer(model, "Parent heard: " + F.tool_results(req)[0])
+
+
+def sc_relay_far_skill_b(model, n, req):
+    if F.step(req) == 0:
+        yield from F.tool(model, n, "skill", {"name": "farnotes"})
+    else:
+        text = F.tool_results(req)[0]
+        last = [x for x in text.split("\n") if x.strip()][-1]
+        yield from F.answer(model, f"Skill: {last}")
+
+
 def sc_far_fallback(model, n, req):
     """No model given: the parent's own, which y has, runs it there."""
     if "# Subagent" in F.system_of(req):
@@ -2040,7 +2326,8 @@ def sc_far_ask_b(model, n, req):
         yield from F.answer(model, "Wrote: " + F.tool_results(req)[0][:80])
 
 
-for _name in ("far_task", "far_task_b", "far_fallback", "far_sleep", "far_sleep_b"):
+for _name in ("far_task", "far_task_b", "far_fallback", "far_sleep", "far_sleep_b",
+              "relay_far_skill", "relay_far_skill_b"):
     fake_provider.SCENARIOS[_name] = globals()["sc_" + _name]
 for _name in ("far_cancel", "far_quit", "far_restart"):
     fake_provider.SCENARIOS[_name] = sc_far_sleep
@@ -3088,14 +3375,152 @@ def thinconfig(t, extra=""):
 
 
 def offer(t, model, machine="testbox", budget=None, name="fake", search=0, listed=(),
-          kind="openai"):
+          kind="openai", skills=(), fetch=0, warm=0):
     ep = {"name": name, "kind": kind, "first_byte_timeout": "5",
           "idle_timeout": "5", "progress_timeout": "10", "models": list(listed)}
+    if warm:
+        ep["warm"] = 1  # as the window offers its built-in model
     if budget:
         ep["slow_retry_budget"] = str(budget)
-    return {"machine": machine, "endpoint": name, "model": model, "endpoints": [ep],
-            "search": search,
-            "models": [{"name": model, "settings": {"context": "100000"}}]}
+    o = {"machine": machine, "endpoint": name, "model": model, "endpoints": [ep],
+         "search": search, "fetch": fetch,
+         "models": [{"name": model, "settings": {"context": "100000"}}]}
+    if skills:
+        o["skills"] = list(skills)
+    return o
+
+
+def skillpkg(name, files, cut=False):
+    """A package as relayskill sends it: files [(path, str or bytes)]."""
+    out = []
+    for path, data in files:
+        if isinstance(data, bytes):
+            out.append({"path": path, "data": base64.b64encode(data).decode()})
+        else:
+            out.append({"path": path, "text": data})
+    pkg = {"name": name, "files": out}
+    if cut:
+        pkg["cut"] = 1
+    return json.dumps(pkg)
+
+
+NOTESMD = "---\nname: notes\ndescription: Take notes\n---\nRead ref.txt for the rules.\n"
+
+
+@scenario
+def relay_skill(t):
+    """A thin host lists the skills the computer shares, from it: the
+    skill tool fetches one and copies it under the session, scripts
+    executable, the same version's folder reused; skill.fetch, then a
+    prompt that invokes it, names the copy; a prompt for one never
+    fetched fails; a refused fetch and an unsound package fail, and
+    nothing is written outside."""
+    thinconfig(t)
+    model = t.model("remote_skill")
+    shared = [{"name": "notes", "description": "Take notes"},
+              {"name": "other", "description": "Another"},
+              {"name": "gone", "description": "Refused"},
+              {"name": "bad", "description": "Unsound"},
+              {"name": "deploy", "description": "Deploy", "hidden": 1}]
+    c, rl = relayclient(t, model, skills=shared)
+    files = [("SKILL.md", NOTESMD), ("bin/run.sh", "#!/bin/sh\necho hi\n"),
+             ("ref.txt", "the reference"), ("img.bin", b"PK\0\x01\xff")]
+    rl.skills = {
+        "notes": skillpkg("notes", files),
+        "other": skillpkg("other", [("SKILL.md", "---\nname: other\ndescription: x\n---\nO.\n")]),
+        "bad": skillpkg("bad", [("SKILL.md", "x"), ("../escaped", "x")]),
+        "deploy": skillpkg("deploy", [("SKILL.md", "---\nname: deploy\ndescription: D\n"
+                                                   "disable-model-invocation: true\n---\nShip.\n")]),
+    }
+    try:
+        r = c.call("new", cwd=t.work, prompt="go")
+        sid = r["sid"]
+        end = c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                            timeout=30, what="turn.end")
+        t.check(end.get("why") == "done", f"turn.end {end}")
+        te = [r for r in c.all() if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        t.check(len(te) == 2 and te[0]["status"] == "ok", f"tool.end {te[:1]}")
+        text = te[0]["text"] if te else ""
+        base = ""
+        for line in text.split("\n"):
+            if line.startswith("Base directory for this skill: "):
+                base = line.split(": ", 1)[1]
+        t.check(os.sep.join(["sessions", sid, "skills", "notes"]) in os.path.normpath(base) and
+                "copy of one from testbox" in text and "ARGUMENTS: the args" in text,
+                f"the skill's text {text!r}")
+        t.check(len(te) == 2 and te[1]["status"] == "ok" and "the reference" in te[1]["text"],
+                f"ref.txt read {te[1:]}")
+        if base and os.name != "nt":
+            mode = os.stat(os.path.join(base, "bin", "run.sh")).st_mode & 0o777
+            t.check(mode == 0o700, f"run.sh mode {mode:o}")
+            mode = os.stat(os.path.join(base, "ref.txt")).st_mode & 0o777
+            t.check(mode == 0o600, f"ref.txt mode {mode:o}")
+        if base:
+            with open(os.path.join(base, "img.bin"), "rb") as f:
+                t.check(f.read() == b"PK\0\x01\xff", "a binary file")
+        gets = [h for h, b in rl.calls if h["path"] == "skill/notes"]
+        t.check(len(gets) == 1 and gets[0]["method"] == "GET" and gets[0]["endpoint"] == "",
+                f"the fetch relayed {gets}")
+
+        # The list: from the computer, with no path
+        r = c.call("skills", sid=sid)
+        sk = {k["name"]: k for k in r.get("skills", [])}
+        t.check(sk.get("notes", {}).get("from") == "testbox" and not sk["notes"].get("path")
+                and sk.get("deploy", {}).get("hidden") is True, f"skills {sk}")
+
+        # Again: the same version's folder
+        c.call("prompt", sid=sid, text="go")
+        c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid
+                      and r is not end, timeout=30, what="the second turn.end")
+        top = os.path.dirname(base) if base else t.root
+        t.check(sorted(os.listdir(top)) == [os.path.basename(base)],
+                f"one version: {os.listdir(top)}")
+
+        # skill.fetch, then the prompt that invokes it; one of the user's
+        # alone too
+        r = c.call("prompt", sid=sid, skill="other", text="now")
+        t.check(r.get("ok") == 0 and "fetch the skill first" in r.get("err", ""),
+                f"never fetched: {r}")
+        for name in ("other", "deploy"):
+            r = c.call("skill.fetch", sid=sid, name=name, timeout=30)
+            t.check(r.get("ok") == 1, f"skill.fetch {name}: {r}")
+            r = c.call("prompt", sid=sid, skill=name, text="now")
+            t.check(r.get("ok") == 1, f"prompt {name}: {r}")
+            u = c.stream.wait(lambda r: r.get("ev") == "user" and r.get("sid") == sid and
+                              f'<skill name="{name}"' in r.get("text", ""), timeout=30,
+                              what=f"the user record of {name}")
+            want = "/".join(["sessions", sid, "skills", name])
+            t.check(want in u["text"].replace("\\", "/") and "copy of one from testbox" in u["text"],
+                    f"names the copy: {u['text'][:200]!r}")
+            c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid
+                          and r.get("ts", 0) >= u.get("ts", 0), timeout=30, what="turn.end")
+        r = c.call("skill.fetch", sid=sid, name="nosuch")
+        t.check(r.get("ok") == 0 and "no such skill" in r.get("err", ""), f"no such: {r}")
+
+        # A late reply, after one to a command sent later, through the host
+        rl.skilldelay = 1
+        c.nextcmd += 1
+        late = c.nextcmd
+        c.stream.command({"cmd": "skill.fetch", "id": late, "sid": sid, "name": "notes"})
+        r = c.call("skills", sid=sid)
+        t.check(r.get("ok") == 1, f"skills meanwhile: {r}")
+        r = c.stream.wait(lambda r: r.get("ev") == "reply" and r.get("id") == late, 30,
+                          "the late reply")
+        t.check(r.get("ok") == 1, f"late skill.fetch: {r}")
+        rl.skilldelay = 0
+
+        # Refused, and unsound: failed, nothing outside
+        r = c.call("skill.fetch", sid=sid, name="gone", timeout=30)
+        t.check(r.get("ok") == 0 and "shared here" in r.get("err", ""), f"refused: {r}")
+        r = c.call("skill.fetch", sid=sid, name="bad", timeout=30)
+        t.check(r.get("ok") == 0 and "unsound" in r.get("err", ""), f"unsound: {r}")
+        found = [os.path.join(d, f) for d, _, fs in os.walk(t.root) for f in fs
+                 if f == "escaped"]
+        t.check(not found, f"written outside: {found}")
+        t.check(not os.path.exists(os.path.join(os.path.dirname(top), "bad")),
+                "no copy of the unsound one")
+    finally:
+        rl.stop = True
 
 
 class Relayer:
@@ -3113,6 +3538,13 @@ class Relayer:
         self.stop = False
         self.mute = False     # takes calls, answers none
         self.found = "FOUND"  # a search's text, then its query
+        self.skills = {}      # name: a package's JSON, as relayskill sends it
+        self.skilldelay = 0   # seconds before a package is sent
+        self.forget = 200     # a forget's answer: a status, or None for connect
+        self.ended = {}       # rid: when its answer ended (monotonic)
+        self.came = {}        # rid: when its last part came (monotonic)
+        self.warms = []       # (head, body JSON) of each warm, as the window's
+        self.warmgo = threading.Event()  # set: a warm's "prefill" ends
         threading.Thread(target=self.run, daemon=True).start()
 
     def send(self, obj):
@@ -3138,11 +3570,18 @@ class Relayer:
                 data.append(base64.b64decode(r["data"]))
                 if r["part"] == r["parts"] - 1:
                     del self.parts[rid]
+                    self.came[rid] = time.monotonic()
                     threading.Thread(target=self.make, args=(rid, head, b"".join(data)),
                                      daemon=True).start()
             time.sleep(0.02)
 
     def make(self, rid, head, payload):
+        try:
+            self.answer(rid, head, payload)
+        finally:
+            self.ended[rid] = time.monotonic()
+
+    def answer(self, rid, head, payload):
         if head.get("zlen"):
             payload = zlib.decompress(payload, -15)
         sid = head.get("session", "")
@@ -3159,6 +3598,54 @@ class Relayer:
         with self.lock:
             self.calls.append((head, body))
         if self.mute:
+            return
+        if head["path"] == "v1/chat/completions/forget":
+            # As the window's built-in model answers, or an older one
+            if self.forget is None:
+                self.send({"rid": rid, "done": {"err": "connect", "text": "refused"}})
+                return
+            text = b"{}" if self.forget == 200 else b'{"error":{"message":"no"}}'
+            self.send({"rid": rid, "head": {"status": self.forget,
+                                            "headers": "Content-Type: application/json\r\n"}})
+            self.send({"rid": rid, "body": base64.b64encode(text).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
+        if head["path"] == "v1/chat/completions" and json.loads(body).get("warm"):
+            # As the window's built-in model prefills it: the head at
+            # once, its end when let go (warmgo), nothing generated
+            with self.lock:
+                self.warms.append((head, json.loads(body)))
+            self.send({"rid": rid, "head": {"status": 200,
+                                            "headers": "Content-Type: text/event-stream\r\n"}})
+            while rid not in self.cancelled and not self.warmgo.wait(0.05):
+                pass
+            if rid in self.cancelled:
+                return
+            end = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": WARM_TOKENS, "completion_tokens": 0,
+                             "total_tokens": WARM_TOKENS}}
+            sse = f"data: {json.dumps(end)}\n\ndata: [DONE]\n\n".encode()
+            self.send({"rid": rid, "body": base64.b64encode(sse).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
+        if head["path"].startswith("skill/"):
+            pkg = self.skills.get(head["path"][6:])
+            if pkg is None or head["method"] != "GET":
+                self.send({"rid": rid, "done": {"err": "connect",
+                                                "text": "no skill named that is shared here"}})
+                return
+            time.sleep(self.skilldelay)
+            self.send({"rid": rid, "head": {"status": 200, "headers": ""}})
+            self.send({"rid": rid, "body": base64.b64encode(pkg.encode()).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
+            return
+        if head["path"] == "fetch":
+            # As the computer's GET of the page would answer
+            page = f"<html><title>Relayed</title><p>Read at {json.loads(body)['url']}</p></html>"
+            self.send({"rid": rid, "head": {"status": 200,
+                                            "headers": "Content-Type: text/html\r\n"}})
+            self.send({"rid": rid, "body": base64.b64encode(page.encode()).decode()})
+            self.send({"rid": rid, "done": {"err": "ok", "text": ""}})
             return
         if head["path"] == "search":
             text = json.dumps({"status": "ok", "searches": 1,
@@ -3232,6 +3719,38 @@ def relay_turn(t):
         live = [x for x in c.all() if x.get("ev") == "live" and x.get("sid") == sid
                 and x.get("relay")]
         t.check(live and live[0]["relay"] == "testbox", "live names the relay")
+    finally:
+        rl.stop = True
+
+
+@scenario
+def relay_turn_builtin(t):
+    """A thin host offered another computer's built-in model lists it and
+    runs a turn on it, through the client, as on any relayed endpoint:
+    the bodies packed, the computer named, and the session given the
+    small model's tools."""
+    thinconfig(t)
+    model = t.model("remote_tool")
+    c, rl = relayclient(t, model, name="builtin", kind="builtin", listed=[model])
+    try:
+        r = c.call("models")
+        t.check(model in json.dumps(r), f"listed: {json.dumps(r)[:400]}")
+        r = c.call("new", cwd=t.work, prompt="go")
+        t.check(r.get("ok") == 1, f"new: {r}")
+        sid = r["sid"]
+        end = c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                            timeout=30, what="turn.end")
+        t.check(end.get("why") == "done", f"turn.end {end}")
+        posts = [h for h, b in rl.calls if h["method"] == "POST"]
+        t.check(len(posts) == 2 and posts[1].get("base") and
+                all(h.get("kind") == "builtin" for h in posts),
+                f"packed: {[(h.get('kind'), h.get('base')) for h in posts]}")
+        live = [x for x in c.all() if x.get("ev") == "live" and x.get("sid") == sid
+                and x.get("relay")]
+        t.check(live and live[0]["relay"] == "testbox", "live names the computer")
+        rec = [x for x in c.all() if x.get("ev") == "session" and x.get("sid") == sid]
+        t.check(rec and rec[0].get("tools") == ["read", "write", "edit", "shell", "grep", "glob"],
+                f"the small model's tools: {rec[:1]}")
     finally:
         rl.stop = True
 
@@ -3435,6 +3954,353 @@ def relay_queued(t):
 
 
 @scenario
+def builtin_relay(t):
+    """An endpoint of kind builtin, which the window serves as a relay
+    peer of its own engine: with no window, a pause that names it; once
+    offered, its calls relayed whole (no delta, no deflate), and one at
+    a time, so a second session waits in line."""
+    model = t.model("remote_slow")
+    with open(t.config, "w", newline="") as f:
+        f.write(f"model = {model}\n[endpoint gemma]\nkind = builtin\n")
+    c = Client(t)
+    c.attach()
+    c.call("hello")
+    a = c.call("new", cwd=t.work, prompt="go")["sid"]
+    live = c.stream.wait(lambda r: r.get("ev") == "live" and r.get("sid") == a and
+                         r.get("state") == "relay", what="the pause")
+    t.check(live.get("relay_window") == 1, f"live {live}")
+    note = c.stream.wait(lambda r: r.get("ev") == "note" and r.get("sid") == a,
+                         what="its note")
+    t.check("window" in note.get("text", ""), f"note {note}")
+    r = c.call("relay.offer", offer=offer(t, model, machine="", name="gemma",
+                                          kind="builtin", listed=[model]))
+    t.check(r.get("ok") == 1 and r.get("thin") == 0, f"relay.offer: {r}")
+    rl = Relayer(t, c)
+    try:
+        b = c.call("new", cwd=t.work, prompt="go " * 200)["sid"]
+        c.stream.wait(lambda r: r.get("ev") == "live" and r.get("sid") == b and
+                      r.get("state") == "queued", timeout=30, what="the second in line")
+        for sid in (a, b):
+            end = c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                                timeout=60, what="turn.end")
+            t.check(end.get("why") == "done", f"turn.end {end}")
+        # b's title, long as its prompt is: on a request of its own, not
+        # a fork, thinking off, short, and leaving no cache behind
+        def titles():
+            return [json.loads(base64.b64decode(h.get("data", ""))) for h, _ in rl.calls
+                    if h["method"] == "POST" and
+                    b"You name coding sessions" in base64.b64decode(h.get("data", ""))]
+        deadline = time.time() + 30
+        while not titles() and time.time() < deadline:
+            time.sleep(0.1)
+        ask = (titles() or [{}])[0]
+        t.check(ask.get("cache_prompt") is False and ask.get("max_tokens") == 64 and
+                ask.get("reasoning_effort") == "none" and
+                ask.get("chat_template_kwargs") == {"enable_thinking": False} and
+                "tools" not in ask, f"the title's request {ask}")
+        posts = [h for h, _ in rl.calls if h["method"] == "POST" and
+                 b"You name coding sessions" not in base64.b64decode(h.get("data", "")) and
+                 b"Name this session" not in base64.b64decode(h.get("data", ""))]
+        t.check(len(posts) == 2 and all(h.get("kind") == "builtin" and
+                                        h["path"] == "v1/chat/completions" and
+                                        not h.get("base") and not h.get("zlen") and
+                                        not h.get("keep") for h in posts),
+                f"calls: {posts}")
+    finally:
+        rl.stop = True
+
+
+FORGET = "v1/chat/completions/forget"
+
+
+def forgets(rl, sid):
+    """The forgets relayed for session sid, as they came."""
+    with rl.lock:
+        return [h for h, _ in rl.calls if h["path"] == FORGET and h.get("session") == sid]
+
+
+def waitforget(t, rl, sid, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        f = forgets(rl, sid)
+        if f:
+            return f
+        time.sleep(0.05)
+    raise Failure(f"no forget for {sid}")
+
+
+def builtinforget(t, scenario, env=None, warm=0):
+    """A builtin endpoint, gemma, served by a Relayer standing in for the
+    window, beside the fake provider's own endpoint, fake. Returns the
+    model, the client, the Relayer, and turn(text, sid=None, **new)."""
+    model = t.model(scenario)
+    with open(t.config, "w", newline="") as f:
+        f.write(f"endpoint = gemma\nmodel = {model}\n[endpoint gemma]\nkind = builtin\n"
+                f"[endpoint fake]\nurl = {t.url}/\n")
+    c = Client(t)
+    c.attach(env=env)
+    c.call("hello")
+    second = model.replace(f":{scenario}:", f":{scenario}_b:")
+    r = c.call("relay.offer", offer=offer(t, model, machine="", name="gemma",
+                                          kind="builtin", listed=[model, second],
+                                          warm=warm))
+    t.check(r.get("ok") == 1 and r.get("thin") == 0, f"relay.offer: {r}")
+    rl = Relayer(t, c)
+
+    def ends(sid):
+        return [r for r in c.all() if r.get("ev") == "turn.end" and r.get("sid") == sid]
+
+    def turn(text, sid=None, **kw):
+        n = len(ends(sid)) if sid else 0
+        if sid:
+            t.check(c.call("prompt", sid=sid, text=text).get("ok") == 1, "prompt")
+        else:
+            sid = c.call("new", cwd=t.work, prompt=text, **kw)["sid"]
+        c.stream.wait(lambda r: len(ends(sid)) > n, timeout=60, what="turn.end")
+        end = ends(sid)[-1]
+        t.check(end.get("why") == "done", f"turn.end {end}")
+        return sid
+    return model, c, rl, turn
+
+
+@scenario
+def builtin_forget(t):
+    """The built-in model is told to forget a session's sequence once the
+    engine knows the session is dead: closed (idle, or once its turn
+    ends), a subagent that reported, trashed, deleted, or switched to
+    another endpoint. Each once, as a POST to the builtin endpoint with
+    the session's id."""
+    model, c, rl, turn = builtinforget(t, "delete")
+    try:
+        # Closed while idle
+        a = turn("hi")
+        t.check(not forgets(rl, a), "none while open")
+        t.check(c.call("close", sid=a).get("ok") == 1, "close")
+        f = waitforget(t, rl, a)[0]
+        t.check(f["method"] == "POST" and f.get("kind") == "builtin" and
+                f.get("endpoint") == "gemma" and not f.get("base") and not f.get("keep"),
+                f"the forget {f}")
+
+        # Closed while its turn runs: only once it ends
+        b = c.call("new", cwd=t.work, prompt="slow")["sid"]
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not any(
+                h.get("session") == b and h["path"] == "v1/chat/completions"
+                for h, _ in list(rl.calls)):
+            time.sleep(0.05)
+        t.check(c.call("close", sid=b).get("ok") == 1, "close while busy")
+        time.sleep(0.5)
+        t.check(not forgets(rl, b), "none while its turn runs")
+        f = waitforget(t, rl, b, timeout=30)[0]
+        calls = [h for h, _ in list(rl.calls) if h.get("session") == b and h["path"] != FORGET]
+        last = max(rl.ended.get(h["rid"], float("inf")) for h in calls)
+        t.check(calls and rl.came[f["rid"]] >= last,
+                f"after its calls ended: {[h['path'] for h in calls]}")
+
+        # A subagent, once it reports; its parent, once trashed
+        p = turn("task", tools="task read")
+        kids = [r["sid"] for r in c.all() if r.get("ev") == "session" and r.get("parent") == p]
+        t.check(len(kids) == 1, f"a subagent: {kids}")
+        waitforget(t, rl, kids[0])
+        t.check(not forgets(rl, p), "none for the parent yet")
+        r = c.call("trash", sid=p)
+        t.check(r.get("ok") == 1, f"trash: {r}")
+        waitforget(t, rl, p)
+
+        # Deleted
+        d = turn("hi")
+        r = c.call("delete", sid=d)
+        t.check(r.get("ok") == 1, f"delete: {r}")
+        waitforget(t, rl, d)
+
+        # Switched to another endpoint; closed later, nothing more
+        m = turn("hi")
+        r = c.call("model", sid=m, model=model, endpoint="fake")
+        t.check(r.get("ok") == 1, f"model: {r}")
+        waitforget(t, rl, m)
+        turn("again", sid=m)
+        t.check(c.call("close", sid=m).get("ok") == 1, "close")
+
+        time.sleep(1)
+        for sid in (a, b, kids[0], p, d, m):
+            n = len(forgets(rl, sid))
+            t.check(n == 1, f"{n} forgets for {sid}")
+    finally:
+        rl.stop = True
+
+
+@scenario
+def builtin_forget_kept(t):
+    """No forget for a session parked, which comes back, nor at quit;
+    and an older window that answers a forget with a 404, or not at all,
+    changes nothing for the engine."""
+    env = dict(t.env, PROSPERO_TEST_MINUTE_MS="600")  # parked after 4.2 s
+    model, c, rl, turn = builtinforget(t, "delete", env=env)
+    try:
+        a = turn("hi")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not c.call("status").get("parked"):
+            time.sleep(0.2)
+        t.check(c.call("status").get("parked") == 1, "parked")
+        t.check(not forgets(rl, a), "none on park")
+        turn("again", sid=a)  # revived
+        t.check(c.call("close", sid=a).get("ok") == 1, "close")
+        waitforget(t, rl, a)
+
+        for answer in (404, None):
+            rl.forget = answer
+            o = turn("hi")
+            t.check(c.call("close", sid=o).get("ok") == 1, "close")
+            waitforget(t, rl, o)
+        rl.forget = 200
+        q = turn("hi")
+        notes = [r for r in c.all() if r.get("ev") in ("note", "error") and
+                 "forget" in json.dumps(r)]
+        t.check(not notes, f"nothing shown: {notes}")
+
+        t.check(c.call("quit").get("ok") == 1, "quit")
+        time.sleep(1)
+        t.check(not forgets(rl, q), "none at quit")
+    finally:
+        rl.stop = True
+
+
+def chats(rl, sid):
+    """The bodies of the chat requests relayed for session sid, warms
+    left out."""
+    with rl.lock:
+        bodies = [json.loads(b) for h, b in rl.calls
+                  if h["path"] == "v1/chat/completions" and h.get("session") == sid]
+    return [b for b in bodies if not b.get("warm")]
+
+
+def warmsof(rl, sid):
+    with rl.lock:
+        return [(h, b) for h, b in rl.warms if h.get("session") == sid]
+
+
+def waitwarm(t, rl, sid, n, timeout=20):
+    """Session sid's nth warm (from 1), once it comes."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        w = warmsof(rl, sid)
+        if len(w) >= n:
+            return w[n-1]
+        time.sleep(0.05)
+    raise Failure(f"no warm {n} for {sid}")
+
+
+def waitcancel(t, rl, rid, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and rid not in rl.cancelled:
+        time.sleep(0.05)
+    t.check(rid in rl.cancelled, f"warm {rid} cancelled")
+
+
+
+WARM_TOKENS = 76543  # a warm's prompt tokens, as the stand-in reports them
+
+@scenario
+def builtin_warm(t):
+    """A pause in typing a draft into an idle session on the window's
+    built-in model warms it: one request, the next turn's prefix then an
+    empty user message, marked warm, shown nowhere. Once for each state
+    of the history; stopped by the session's prompt, whose request
+    extends it, and by another session's."""
+    model, c, rl, turn = builtinforget(t, "delete", warm=1)
+    try:
+        a = turn("hi")
+        mark = len(c.all())
+        t.check(c.call("draft", sid=a, text="next", typing=1).get("ok") == 1, "draft")
+        h, w = waitwarm(t, rl, a, 1)
+        first = chats(rl, a)[-1]["messages"]
+        msgs = w["messages"]
+        t.check(w.get("warm") is True and h.get("kind") == "builtin" and
+                not h.get("keep") and not h.get("base") and
+                "cache_prompt" not in w and "max_tokens" not in w, f"the warm {w}")
+        t.check(msgs[-1] == {"role": "user", "content": ""} and
+                msgs[:len(first)] == first and len(msgs) == len(first) + 2 and
+                msgs[-2]["role"] == "assistant", f"its messages {msgs}")
+        t.check(w.get("tools") == chats(rl, a)[-1].get("tools"), "the turn's tools")
+        rl.warmgo.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and h["rid"] not in rl.ended:
+            time.sleep(0.05)
+        t.check(h["rid"] in rl.ended, "the warm's end")
+        time.sleep(0.3)
+        rl.warmgo.clear()
+        seen = [r for r in c.all()[mark:] if r.get("sid") == a]
+        shown = [r for r in seen if r.get("ev") in ("attempt", "usage", "retry", "note",
+                                                    "error", "turn.end", "progress")
+                 or (r.get("ev") == "live" and r.get("state") != "idle")]
+        t.check(not shown, f"nothing shown: {shown}")
+
+        # No history change since: no more
+        c.call("draft", sid=a, text="next two", typing=1)
+        time.sleep(1)
+        t.check(len(warmsof(rl, a)) == 1, f"once: {len(warmsof(rl, a))}")
+
+        # A slash command is no chat; the turn after a warm counts none
+        # of the warm's tokens
+        turn("again", sid=a)
+        spent = [r for r in c.all()[mark:] if r.get("sid") == a and
+                 str(WARM_TOKENS) in json.dumps(r)]
+        t.check(not spent, f"the warm's tokens counted: {spent}")
+        c.call("draft", sid=a, text="/compact", typing=1)
+        time.sleep(1)
+        t.check(len(warmsof(rl, a)) == 1, "none for a command")
+
+        # The session's prompt stops a running warm, its request
+        # extending the warm's prefix
+        c.call("draft", sid=a, text="more", typing=1)
+        h, w = waitwarm(t, rl, a, 2)
+        turn("more", sid=a)
+        waitcancel(t, rl, h["rid"])
+        nxt = chats(rl, a)[-1]["messages"]
+        t.check(nxt[:len(w["messages"]) - 1] == w["messages"][:-1] and
+                nxt[len(w["messages"]) - 1] == {"role": "user", "content": "more"},
+                f"extends it: {nxt}")
+
+        # Another session's prompt stops one too, and goes at once
+        c.call("draft", sid=a, text="later", typing=1)
+        h, w = waitwarm(t, rl, a, 3)
+        start = time.monotonic()
+        b = turn("hi")
+        waitcancel(t, rl, h["rid"])
+        t.check(time.monotonic() - start < 10, "b's turn without waiting")
+        t.check(not warmsof(rl, b), "b's own turn, not warmed")
+        ends = [r for r in c.all() if r.get("ev") == "turn.end" and r.get("sid") == a]
+        t.check(len(ends) == 3, f"a's turns alone: {len(ends)}")
+    finally:
+        rl.warmgo.set()
+        rl.stop = True
+
+
+@scenario
+def builtin_warm_none(t):
+    """No warm for a draft sent but for a pause in typing (leaving the
+    session, say), nor where the window's model doesn't offer it."""
+    model, c, rl, turn = builtinforget(t, "delete", warm=1)
+    try:
+        a = turn("hi")
+        t.check(c.call("draft", sid=a, text="next").get("ok") == 1, "draft")
+        time.sleep(1)
+        t.check(not warmsof(rl, a), "none without typing")
+        second = model.replace(":delete:", ":delete_b:")
+        r = c.call("relay.offer", offer=offer(t, model, machine="", name="gemma",
+                                              kind="builtin", listed=[model, second]))
+        t.check(r.get("ok") == 1, f"relay.offer: {r}")
+        c.call("draft", sid=a, text="next", typing=1)
+        time.sleep(1)
+        t.check(not warmsof(rl, a), "none from a window without it")
+        turn("again", sid=a)
+        t.check(len(chats(rl, a)) == 2, f"the turns' requests: {len(chats(rl, a))}")
+    finally:
+        rl.warmgo.set()
+        rl.stop = True
+
+
+@scenario
 def relay_restart(t):
     """A thin host started again, with no offers yet: a session on a
     relayed endpoint keeps it, pauses, and goes on once one is offered."""
@@ -3471,6 +4337,28 @@ def relay_restart(t):
         rl2.stop = True
 
 
+@scenario
+def relay_reload(t):
+    """A thin host's file edited after an offer: the load that follows
+    keeps the relayed endpoint under it, and a turn still goes there."""
+    thinconfig(t)
+    model = t.model("remote_tool")
+    c, rl = relayclient(t, model)
+    try:
+        time.sleep(1.1)  # a new modification time
+        thinconfig(t, "# edited\n")
+        r = c.call("new", cwd=t.work, prompt="go")
+        t.check(r.get("ok") == 1, f"new: {r}")
+        sid = r["sid"]
+        end = c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                            timeout=30, what="turn.end")
+        t.check(end.get("why") == "done", f"turn.end {end}")
+        att = [r for r in c.all() if r.get("ev") == "attempt" and r.get("sid") == sid]
+        t.check(att and att[-1]["endpoint"] == "relay://fake", f"attempts {att[-1:]}")
+    finally:
+        rl.stop = True
+
+
 def varint(v):
     out = bytearray()
     while True:
@@ -3502,7 +4390,7 @@ class Served:
 
     def call(self, body, path="v1/chat/completions", base=None, keep=1,
              endpoint="fake", model=None, session="s1", deflate=False, parts=1,
-             kind=None, hint=None):
+             kind=None, hint=None, method="POST", extra=None):
         self.next += 1
         cid = self.next
         data = body if base is None else simpledelta(base, body)
@@ -3519,11 +4407,12 @@ class Served:
                    "parts": len(pieces), "data": base64.b64encode(piece).decode()}
             if k == 0:
                 obj.update(session=session, endpoint=endpoint, anthropic=0, path=path,
-                           method="POST", accept="text/event-stream", model=model or "",
+                           method=method, accept="text/event-stream", model=model or "",
                            readms=0, keep=keep, len=len(body), size=size)
                 if kind:
                     obj["kind"] = kind
                 obj.update(hint or {})
+                obj.update(extra or {})
                 if z is not None:
                     obj["zlen"] = len(z)
                 if base is not None:
@@ -3589,6 +4478,16 @@ def relay_serve(t):
     t.check(d["err"] == "connect" and "nowhere" in d["text"], f"endpoint: {d}")
     d = sv.done(sv.call(b'{"query":"x"}', path="search", endpoint="", keep=0))
     t.check(d["err"] == "connect" and "off here" in d["text"], f"no search: {d}")
+    # Strings it would send or hold that are not plain, or too long:
+    # unsound, the call never made
+    n = len(fake_provider.STATE.log(model))
+    for what, kw in (("session", dict(session="s1\r\nX-Evil: 1")),
+                     ("accept", dict(extra={"accept": "text/event-stream\r\nX-Evil: 1"})),
+                     ("model", dict(extra={"model": "m" * 5000})),
+                     ("path", dict(path="v1/chat/completions?" + "x" * 5000))):
+        d = sv.done(sv.call(b2, model=model, **kw))
+        t.check(d["err"] == "lost" and d["text"] == "an unsound relayed call", f"{what}: {d}")
+    t.check(len(fake_provider.STATE.log(model)) == n, "none made")
 
     # Cancelled while it streams
     e = sv.call(chatbody(model, "slow"), model=model)
@@ -3597,6 +4496,105 @@ def relay_serve(t):
     c.stream.command({"cmd": "relay.call", "cid": e, "origin": "thin", "cancel": 1})
     d = sv.done(e)
     t.check(d["err"] == "cancel", f"cancel: {d}")
+
+
+@scenario
+def relay_inline(t):
+    """An engine offers the inline-tools beta only for its endpoints at
+    Anthropic's own API, and passes on a thin engine's anthropic-beta
+    only when it is that beta: another word never reaches the API."""
+    t.write_config(t.url, f"[endpoint an]\nurl = {t.url}/\nkind = anthropic\n"
+                          "key = env:PROSPERO_TEST_KEY\n"
+                          "[endpoint api]\nurl = https://api.anthropic.com\n"
+                          "kind = anthropic\nkey = env:PROSPERO_TEST_KEY\n")
+    t.env["PROSPERO_TEST_KEY"] = fake_provider.AN_KEY
+    c = Client(t)
+    c.attach()
+    c.call("hello")
+    r = c.call("offer")
+    t.check(r.get("ok") == 1, f"offer {r}")
+    betas = {e["name"]: e.get("betas") for e in r["offer"]["endpoints"]}
+    t.check(betas == {"fake": None, "an": None, "api": [fake_provider.AN_INLINE]},
+            f"betas {betas}")
+
+    sv = Served(t, c)
+    model = t.model("relay_inline")
+    body = json.dumps({"model": model, "max_tokens": 100, "stream": True,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+    for beta, want in ((fake_provider.AN_INLINE, fake_provider.AN_INLINE),
+                       ("other-2026-01-01", None), (None, None)):
+        d = sv.done(sv.call(body, path="v1/messages", endpoint="an", kind="anthropic",
+                            model=model, extra={"beta": beta} if beta else None))
+        t.check(d["err"] == "ok", f"{beta}: {d}")
+        got = fake_provider.STATE.log(model)[-1]["headers"].get("anthropic-beta")
+        t.check(got == want, f"{beta}: sent {got!r}")
+
+
+@scenario
+def relay_serve_builtin(t):
+    """An engine offers its built-in model to thin engines, with a local
+    endpoint's timeouts, and makes their calls to it through its own
+    window, as its own sessions' go: whole, though the thin engine sent a
+    delta deflated, for the thin session's cache; its answer goes back
+    to the thin engine, and a cancel goes on to the window."""
+    with open(t.config, "a", newline="") as f:
+        f.write("\n[endpoint builtin]\nkind = builtin\n")
+    model = t.model("remote_slow")
+    c = Client(t)
+    c.attach()
+    c.call("hello")
+    # No window yet: the far side hears so at once
+    sv = Served(t, c)
+    d = sv.done(sv.call(chatbody(model, "early"), endpoint="builtin", kind="builtin",
+                        model=model, session="far0"))
+    t.check(d["err"] == "connect" and "window" in d["text"], f"no window: {d}")
+    # This client is the window, offering the model as bloffer does
+    win = {"machine": "", "endpoints": [{"name": "builtin", "kind": "builtin",
+                                         "models": [model]}]}
+    r = c.call("relay.offer", offer=win)
+    t.check(r.get("ok") == 1, f"the window's offer: {r}")
+    rl = Relayer(t, c)
+    try:
+        c.call("models")  # as the window lists them, before it asks for the offer
+        o = c.call("offer").get("offer", {})
+        eps = {e["name"]: e for e in o.get("endpoints", [])}
+        g = eps.get("builtin", {})
+        t.check(g.get("kind") == "builtin", f"offered: {list(eps)}")
+        t.check(g.get("first_byte_timeout") == "1800", f"a local endpoint's timeout: {g}")
+        t.check(g.get("models") == [model], f"the window's models, as it offered them: {g}")
+
+        b1 = chatbody(model, "first")
+        d = sv.done(sv.call(b1, endpoint="builtin", kind="builtin", model=model, session="far1"))
+        t.check(d["err"] == "ok", f"whole: {d}")
+        b2 = chatbody(model, "first, then more")
+        a = sv.call(b2, base=b1, endpoint="builtin", kind="builtin", model=model,
+                    session="far1", deflate=True)
+        d = sv.done(a)
+        t.check(d["err"] == "ok", f"delta: {d}")
+        t.check("w39" in sv.text(a), "the window's answer")
+        posts = [h for h, b in rl.calls if h["method"] == "POST"]
+        bodies = [b for h, b in rl.calls if h["method"] == "POST"]
+        t.check(len(posts) == 2 and all(h.get("endpoint") == "builtin" and h.get("kind") == "builtin"
+                                        and h.get("session") == "far1" for h in posts),
+                f"to the window: {posts}")
+        t.check(not any(h.get("zlen") or h.get("base") or h.get("keep") for h in posts),
+                f"whole to the window: {posts}")
+        t.check(bodies[1] == b2, "the body made from the delta")
+
+        # Cancelled while it streams: the window hears
+        e = sv.call(chatbody(model, "slow"), endpoint="builtin", kind="builtin", model=model,
+                    session="far1")
+        c.stream.wait(lambda r: r.get("ev") == "relay.data" and r.get("cid") == e
+                      and "body" in r, what="a body")
+        c.stream.command({"cmd": "relay.call", "cid": e, "origin": "thin", "cancel": 1})
+        d = sv.done(e)
+        t.check(d["err"] == "cancel", f"cancel: {d}")
+        deadline = time.time() + 10
+        while len(rl.cancelled) < 1 and time.time() < deadline:
+            time.sleep(0.05)
+        t.check(rl.cancelled, "the window's call cancelled")
+    finally:
+        rl.stop = True
 
 
 @scenario
@@ -3789,6 +4787,86 @@ def relay_search(t):
 
 
 @scenario
+def relay_fetch(t):
+    """A thin host with no [web] of its own reads a page through a
+    computer that offers to, as a relayed call, asking first; with none
+    that does, the tool is not there."""
+    thinconfig(t)
+    model = t.model("remote_fetch")
+    c, rl = relayclient(t, model, fetch=1)
+    try:
+        r = c.call("new", cwd=t.work, prompt=f"Read {FETCHURL}", attended=1)
+        sid = r["sid"]
+        ask = c.stream.wait(lambda r: r.get("ev") == "ask" and r.get("sid") == sid,
+                            timeout=30, what="the ask")
+        t.check(ask.get("tool") == "web_fetch", f"ask {ask}")
+        c.call("answer", sid=sid, req=ask["req"], decision="allow")
+        end = c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                            timeout=30, what="turn.end")
+        t.check(end.get("why") == "done", f"turn.end {end}")
+        te = [r for r in c.all() if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        t.check(len(te) == 1 and te[0]["status"] == "ok" and
+                f"Read at {FETCHURL}" in te[0]["text"] and
+                "--- begin web content" in te[0]["text"], f"tool.end {te}")
+        f = [(h, b) for h, b in rl.calls if h["path"] == "fetch"]
+        t.check(len(f) == 1 and json.loads(f[0][1]) == {"url": FETCHURL} and
+                f[0][0]["endpoint"] == "", f"the read relayed {f}")
+
+        # An offer without fetch: no web_fetch
+        c.call("relay.offer", offer=offer(t, model))
+        r = c.call("new", cwd=t.work, prompt="go")
+        sid = r["sid"]
+        c.stream.wait(lambda r: r.get("ev") == "turn.end" and r.get("sid") == sid,
+                      timeout=30, what="turn.end")
+        q = fake_provider.STATE.log(model)
+        tools = [x["function"]["name"] for x in q[-1]["body"].get("tools", [])]
+        t.check(tools and "web_fetch" not in tools, f"tools {tools}")
+    finally:
+        rl.stop = True
+
+
+@scenario
+def relay_fetch_serve(t):
+    """An engine whose [web] reads pages offers to, and GETs a thin
+    engine's page by its own address rules, the response going back as it
+    came, a redirect too; one with no [web] refuses."""
+    env = dict(t.env, PROSPERO_TEST_WEB=t.args.url)
+    t.write_config(t.args.url, "[web]\nask = false\n")
+    c = Client(t)
+    c.attach(env=env)
+    c.call("hello")
+    t.check(c.call("offer")["offer"].get("fetch") == 1, "offered")
+    sv = Served(t, c)
+    def fetch(url):
+        a = sv.call(json.dumps({"url": url}).encode(), path="fetch", endpoint="", keep=0)
+        d = sv.done(a)
+        head = next((r["head"] for r in sv.records(a) if "head" in r), {})
+        return d, head, sv.text(a)
+
+    d, head, text = fetch(f"https://docs.example.com/{t.nonce}/page")
+    t.check(d["err"] == "ok" and head.get("status") == 200 and
+            "text/html" in head.get("headers", "") and t.nonce in text,
+            f"the page: {d} {head} {text[:200]}")
+    d, head, text = fetch(f"https://docs.example.com/{t.nonce}/same")
+    t.check(d["err"] == "ok" and head.get("status") == 301 and
+            f"www.docs.example.com/{t.nonce}/page" in head.get("headers", ""),
+            f"the redirect, not followed: {d} {head}")
+    d, head, text = fetch("https://127.0.0.1/admin")
+    t.check(d["err"] == "connect" and "refused there" in d.get("text", "") and not head,
+            f"a local address: {d} {head}")
+    c.call("quit")
+
+    t.write_config(t.args.url)
+    c = Client(t)
+    c.attach(env=env)
+    c.call("hello")
+    t.check(not c.call("offer")["offer"].get("fetch"), "not offered without [web]")
+    sv = Served(t, c)
+    d, head, text = fetch(f"https://docs.example.com/{t.nonce}/page")
+    t.check(d["err"] == "connect" and "off there" in d.get("text", ""), f"off: {d}")
+
+
+@scenario
 def relay_search_serve(t):
     """An engine runs a thin engine's web search with its own [web], and
     answers with the result."""
@@ -3807,6 +4885,89 @@ def relay_search_serve(t):
             f"result {res}")
 
 
+def skillhome(t):
+    """A home of the scenario's own, whose ~/.claude/skills the engine
+    shares, rather than this machine's."""
+    home = os.path.join(t.root, "home")
+    os.makedirs(os.path.join(home, ".claude", "skills"), exist_ok=True)
+    return home, dict(t.env, HOME=home, XDG_CONFIG_HOME=os.path.join(t.root, "xdg"),
+                      USERPROFILE=home)
+
+
+def writeskill(root, name, desc, files=None, hidden=False):
+    d = os.path.join(root, name)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "w") as f:
+        f.write(f"---\nname: {name}\ndescription: {desc}\n" +
+                ("disable-model-invocation: true\n" if hidden else "") +
+                f"---\nThe {name} skill. Read ref.txt.\n")
+    for path, data in (files or {}).items():
+        full = os.path.join(d, *path.split("/"))
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(data if isinstance(data, bytes) else data.encode())
+    return d
+
+
+@scenario
+def relay_skill_serve(t):
+    """An engine offers the user's own skills, by name, and serves one's
+    package for skill/NAME: its files but dot files and links; a skill
+    that is the user's alone only when the window vouches (invoked); the
+    rest of a large one cut; no project's skills, and no other calls."""
+    home, env = skillhome(t)
+    skills = os.path.join(home, ".claude", "skills")
+    d = writeskill(skills, "notes", "Take notes", {
+        "ref.txt": "reference\n", "bin/run.sh": "#!/bin/sh\necho hi\n",
+        ".env": "SECRET=1\n", "img.bin": b"PK\0\x01\xff"})
+    if os.name != "nt":
+        os.symlink("/etc/hosts", os.path.join(d, "hosts"))
+    writeskill(skills, "deploy", "Deploy it", hidden=True)
+    writeskill(skills, "big", "Big", {"blob.bin": os.urandom(3 << 20)})
+    writeskill(os.path.join(t.work, ".claude", "skills"), "proj", "A project's")
+    c = Client(t)
+    c.attach(env=env)
+    c.call("hello")
+
+    r = c.call("offer")
+    sk = {s["name"]: s for s in r["offer"].get("skills", [])}
+    t.check(sorted(sk) == ["big", "deploy", "notes"], f"offered {sorted(sk)}")
+    t.check(sk.get("deploy", {}).get("hidden") == 1 and "hidden" not in sk.get("notes", {}) and
+            sk.get("notes", {}).get("description") == "Take notes", f"skills {sk}")
+    t.check(home not in json.dumps(r["offer"]), "no paths offered")
+
+    sv = Served(t, c)
+    def fetch(name, **kw):
+        a = sv.call(b"", path=f"skill/{name}", endpoint="", keep=0, method=kw.pop("method", "GET"), **kw)
+        return sv.done(a), a
+
+    dn, a = fetch("notes")
+    t.check(dn["err"] == "ok", f"notes: {dn}")
+    pkg = json.loads(sv.text(a))
+    paths = [f["path"] for f in pkg["files"]]
+    t.check(paths == ["SKILL.md", "bin/run.sh", "img.bin", "ref.txt"], f"paths {paths}")
+    files = {f["path"]: f for f in pkg["files"]}
+    t.check(files["ref.txt"].get("text") == "reference\n" and
+            base64.b64decode(files["img.bin"]["data"]) == b"PK\0\x01\xff", f"files {files}")
+    t.check("cut" not in pkg, "whole")
+
+    dn, _ = fetch("deploy")
+    t.check(dn["err"] == "connect" and "alone" in dn["text"], f"hidden: {dn}")
+    dn, a = fetch("deploy", extra={"invoked": 1})
+    t.check(dn["err"] == "ok" and json.loads(sv.text(a))["name"] == "deploy", f"invoked: {dn}")
+
+    dn, a = fetch("big")
+    pkg = json.loads(sv.text(a)) if dn["err"] == "ok" else {}
+    t.check(pkg.get("cut") == 1 and [f["path"] for f in pkg["files"]] == ["SKILL.md"],
+            f"big: {dn} {str(pkg)[:200]}")
+
+    for name in ("proj", "prospero", "nope"):
+        dn, _ = fetch(name)
+        t.check(dn["err"] == "connect" and "shared here" in dn["text"], f"{name}: {dn}")
+    dn, _ = fetch("notes", method="POST")
+    t.check(dn["err"] == "connect", f"post: {dn}")
+
+
 @scenario
 def relay_offer(t):
     """offer: this engine's endpoints, with the settings a thin engine
@@ -3822,6 +4983,10 @@ def relay_offer(t):
     c = Client(t)
     c.attach()
     c.call("hello")
+    model = t.model("relay_offer")  # listed, so the offer has a listing to give
+    r = c.call("models", timeout=15)
+    listed = [e.get("models", []) for e in r.get("endpoints", []) if e.get("name") == "fake"]
+    t.check(r.get("ok") == 1 and len(listed) == 1 and model in listed[0], f"models {r}")
     r = c.call("offer")
     t.check(r.get("ok") == 1, f"offer {r}")
     o = r["offer"]
@@ -3831,6 +4996,7 @@ def relay_offer(t):
     eps = o["endpoints"]
     t.check(len(eps) == 1 and eps[0]["name"] == "fake" and eps[0]["kind"] == "openai"
             and eps[0]["first_byte_timeout"] == "5", f"endpoints {eps}")
+    t.check(listed and eps[0].get("models") == listed[0], f"listing {eps}")
     kid = [m for m in o["models"] if m["name"] == "kid"][0]["settings"]
     t.check(kid.get("context") == "1000" and kid.get("reasoning_budget") == "50" and
             kid.get("template.enable_thinking") == "false" and "max_concurrent" not in kid
@@ -3924,6 +5090,26 @@ def relay_far(t):
         c.stream.wait(lambda x: x.get("ev") == "live" and x.get("sid") == r["sid"] and
                       x.get("state") == "relay", what="not the link's: paused")
         c.call("cancel", sid=r["sid"])
+    finally:
+        f.quit()
+
+
+@scenario
+def relay_far_skill(t):
+    """A subagent on a thin host uses a skill of its parent computer's
+    user, which the link offers and serves."""
+    thinconfig(t)
+    home, env = skillhome(t)
+    writeskill(os.path.join(home, ".claude", "skills"), "farnotes", "Far notes")
+    f = Far(t, "relay_far_skill",
+            xenv={k: env[k] for k in ("HOME", "XDG_CONFIG_HOME", "USERPROFILE")})
+    try:
+        sid = f.parent()
+        end = f.ends(sid)
+        t.check(end.get("why") == "done", f"turn end {end}")
+        te = [r for r in f.x.records if r.get("ev") == "tool.end" and r.get("sid") == sid]
+        text = report(te[0].get("text", "")) if te else ""
+        t.check("Skill: This skill is a copy of one from " in text, f"report {text!r}")
     finally:
         f.quit()
 

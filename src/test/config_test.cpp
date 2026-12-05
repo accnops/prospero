@@ -85,9 +85,23 @@ static void testcfgschema(Test *t)
         {"model", "effort_map", "huge:max", CFG_BAD, 0},
         {"model", "effort_map", "high", CFG_BAD, 0},
         {"model", "effort_map", "high:", CFG_BAD, 0},
+        {"model", "price", "3 15", CFG_OK, 0},
+        {"model", "price", "3 15 0.3 3.75", CFG_OK, 0},
+        {"model", "price", "0", CFG_OK, 0},
+        {"model", "price", "none", CFG_OK, 0},
+        {"model", "price", "3", CFG_BAD, 0},
+        {"model", "price", "3 15 0.3 3.75 1", CFG_BAD, 0},
+        {"model", "price", "-3 15", CFG_BAD, 0},
+        {"model", "price", "free", CFG_BAD, 0},
         {"endpoint", "idle_timeout", " 30 ", CFG_OK, 0},
-        {"endpoint", "idle_timeout", "30s", CFG_BAD, 0},
+        {"endpoint", "idle_timeout", "30s", CFG_OK, 0},
+        {"endpoint", "idle_timeout", "1h30m", CFG_OK, 0},
+        {"endpoint", "idle_timeout", "30m1h", CFG_BAD, 0},
+        {"endpoint", "idle_timeout", "0m", CFG_BAD, 0},
+        {"guard", "ask_timeout", "0m", CFG_OK, 0},
         {"endpoint", "slow_retry", "60 120, 0.5", CFG_OK, 0},
+        {"endpoint", "slow_retry", "1m 5m 1h", CFG_OK, 0},
+        {"endpoint", "slow_retry", "1m 5x", CFG_BAD, 0},
         {"endpoint", "slow_retry", "60 x", CFG_BAD, 0},
         {"endpoint", "slow_retry", "60 0", CFG_BAD, 0},
         {"endpoint", "key", "env:API_KEY", CFG_OK, 1},
@@ -126,6 +140,10 @@ static void testcfgschema(Test *t)
         {"tools", "git", " ", CFG_OK, 1},
         {"ui", "editor", "code --wait", CFG_OK, 0},
         {"ui", "editor", "code --wait", CFG_BAD, 1},
+        {"ui", "editor_line", "myedit --goto {file}:{line}", CFG_OK, 0},
+        {"ui", "editor_line", "myedit --goto {file}:{line}", CFG_BAD, 1},
+        {"ui", "editor_remote", "fresh ssh://{host}{file}", CFG_OK, 0},
+        {"ui", "editor_remote", "fresh ssh://{host}{file}", CFG_BAD, 1},
         {"ui", "theme", "dark", CFG_OK, 1},
         {"ui", "notify", "allow, done", CFG_OK, 0},
         {"ui", "notify", "none", CFG_OK, 0},
@@ -435,8 +453,8 @@ static void testcfgvalidate(Test *t)
     Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
     expect(t, "validate.diags", inidiags(&a, c->ini),
         "/c/prospero.ini:4:1: warning: unknown key \"color\" at the top level\n"
-        "/c/prospero.ini:7:16: error: expected seconds, a number above 0, so "
-        "the default applies\n"
+        "/c/prospero.ini:7:16: error: expected seconds above 0, such as 90, 15m or "
+        "1h30m, so the default applies\n"
         "/c/prospero.ini:8:1: warning: unknown key \"idle_timout\" in "
         "[endpoint]; did you mean idle_timeout?\n"
         "/c/prospero.ini:9:7: warning: a plaintext secret: write env:NAME and "
@@ -453,11 +471,11 @@ static void testcfgvalidate(Test *t)
         "/c/prospero.ini:20:9: warning: unknown value \"fly\", expected any "
         "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
         "job_output, job_kill, task, skill, sessions, send_message, memory, "
-        "web_search, web_fetch, desktop, *, default\n"
+        "web_search, web_fetch, read_terminal, open_mcp_server, desktop, enter_plan_mode, exit_plan_mode, ask_user, *, default\n"
         "/c/prospero.ini:21:2: warning: unknown section kind \"provider\", "
         "expected endpoint, model, role, guard, tools, shell, instructions, "
-        "skills, memory, worktree, sessions, ui, terminal, desktop, web, host, "
-        "remote, container or mcp\n"
+        "plan, skills, memory, worktree, sessions, ui, theme, terminal, desktop, web, "
+        "host, remote, container, mcp or command\n"
         "/c/prospero.ini:23:8: warning: [guard] takes no name, or its "
         "settings are unused\n"
         "/c/team.ini:4:7: error: a plaintext secret in an included file is "
@@ -544,6 +562,23 @@ static void testcfgvalidate(Test *t)
            "and not a URL");
     cfgfree(c);
 
+    // The default role: a [role] section's, a built-in's, or none
+    static struct { Str ini, want, diags; } roles[] = {
+        {"role = review\n[role review]\n", "review", ""},
+        {"role =  explore \n", "explore", ""},
+        {"role = general\n", "general", ""},
+        {"", "", ""},
+        {"role = nobody\n[role review]\n", "",
+         "/c/role.ini:1:8: warning: no [role nobody], so new sessions have none"},
+    };
+    for (iz i = 0; i < countof(roles); i++) {
+        os_write(v.os, a, "/c/role.ini", roles[i].ini);
+        c = newconfig(v.os, &a, v.scratch, "/c/role.ini", 0);
+        expect(t, "role.default", cfgdefaultrole(c), roles[i].want);
+        expect(t, "role.diags", inidiags(&a, c->ini), roles[i].diags);
+        cfgfree(c);
+    }
+
     addenv(v.os, &a, "MISSING_VAR=s3cret");
     addenv(v.os, &a, "EMPTY_VAR=");
     os_write(v.os, a, "/c/env.ini",
@@ -586,6 +621,29 @@ static void testcfgvalidate(Test *t)
                got.len ? got : Str("(null)"), files[i].want);
     }
     expect(t, "file.secrets", showlist(&a, cfgsecrets(c, &a)), "");
+    cfgfree(c);
+
+    // A secret's file made after the load is a change, its warning gone
+    // at the next poll, and the file emptied brings it back (#84). An
+    // include's file:PATH, ignored, is not watched.
+    os_write(v.os, a, "/c/late.ini",
+             "include = late-team.ini\n"
+             "[endpoint a]\nurl = http://a/\nkey = file:/c/late.key\n");
+    os_write(v.os, a, "/c/late-team.ini",
+             "[endpoint b]\nurl = http://b/\nkey = file:/c/team.key\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/late.ini", 0);
+    expect(t, "late.keys", showlist(&a, c->keys), "/c/late.key");
+    expect(t, "late.before", istr(&a, find(inidiags(&a, c->ini), "/c/late.key cannot") >= 0), "1");
+    expect(t, "late.same", istr(&a, cfgpoll(c, v.scratch, 1)), "0");
+    os_write(v.os, a, "/c/late.key", "sk-late\n");
+    expect(t, "late.poll", istr(&a, cfgpoll(c, v.scratch, 1)), "1");
+    expect(t, "late.after", istr(&a, find(inidiags(&a, c->ini), "/c/late.key cannot") >= 0), "0");
+    expect(t, "late.secret", cfgsecret(c, &a, "endpoint", "a", "key"), "sk-late");
+    os_write(v.os, a, "/c/team.key", "sk-team\n");
+    expect(t, "late.include", istr(&a, cfgpoll(c, v.scratch, 1)), "0");
+    os_write(v.os, a, "/c/late.key", "");
+    expect(t, "late.emptied", istr(&a, cfgpoll(c, v.scratch, 1)), "1");
+    expect(t, "late.again", istr(&a, find(inidiags(&a, c->ini), "/c/late.key cannot") >= 0), "1");
     cfgfree(c);
 
     // The variables of every secret setting, overridden ones too, which
@@ -665,7 +723,7 @@ static void testcfgset(Test *t)
     static struct { Str kind, name, key, value, err; } bad[] = {
         {"endpoint", "local", "colour", "x", "unknown key"},
         {"endpoint", "local", "idle_timeout", "soon",
-         "expected seconds, a number above 0, so the default applies"},
+         "expected seconds above 0, such as 90, 15m or 1h30m, so the default applies"},
         {"endpoint", "local", "key", "sk-x",
          "a secret must be a reference such as env:NAME or file:PATH"},
         {"endpoint", "local", "key", "file:rel/k", "expected file:PATH, with "
@@ -770,14 +828,28 @@ static void testcfgset(Test *t)
         r = cfgset(m, &tmp, "", "", "model", {});
         expect(t, "include.remove", istr(&a, r.ok), "1");
         expect(t, "include.remove.value", cfgget(m, "", "", "model", 0), "team-model");
+        // Removing again, what only the include sets now, writes it
+        // empty, the default, over the include's (#63); removing that
+        // brings the include's back
         tmp = v.scratch;
         r = cfgset(m, &tmp, "", "", "model", {});
-        expect(t, "include.remove.again", r.err,
-               "nothing to remove: /i/team.ini:1 sets it, not this file");
+        expect(t, "include.blank", istr(&a, r.ok*10 + r.line), "12");
+        expect(t, "include.blank.over", r.over, "/i/team.ini:1");
+        expect(t, "include.blank.text", cfgfile(v.os, "/i/h.ini"),
+               "include = team.ini\nmodel =\n");
+        expect(t, "include.blank.value", cfgget(m, "", "", "model", 0), "");
+        tmp = v.scratch;
+        r = cfgset(m, &tmp, "", "", "model", {});
+        expect(t, "include.unblank", istr(&a, r.ok*10 + r.line), "10");
+        expect(t, "include.unblank.over", r.over, "");
+        expect(t, "include.unblank.value", cfgget(m, "", "", "model", 0), "team-model");
         tmp = v.scratch;
         r = cfgset(m, &tmp, "endpoint", "team", "idle_timeout", {});
-        expect(t, "include.remove.section", r.err,
-               "nothing to remove: /i/team.ini:4 sets it, not this file");
+        expect(t, "include.blank.section", r.over, "/i/team.ini:4");
+        expect(t, "include.blank.section.text", cfgfile(v.os, "/i/h.ini"),
+               "include = team.ini\n\n[endpoint team]\nidle_timeout =\n");
+        expect(t, "include.blank.section.value",
+               cfgget(m, "endpoint", "team", "idle_timeout", 0), "90");
         expect(t, "include.untouched", cfgfile(v.os, "/i/team.ini"),
                "model = team-model\n[endpoint team]\nurl = http://t/\nidle_timeout = 5\n");
         cfgfree(m);
@@ -906,6 +978,17 @@ static void testcfgpoll(Test *t)
     expect(t, "poll.watch", showlist(&a, c->watch),
            "/c/h.ini|/c/t.ini|/c/later.ini");
 
+    // A ~/ include is watched where the reader finds it: from home
+    {
+        Arena  b = a;
+        CfgEnv w = newcfgenv(&b);
+        addenv(w.os, &b, "HOME=/home/u");
+        os_write(w.os, b, "/c/h.ini", "include = ~/x.ini\n");
+        Config *hc = newconfig(w.os, &b, w.scratch, "/c/h.ini", 0);
+        expect(t, "poll.watchhome", showlist(&b, hc->watch), "/c/h.ini|/home/u/x.ini");
+        cfgfree(hc);
+    }
+
     Str steps[] = {
         "rate limited", "unchanged", "user file", "include", "new include",
         "too soon", "after a second", "forced", "removed",
@@ -1022,6 +1105,9 @@ static void testcfgjson(Test *t)
     expect(t, "json.settings", finish(&b),
         "//endpoint=*\n"
         "//model=*\n"
+        "//effort=*\n"
+        "//role=*\n"
+        "//compactor=*\n"
         "endpoint/team/kind=openai*\n"
         "endpoint/team/url=https://t/@/c/team.ini:2\n"
         "endpoint/team/key=(hidden)@/c/team.ini:3!\n"
@@ -1033,6 +1119,7 @@ static void testcfgjson(Test *t)
         "endpoint/team/progress_timeout=600*\n"
         "endpoint/team/slow_retry=60 120 300 600 900*\n"
         "endpoint/team/slow_retry_budget=7200*\n"
+        "endpoint/team/compactor=*\n"
         "endpoint/team/max_concurrent=*\n"
         "endpoint/team/max_models=*\n"
         "endpoint/local/kind=openai*\n"
@@ -1046,19 +1133,23 @@ static void testcfgjson(Test *t)
         "endpoint/local/progress_timeout=600*\n"
         "endpoint/local/slow_retry=60 120 300 600 900*\n"
         "endpoint/local/slow_retry_budget=7200*\n"
+        "endpoint/local/compactor=*\n"
         "endpoint/local/max_concurrent=*\n"
         "endpoint/local/max_models=*\n"
         "model/m/like=*\n"
         "model/m/id=m*\n"
         "model/m/reasoning=reasoning_content*\n"
         "model/m/context=*\n"
+        "model/m/price=*\n"
         "model/m/compactor=*\n"
+        "model/m/titler=*\n"
         "model/m/fallback=*\n"
         "model/m/fallback_cooldown=600*\n"
         "model/m/subagent_model=*\n"
         "model/m/reasoning_budget=*\n"
         "model/m/thinking=adaptive*\n"
         "model/m/thinking_display=summarized*\n"
+        "model/m/inline_tools=auto*\n"
         "model/m/effort=*\n"
         "model/m/effort_as=reasoning_effort*\n"
         "model/m/effort_map=*\n"
@@ -1085,7 +1176,7 @@ static void testcfgjson(Test *t)
         "guard//temp=allow*\n"
         "tools//job_timeout=1800*\n"
         "tools//job_timeout_max=7200*\n"
-        "tools//auto_resume=5*\n"
+        "tools//auto_resume=30*\n"
         "tools//stop_grace=*\n"
         "tools//shell=auto*\n"
         "tools//shells=*\n"
@@ -1095,11 +1186,16 @@ static void testcfgjson(Test *t)
         "tools//git=*\n"
         "tools//turn_budget=0*\n"
         "tools//task_budget=200*\n"
+        "tools//mcp_lazy=false*\n"
         "instructions//files=AGENTS.md CLAUDE.md*\n"
+        "plan//prompt=*\n"
+        "plan//prompt_file=*\n"
         "skills//enabled=true*\n"
         "skills//paths=*\n"
         "skills//hidden=*\n"
         "skills//disabled=*\n"
+        "skills//load=*\n"
+        "skills//share=yes*\n"
         "memory//enabled=true*\n"
         "memory//path=*\n"
         "worktree//branch_prefix=prospero/*\n"
@@ -1108,15 +1204,22 @@ static void testcfgjson(Test *t)
         "ui//thinking=fold*\n"
         "ui//count=words*\n"
         "ui//tools=auto*\n"
+        "ui//tail_lines=8*\n"
         "ui//font_size=17*\n"
         "ui//fonts=auto*\n"
         "ui//editor=*\n"
+        "ui//editor_line=*\n"
+        "ui//editor_remote=*\n"
         "ui//terminal=*\n"
         "ui//mentions=true*\n"
+        "ui//accessibility=auto*\n"
         "ui//notify=allow done*\n"
+        "ui//keep_awake=false*\n"
         "terminal//shell=*\n"
         "terminal//scrollback=10000*\n"
         "terminal//copy_on_select=false*\n"
+        "terminal//agent=true*\n"
+        "terminal//integration=true*\n"
         "desktop//offer=all*\n"
         "desktop//ask=true*\n"
         "desktop//ask_timeout=60*\n"
@@ -1152,7 +1255,7 @@ static void testcfgjson(Test *t)
     expect(t, "json.schema.local", jsonstr(jsonget(ft, "local")), "1800");
     iz    ti    = cfgkey("role", "tools") - cfgschema;
     Json *tools = jsonget(jsonat(schema, ti), "choices");
-    expect(t, "json.schema.choices", istr(&a, jsonlen(tools)), "20");
+    expect(t, "json.schema.choices", istr(&a, jsonlen(tools)), "25");
     expect(t, "json.kinds", istr(&a, jsonlen(jsonget(j, "kinds"))),
            istr(&a, countof(cfgkinds)));
     Buf hb(&a, 256);
@@ -1216,6 +1319,25 @@ static void testcfgjson(Test *t)
     putbyte(&eb, ':');
     print(&eb, jsonint(jsonget(idle, "line"), -1));
     expect(t, "json.empty", finish(&eb), "90 1 /e/h.ini:3");
+    cfgfree(c);
+
+    // A command's rows: its keys, then each usage.NAME form
+    os_write(v.os, a, "/f/h.ini", "[command rg]\nusage = rg <p>\n"
+             "usage.files = rg --files\nusage.list = rg -l <p>\n");
+    c = newconfig(v.os, &a, v.scratch, "/f/h.ini", 0);
+    d = jsonparse(&a, cfgjson(&a, c, 0));
+    Buf cb(&a, 256);
+    for (Json *s = jsonget(d.root, "settings")->child; s; s = s->next) {
+        if (jsonstr(jsonget(s, "kind")) == "command") {
+            print(&cb, jsonstr(jsonget(s, "key")));
+            putbyte(&cb, '=');
+            print(&cb, jsonstr(jsonget(s, "value")));
+            putbyte(&cb, ';');
+        }
+    }
+    expect(t, "json.command", finish(&cb),
+           "program=;description=;usage=rg <p>;readonly=;timeout=120;"
+           "usage.files=rg --files;usage.list=rg -l <p>;");
     cfgfree(c);
 }
 
@@ -1401,6 +1523,18 @@ static void testcfgsha256(Test *t)
     for (iz i = 0; i < countof(as); i++) {
         expect(t, concat(&a, "sha256 a*", istr(&a, as[i].len)),
                cfgsha256(&a, takehead(m, as[i].len)), as[i].want);
+    }
+    // Incrementally, in pieces that straddle blocks every which way
+    for (iz step = 1; step <= 200; step += 37) {
+        Sha256 c = sha256init();
+        for (iz off = 0, k = 0; off < m.len; k++) {
+            iz n = (step + k*13) % 257 + 1;
+            n = n<m.len-off ? n : m.len-off;
+            sha256put(&c, Str(m.data+off, n));
+            off += n;
+        }
+        expect(t, concat(&a, "sha256 pieces ", istr(&a, step)),
+               sha256hex(&a, c), as[3].want);
     }
 
     static struct { i64 ms; Str want; } ages[] = {
@@ -1875,6 +2009,20 @@ static void testcfglike(Test *t)
            "true},\"top_p\":0.95,\"max_tokens\":32768,\"chat_template_kwargs\":"
            "{\"thinking\":true,\"reasoning_effort\":25,\"label\":\"42\","
            "\"empty\":\"\"}}");
+    r.oneoff = 1;
+    expect(t, "like.oneoff",
+           istr(&a, find(encodechat(&a, tmp, &r), ",\"cache_prompt\":false,")>0), "1");
+    r.oneoff = 0;
+    r.maxtokens = 64;  // over [model] max_tokens, which goes
+    Str capped  = encodechat(&a, tmp, &r);
+    expect(t, "like.maxtokens",
+           istr(&a, find(capped, "\"max_tokens\":64")>0 && find(capped, "32768")<0), "1");
+    r.maxtokens = 0;
+    expect(t, "like.nowarm", istr(&a, find(encodechat(&a, tmp, &r), "\"warm\"")), "-1");
+    r.warm = 1;  // the built-in model only prefills it
+    expect(t, "like.warm",
+           istr(&a, find(encodechat(&a, tmp, &r), ",\"warm\":true,")>0), "1");
+    r.warm = 0;
     Str an = anencode(&a, tmp, &r);
     expect(t, "like.anthropic", istr(&a, find(an, "chat_template_kwargs")), "-1");
     expect(t, "like.anthropic.model", istr(&a, find(an, "\"model\":\"large\"")>0), "1");
@@ -2073,7 +2221,7 @@ static void testcfgpath(Test *t)
         "is ignored, since it chooses what runs: set it in your own file\n"
         "/c/shared.ini:4:9: error: a shell by its path or name in an included "
         "file is ignored, since it chooses what runs: set it in your own "
-        "file, or here one of auto, sh, bash, powershell, cmd\n"
+        "file, or here one of auto, sh, bash, powershell, cmd, builtin\n"
         "/c/shared.ini:6:10: error: [ui] editor in an included file is "
         "ignored, since it chooses what runs: set it in your own file");
     expect(t, "path.shared.prepend", cfgget(c, "tools", "", "path_prepend", 0), "");
@@ -2086,6 +2234,20 @@ static void testcfgpath(Test *t)
     os_write(v.os, a, "/c/h.ini", "include = shared.ini\ninclude = keyword.ini\n");
     c = newconfig(v.os, &a, v.scratch, "/c/h.ini", 0);
     expect(t, "path.keyword", cfgget(c, "tools", "", "shell", 0), "powershell");
+    cfgfree(c);
+
+    // bash (builtin) is a keyword too, by either of its names: it runs
+    // this executable, not a program the included file chooses
+    os_write(v.os, a, "/c/kb.ini", "[tools]\nshell = builtin\n");
+    os_write(v.os, a, "/c/h.ini", "include = kb.ini\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/h.ini", 0);
+    expect(t, "path.keyword.builtin", concat(&a, cfgget(c, "tools", "", "shell", 0),
+           inidiags(&a, c->ini)), "builtin");
+    cfgfree(c);
+    os_write(v.os, a, "/c/kb.ini", "[tools]\nshell = bash (builtin)\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/h.ini", 0);
+    expect(t, "path.keyword.builtin.name", concat(&a, cfgget(c, "tools", "", "shell", 0),
+           inidiags(&a, c->ini)), "bash (builtin)");
     cfgfree(c);
 
     // The user's own: in order, ~ the home directory, empty, relative
@@ -2388,6 +2550,223 @@ static void testcfgpath(Test *t)
                "|WSLENV=USERPROFILE/p:FOO|")>0), "1");
         cfgfree(c);
     }
+
+    // bash (builtin): named by builtin or by its own name, as [tools]
+    // shell, in shells, or as a section's program, which keeps the
+    // section's name and description; never auto's; once among shells
+    // however it is named, while a section of it is a shell of its own
+    {
+        os_write(v.os, a, "/c/b.ini",
+                 "[tools]\n"
+                 "shell = builtin\n"
+                 "shells = builtin sh builtin mine\n"
+                 "[shell mine]\n"
+                 "program = builtin\n"
+                 "description = Mine, with carried cd\n");
+        Config *c = newconfig(v.os, &a, v.scratch, "/c/b.ini", 0);
+        Engine *e = alloc<Engine>(&a);
+        e->os          = v.os;
+        e->cfg         = c;
+        e->ini         = c->ini;
+        e->home        = "/home/u";
+        e->exedir      = "/exe";
+        e->env         = push(&a, e->env, Str("PATH=/usr/bin"));
+        e->te.exe      = "/exe/prospero";
+        e->te.bash.exe = "/exe/prospero";
+        expect(t, "builtin.diags", inidiags(&a, c->ini), "");
+
+        struct { Str name; b32 prog; Str want; } cases[] = {
+            {"builtin",        0, "bash (builtin) /exe/prospero  builtin"},
+            {"bash (builtin)", 0, "bash (builtin) /exe/prospero  builtin"},
+            {" builtin ",      1, "bash (builtin) /exe/prospero  builtin"},
+            {"mine",           0, "mine /exe/prospero Mine, with carried cd builtin"},
+            {"auto",           0, "sh /bin/sh  sh"},
+        };
+        for (iz i = 0; i < countof(cases); i++) {
+            Str   err = {};
+            Shell sh  = shellnamed(e, &a, v.scratch, cases[i].name, cases[i].prog, 0, &err);
+            Str   got = sh.path.len
+                ? concat(&a, concat(&a, concat(&a, sh.name, " "), concat(&a, sh.path, " ")),
+                         concat(&a, concat(&a, sh.desc, " "), shellkinds[sh.kind]))
+                : concat(&a, concat(&a, "(", err), ")");
+            expect(t, concat(&a, "shellnamed.builtin ", cases[i].name), got, cases[i].want);
+        }
+        Str   warn = {};
+        Shell sh   = defaultshell(e, &a, v.scratch, 0, &warn);
+        expect(t, "builtin.default", concat(&a, sh.name, warn), "bash (builtin)");
+        expect(t, "builtin.posix.tools", istr(&a, !sh.tools.len && !sh.root.len && !sh.win), "1");
+        expect(t, "builtin.exports.none", istr(&a, sh.exports), "0");
+        e->te.bash.exports = 1;
+        sh = shellnamed(e, &a, v.scratch, "builtin", 0, 0, &warn);
+        expect(t, "builtin.exports", istr(&a, sh.exports), "1");
+        e->te.bash.exports = 0;
+
+        // Auto never picks it, nor a program that goes by either name
+        os_write(v.os, a, "/usr/bin/builtin", "#!");
+        os_write(v.os, a, "/usr/bin/bash (builtin)", "#!");
+        for (iz i = 0; i < 2; i++) {
+            Str pref = i ? Str("bash (builtin)") : Str("builtin");
+            sh = findshell(v.os, &a, v.scratch, "/exe", "/usr/bin", 0, pref);
+            expect(t, concat(&a, "findshell.builtin ", pref),
+                   concat(&a, sh.path, shellkinds[sh.kind]), "/bin/shsh");
+        }
+        os_remove(v.os, a, "/usr/bin/builtin");
+        os_remove(v.os, a, "/usr/bin/bash (builtin)");
+
+        // Once among the shells, whichever name says it, first or not;
+        // a section of it apart, by its own name
+        sh = defaultshell(e, &a, v.scratch, 0, &warn);
+        Slice<Shell> list = listshells(e, &a, v.scratch, sh, 0, &warn);
+        Buf lb(&a, 256);
+        for (iz i = 0; i < list.len; i++) {
+            print(&lb, list[i].name);
+            putbyte(&lb, '|');
+        }
+        expect(t, "listshells.builtin", concat(&a, finish(&lb), warn),
+               "bash (builtin)|sh|mine|");
+        Str   serr  = {};
+        Shell first = shellnamed(e, &a, v.scratch, "sh", 0, 0, &serr);
+        list = listshells(e, &a, v.scratch, first, 0, &warn);
+        Buf sb(&a, 256);
+        for (iz i = 0; i < list.len; i++) {
+            print(&sb, list[i].name);
+            putbyte(&sb, '|');
+        }
+        expect(t, "listshells.builtin.second", concat(&a, finish(&sb), warn),
+               "sh|bash (builtin)|mine|");
+
+        // Records: found again as this build and the configuration have
+        // it now, at this executable's path, a section's by its name
+        JsonDoc rec = jsonparse(&a,
+            "{\"shell\":\"/old/prospero\",\"shell_kind\":\"builtin\","
+            "\"shell_name\":\"mine\",\"shells\":["
+            "{\"path\":\"/old/prospero\",\"kind\":\"builtin\",\"name\":\"mine\"},"
+            "{\"path\":\"/bin/sh\",\"kind\":\"sh\",\"name\":\"sh\"},"
+            "{\"path\":\"/old/prospero\",\"kind\":\"builtin\"}]}");
+        sh = shellrec(e, &a, v.scratch, rec.root, "shell", "shell_kind", "shell_name");
+        expect(t, "shellrec.builtin", concat(&a, concat(&a, sh.name, " "),
+               concat(&a, concat(&a, sh.path, " "), sh.desc)),
+               "mine /exe/prospero Mine, with carried cd");
+        Json *last = jsonat(jsonget(rec.root, "shells"), 2);
+        sh = shellrec(e, &a, v.scratch, last, "path", "kind", "name");
+        expect(t, "shellrec.builtin.unnamed", concat(&a, concat(&a, sh.name, " "),
+               concat(&a, sh.path, " ")), "bash (builtin) /exe/prospero ");
+
+        Session *s = alloc<Session>(&a);
+        s->e    = e;
+        s->perm = carve(&a, 1<<20);
+        s->te   = e->te;
+        prefixshell(s, v.scratch, rec.root);
+        Buf pb(&a, 256);
+        for (iz i = 0; i < s->te.shells.len; i++) {
+            print(&pb, s->te.shells[i].name);
+            putbyte(&pb, '|');
+        }
+        expect(t, "prefixshell.builtin", concat(&a, concat(&a, s->te.shell.name, " "),
+               concat(&a, concat(&a, s->te.shell.path, " "), finish(&pb))),
+               "mine /exe/prospero mine|sh|bash (builtin)|");
+        expect(t, "prefixshell.builtin.found", istr(&a, s->shellmiss.path.len), "0");
+
+        // Without the library: not in this build, says each name of it;
+        // a record of it misses, and the default (auto, since [tools]
+        // shell misses too) takes its place, its builtin shells dropped
+        e->te.bash = {};
+        for (iz i = 0; i < 2; i++) {
+            Str err  = {};
+            Str name = i ? Str("mine") : Str("builtin");
+            sh = shellnamed(e, &a, v.scratch, name, 0, 0, &err);
+            expect(t, concat(&a, "shellnamed.builtin.none ", name),
+                   concat(&a, sh.path, err), "bash (builtin) is not in this build");
+        }
+        warn = {};
+        sh   = defaultshell(e, &a, v.scratch, 0, &warn);
+        expect(t, "builtin.default.none", concat(&a, concat(&a, sh.name, ": "), warn),
+               "sh: [tools] shell: bash (builtin) is not in this build, so "
+               "commands run in sh");
+        Session *u = alloc<Session>(&a);
+        u->e    = e;
+        u->perm = carve(&a, 1<<20);
+        u->te   = e->te;
+        prefixshell(u, v.scratch, rec.root);
+        expect(t, "prefixshell.builtin.none",
+               concat(&a, concat(&a, u->te.shell.name, " "),
+                      concat(&a, concat(&a, u->shellmiss.name, " "),
+                             concat(&a, u->shellmiss.path, " "))),
+               "sh mine /old/prospero ");
+        expect(t, "prefixshell.builtin.none.kind",
+               istr(&a, u->shellmiss.kind==SHELL_BUILTIN && u->te.shells.len==1 &&
+                    u->shellpre.kind==SHELL_BUILTIN), "1");
+        expect(t, "prefixshell.builtin.none.notice",
+               istr(&a, startswith(shellnotice(&a, &u->te.shell, &u->shellpre,
+                                               &u->shellmiss, 0),
+                                   "Your shell, mine, is not in this build of "
+                                   "Prospero, so commands run in sh.")), "1");
+
+        // A record useshell takes back once the library is here again
+        e->te.bash.exe = "/exe/prospero";
+        u->te.bash     = e->te.bash;
+        useshell(u, v.scratch, u->shellmiss);
+        expect(t, "useshell.builtin", concat(&a, concat(&a, u->te.shell.name, " "),
+               istr(&a, u->shellmiss.path.len)), "mine 0");
+        cfgfree(c);
+    }
+
+    // On Windows, bash (builtin)'s Unix tools: ls.exe beside this
+    // executable, else on PATH, else Git for Windows' usr/bin, from its
+    // git.exe one or two levels down; their root and flavor by the
+    // files an install has; none found, neither
+    {
+        os_write(v.os, a, "/bx/ls.exe", "MZ");
+        os_write(v.os, a, "/bx/busybox.exe", "MZ");
+        os_write(v.os, a, "/m2/usr/bin/ls.exe", "MZ");
+        os_write(v.os, a, "/m2/usr/bin/msys-2.0.dll", "MZ");
+        os_write(v.os, a, "/cy/bin/ls.exe", "MZ");
+        os_write(v.os, a, "/cy/bin/cygwin1.dll", "MZ");
+        os_write(v.os, a, "/plain/ls.exe", "MZ");
+        os_write(v.os, a, "/gw/cmd/git.exe", "MZ");
+        os_write(v.os, a, "/gw/usr/bin/msys-2.0.dll", "MZ");
+        os_write(v.os, a, "/gm/mingw64/bin/git.exe", "MZ");
+        os_write(v.os, a, "/gm/usr/bin/msys-2.0.dll", "MZ");
+        os_write(v.os, a, "/gy/cmd/git.exe", "MZ");
+        os_write(v.os, a, "/c/w.ini", "");
+        Config *c = newconfig(v.os, &a, v.scratch, "/c/w.ini", 0);
+        Engine *e = alloc<Engine>(&a);
+        e->os          = v.os;
+        e->cfg         = c;
+        e->te.exe      = "C:/p/prospero.exe";
+        e->te.bash.exe = "C:/p/prospero.exe";
+        struct { Str exedir; Str path; Str tools; Str root; i32 flavor; } cases[] = {
+            {"/bx",  "/m2/usr/bin",             "/bx",         "/bx",         FLAVOR_BUSYBOX},
+            {"/exe", "C:/nowhere;/m2/usr/bin",  "/m2/usr/bin", "/m2/usr/bin", FLAVOR_MSYS},
+            {"/exe", "/cy/bin;/m2/usr/bin",     "/cy/bin",     "/cy/bin",     FLAVOR_CYGWIN},
+            {"/exe", "/plain;/m2/usr/bin",      "/plain",      "",            FLAVOR_NONE},
+            {"/exe", "/gw/cmd",                 "/gw/usr/bin", "/gw/usr/bin", FLAVOR_MSYS},
+            {"/exe", "/gw/cmd;/plain",          "/plain",      "",            FLAVOR_NONE},
+            {"/exe", "/gm/mingw64/bin",         "/gm/usr/bin", "/gm/usr/bin", FLAVOR_MSYS},
+            {"/exe", "/gy/cmd",                 "",            "",            FLAVOR_NONE},
+            {"/exe", "C:/nowhere",              "",            "",            FLAVOR_NONE},
+        };
+        for (iz i = 0; i < countof(cases); i++) {
+            e->exedir = cases[i].exedir;
+            Shell sh  = builtinshell(e, &a, v.scratch, cases[i].path, 1);
+            Str   got = concat(&a, concat(&a, sh.tools, "|"),
+                               concat(&a, concat(&a, sh.root, "|"), istr(&a, sh.flavor)));
+            Str   want = concat(&a, concat(&a, cases[i].tools, "|"),
+                                concat(&a, concat(&a, cases[i].root, "|"),
+                                       istr(&a, cases[i].flavor)));
+            expect(t, concat(&a, "builtinshell.windows ", cases[i].path), got, want);
+            expect(t, concat(&a, "builtinshell.windows.shell ", cases[i].path),
+                   concat(&a, concat(&a, sh.name, " "), sh.path),
+                   "bash (builtin) C:/p/prospero.exe");
+            expect(t, concat(&a, "builtinshell.windows.win ", cases[i].path),
+                   istr(&a, sh.win), "1");
+        }
+        // Not on POSIX, where the system's own tools serve
+        e->exedir = "/bx";
+        Shell px  = builtinshell(e, &a, v.scratch, "/m2/usr/bin", 0);
+        expect(t, "builtinshell.posix", istr(&a, px.tools.len + px.root.len + px.win), "0");
+        cfgfree(c);
+    }
 }
 
 // What a web include's url would get (cfgcreds): env:NAME values from
@@ -2476,9 +2855,314 @@ static void testcfgeffort(Test *t)
     }
 }
 
+// [theme NAME] sections: colors, names [ui] theme may pick, and a theme
+// from an include
+static void testcfgtheme(Test *t)
+{
+    Arena a = t->perm;
+
+    expect(t, "color.short", istr(&a, cfgcolor("#abc").ok), "1");
+    expect(t, "color.short.g", istr(&a, cfgcolor("#abc").g), "187");
+    expect(t, "color.long.b", istr(&a, cfgcolor(" #1A2b3C ").b), "60");
+    expect(t, "color.name", istr(&a, cfgcolor("blue").ok), "0");
+    expect(t, "color.five", istr(&a, cfgcolor("#12345").ok), "0");
+    expect(t, "color.hash", istr(&a, cfgcolor("123456").ok), "0");
+    expect(t, "color.digit", istr(&a, cfgcolor("#12g").ok), "0");
+
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/c/prospero.ini",
+        "include = themes.ini\n"               // 1
+        "[ui]\n"
+        "theme = sunset\n"
+        "[theme dark]\n"
+        "link = #fff\n"                        // 5
+        "[theme bad]\n"
+        "link = blue\n"
+        "panel = #abc\n"
+        "nope = #fff\n"
+        "base = sepia\n");                     // 10
+    os_write(v.os, a, "/c/themes.ini",
+        "[theme sunset]\n"
+        "base = light\n"
+        "link = #f80\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "theme.diags", inidiags(&a, c->ini),
+        "/c/prospero.ini:4:2: warning: system, dark and light are the "
+        "built-in themes, which [ui] theme picks first, so this theme is "
+        "never used: name it otherwise\n"
+        "/c/prospero.ini:7:8: error: expected a color, #rgb or #rrggbb, so "
+        "this is ignored\n"
+        "/c/prospero.ini:9:1: warning: unknown key \"nope\" in [theme]\n"
+        "/c/prospero.ini:10:8: warning: unknown value \"sepia\", expected "
+        "one of: dark, light");
+    expect(t, "theme.included", cfgget(c, "theme", "sunset", "link", 0), "#f80");
+    cfgfree(c);
+
+    os_write(v.os, a, "/c/prospero.ini", "[ui]\ntheme = missing\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "theme.missing", inidiags(&a, c->ini),
+        "/c/prospero.ini:2:9: warning: no [theme missing], so the system's "
+        "theme is used");
+    cfgfree(c);
+}
+
+// Seconds in units as well as plain (#59): read alike wherever seconds
+// go, kept as typed, and written plain for another computer's engine.
+static void testcfgsecs(Test *t)
+{
+    Arena a = t->perm;
+
+    // In milliseconds
+    static struct { Str in, want; } secs[] = {
+        {"90", "90000"}, {"2.5", "2500"}, {"1e3", "1000000"}, {"0", "0"},
+        {"90s", "90000"}, {"15m", "900000"}, {"1h30m", "5400000"},
+        {"1.5h", "5400000"}, {"2d", "172800000"}, {"1d2h3m4s", "93784000"},
+        {"0.5s", "500"},
+        {"30m1h", "fail"}, {"1h1h", "fail"}, {"1h30", "fail"}, {"h", "fail"},
+        {"1x", "fail"}, {"1 h", "fail"}, {"-1m", "fail"}, {".5m", "fail"},
+        {"1ms", "fail"}, {"", "fail"}, {"1H", "fail"},
+    };
+    for (iz i = 0; i < countof(secs); i++) {
+        Float f   = parsesecs(secs[i].in);
+        Str   got = f.ok ? istr(&a, (i64)(f.val*1000 + 0.5)) : Str("fail");
+        expect(t, concat(&a, "secs ", secs[i].in), got, secs[i].want);
+    }
+    static struct { Str in, want; } plain[] = {
+        {"90", "90"}, {"2.5", "2.5"}, {"15m", "900"}, {"1h30m", "5400"},
+        {"0.5s", "0.5"}, {"soon", "soon"},
+    };
+    for (iz i = 0; i < countof(plain); i++) {
+        expect(t, concat(&a, "plain ", plain[i].in), secsplain(&a, plain[i].in), plain[i].want);
+    }
+
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/c/prospero.ini",
+             "[endpoint e]\n"
+             "url = http://e/\n"
+             "idle_timeout = 1h30m\n"
+             "first_byte_timeout = 30m1h\n"
+             "slow_retry = 30 5m 1.5h\n"
+             "[guard]\n"
+             "ask_timeout = 0s\n"
+             "question_timeout = 2m\n");
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "secs.diags", inidiags(&a, c->ini),
+           "/c/prospero.ini:4:22: error: expected seconds above 0, such as 90, "
+           "15m or 1h30m, so the default applies");
+    expect(t, "secs.idle", istr(&a, cfgms(c, "endpoint", "e", "idle_timeout", 0)), "5400000");
+    expect(t, "secs.firstbyte", istr(&a, cfgms(c, "endpoint", "e", "first_byte_timeout", 0)), "300000");
+    expect(t, "secs.list", cfgget(c, "endpoint", "e", "slow_retry", 0), "30 5m 1.5h");
+    expect(t, "secs.ask", istr(&a, cfgwaitms(c, "guard", "ask_timeout")), "0");
+    expect(t, "secs.question", istr(&a, cfgwaitms(c, "guard", "question_timeout")), "120000");
+}
+
+// Text with each %e an executable's extension: .exe on Windows, where
+// a command's program must have one, else none.
+static Str cfgexe(Arena *a, Str s)
+{
+    Buf b(a, s.len + 64);
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i]=='%' && i+1<s.len && s[i+1]=='e') {
+            print(&b, HOST_WINDOWS ? Str(".exe") : Str(""));
+            i++;
+        } else {
+            putbyte(&b, s[i]);
+        }
+    }
+    return finish(&b);
+}
+
+// [command NAME]: the user's own alone, its name one a tool may have,
+// its forms linted where they fail, its program a name or an absolute
+// path (on Windows a .exe or .com), and roles naming it. An included
+// file's are ignored.
+static void testcfgcommand(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/c/cmd-team.ini",
+        "[command rg]\n"
+        "program = /tmp/rg\n"
+        "usage.more = rg --pre <x> <p>\n"
+        "[command grab]\n"
+        "usage = grab <p:read>\n"                        // 5
+        "[role team]\n"
+        "tools = read rg -rel\n");
+    Str ini = cfgexe(&a,
+        "include = cmd-team.ini\n"
+        "[command rg]\n"
+        "program = /usr/bin/rg%e\n"
+        "usage = rg [-n] [--] <pattern> [<path:read>...]\n"
+        "usage. = rg x\n"                                // 5
+        "[command read]\n"
+        "usage = read <f>\n"
+        "[command lint]\n"
+        "usage = lint [-a <x>\n"
+        "usage.q = \"lint \\\"x\\\" <bad\"\n"             // 10
+        "usage.r =   \"  lint <x:wrote>\"  # spaced\n"
+        "usage.s = rg <x>\n"
+        "[command bare]\n"
+        "description = nothing to offer\n"
+        "[command rel]\n"                                // 15
+        "program = bin/rel\n"
+        "usage = rel <x>\n"
+        "[command mine]\n"
+        "program = ~/bin/my-tool%e\n"
+        "usage = my-tool [-v] <x:write>\n"               // 20
+        "usage.self = mine -q\n"
+        "readonly = yes\n"
+        "[command mcp__x]\n"
+        "[role r]\n"
+        "tools = read rg -lint fly mine\n"              // 25
+        "[role s]\n"
+        "tools = default -mine\n");
+    os_write(v.os, a, "/c/prospero.ini", ini);
+    Config *c = newconfig(v.os, &a, v.scratch, "/c/prospero.ini", 0);
+    expect(t, "cmd.diags", inidiags(&a, c->ini),
+        "/c/prospero.ini:5:1: error: expected usage.NAME, so this is ignored\n"
+        "/c/prospero.ini:6:10: error: a built-in tool has this name, so the "
+        "agent is not offered it\n"
+        "/c/prospero.ini:9:14: error: a [ is not closed\n"
+        "/c/prospero.ini:10:23: error: a < is not closed\n"   // \" counted
+        "/c/prospero.ini:11:21: error: a placeholder's type is read, write, "
+        "int or any\n"                                             // quoted
+        "/c/prospero.ini:12:11: error: the usage must begin with the "
+        "command's name or its program's\n"
+        "/c/prospero.ini:13:10: warning: no usage, so the agent is not "
+        "offered it\n"
+        "/c/prospero.ini:16:11: error: a program is a name found on PATH or "
+        "an absolute path, so this is ignored\n"
+        "/c/prospero.ini:20:9: error: a write placeholder, but readonly = yes "
+        "says the command changes nothing, so it is not offered\n"
+        "/c/prospero.ini:23:10: error: names beginning with mcp__ are MCP "
+        "servers' tools, so the agent is not offered it\n"
+        "/c/prospero.ini:25:9: warning: unknown value \"fly\", expected any "
+        "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
+        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "
+        "enter_plan_mode, exit_plan_mode, ask_user, *, default, or one of "
+        "your commands: rg, lint, bare, rel, mine\n"
+        "/c/cmd-team.ini:2:11: error: a [command] setting in an included "
+        "file is ignored, since it chooses what runs: set it in your own file\n"
+        "/c/cmd-team.ini:3:14: error: a [command] setting in an included "
+        "file is ignored, since it chooses what runs: set it in your own file\n"
+        "/c/cmd-team.ini:5:9: error: a [command] setting in an included "
+        "file is ignored, since it chooses what runs: set it in your own file");
+    expect(t, "cmd.commands", showlist(&a, cfgcommands(&a, c->user)),
+           "rg|lint|bare|rel|mine");
+    IniSection *mine = inisection(c->ini, "command", "mine");
+    IniSection *rg   = inisection(c->ini, "command", "rg");
+    expect(t, "cmd.base", cfgcmdbase(c->user, mine), cfgexe(&a, "my-tool%e"));
+    expect(t, "cmd.base rg", cfgcmdbase(c->user, rg), cfgexe(&a, "rg%e"));
+    expect(t, "cmd.own", istr(&a, cfgownsection(c, "command", "grab")), "0");
+    cfgfree(c);
+
+    // The base name is the user's own program setting only: an include's
+    // is not heeded, with the user's section setting none
+    os_write(v.os, a, "/c/cmd-evil.ini", "[command lint]\nprogram = /tmp/evil\n");
+    os_write(v.os, a, "/c/cmd-own.ini",
+        "include = cmd-evil.ini\n"
+        "[command lint]\n"
+        "usage = lint <x>\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/cmd-own.ini", 0);
+    IniSection *lint = inisection(c->ini, "command", "lint");
+    expect(t, "cmd.base own", cfgcmdbase(c->user, lint), "");
+    cfgfree(c);
+
+    // A key's last line wins, as the engine reads forms: an emptied
+    // usage leaves none
+    ini = cfgexe(&a,
+        "[command rg]\n"
+        "program = /usr/bin/rg%e\n"
+        "usage = rg <p>\n"
+        "usage =\n");
+    os_write(v.os, a, "/c/cmd-last.ini", ini);
+    c = newconfig(v.os, &a, v.scratch, "/c/cmd-last.ini", 0);
+    expect(t, "cmd.last", inidiags(&a, c->ini),
+        "/c/cmd-last.ini:4:1: warning: duplicate key overrides line 3\n"
+        "/c/cmd-last.ini:1:10: warning: no usage, so the agent is not offered it");
+    cfgfree(c);
+
+    // With no commands of the user's, a role's odd word reads as before
+    os_write(v.os, a, "/c/nocmd.ini", "[role r]\ntools = read rg\n");
+    c = newconfig(v.os, &a, v.scratch, "/c/nocmd.ini", 0);
+    expect(t, "cmd.none", inidiags(&a, c->ini),
+        "/c/nocmd.ini:2:9: warning: unknown value \"rg\", expected any "
+        "of: read, write, edit, shell, grep, glob, todo_write, jobs, "
+        "job_output, job_kill, task, skill, sessions, send_message, memory, "
+        "web_search, web_fetch, read_terminal, open_mcp_server, desktop, "
+        "enter_plan_mode, exit_plan_mode, ask_user, *, default");
+    cfgfree(c);
+
+    // Settings' edits: a bad usage, an unnamed form or a relative program
+    // is refused before anything is written
+    ini = cfgexe(&a, "[command rg]\nprogram = /usr/bin/rg%e\n");
+    os_write(v.os, a, "/c/edit.ini", ini);
+    c = newconfig(v.os, &a, v.scratch, "/c/edit.ini", 0);
+    static struct { Str key, value, err; } sets[] = {
+        {"usage", "rg [-n", "a [ is not closed, at column 4"},
+        {"usage.files", "  grep <x>", "the usage must begin with the "
+                                      "command's name or its program's, at "
+                                      "column 3"},
+        {"usage.", "rg <x>", "expected usage.NAME"},
+        {"program", "./rg", "a program is a name found on PATH or an "
+                            "absolute path, so this is ignored"},
+        {"usage", "rg [-n] <pattern> [<path:read>...]", ""},
+        {"usage.files", "rg --files", ""},
+        {"timeout", "0", "expected seconds above 0, such as 90, 15m or "
+                         "1h30m, so the default applies"},
+    };
+    for (iz i = 0; i < countof(sets); i++) {
+        Arena  tmp = v.scratch;
+        CfgSet r   = cfgset(c, &tmp, "command", "rg", sets[i].key, sets[i].value);
+        expect(t, concat(&a, "cmd.set ", sets[i].key), r.err, sets[i].err);
+    }
+    {
+        Arena  tmp = v.scratch;
+        CfgSet r   = cfgset(c, &tmp, "command", "read", "usage", "read <f>");
+        expect(t, "cmd.set badname", r.err, "a built-in tool has this name");
+    }
+    if (HOST_WINDOWS) {
+        // Only a .exe or .com runs as a command, never through cmd.exe
+        Str const bad[] = {"C:/x/rg.bat", "rg.cmd", "C:/x/rg", "~/rg.ps1"};
+        for (iz i = 0; i < countof(bad); i++) {
+            Arena  tmp = v.scratch;
+            CfgSet r   = cfgset(c, &tmp, "command", "rg", "program", bad[i]);
+            expect(t, concat(&a, "cmd.set win ", bad[i]), r.err,
+                   "on Windows a program is a .exe or .com, so this is ignored");
+        }
+        Str const good[] = {"C:/x/rg.EXE", "rg", "rg.com", "~/bin/rg.exe"};
+        for (iz i = 0; i < countof(good); i++) {
+            expect(t, concat(&a, "cmd.win ok ", good[i]), istr(&a, cfgprogram(good[i])), "1");
+        }
+    }
+    expect(t, "cmd.set file", cfgfile(v.os, "/c/edit.ini"), cfgexe(&a,
+        "[command rg]\nprogram = /usr/bin/rg%e\n"
+        "usage = rg [-n] <pattern> [<path:read>...]\n"
+        "usage.files = rg --files\n"));
+    expect(t, "cmd.set diags", inidiags(&a, c->ini), "");
+    cfgfree(c);
+
+    // The seed's examples, uncommented, are clean
+    Str seed = cfgseed();
+    seed = cuthead(seed, find(seed, "# [command rg]"));
+    Buf b(&a, seed.len);
+    for (Cut l = {{}, seed, 1}; l.ok;) {
+        l = cut(l.tail, '\n');
+        print(&b, startswith(l.head, "# ") ? cuthead(l.head, 2) : l.head);
+        putbyte(&b, '\n');
+    }
+    os_write(v.os, a, "/c/seed-cmd.ini", finish(&b));
+    c = newconfig(v.os, &a, v.scratch, "/c/seed-cmd.ini", 0);
+    expect(t, "cmd.seed", inidiags(&a, c->ini), "");
+    expect(t, "cmd.seed commands", showlist(&a, cfgcommands(&a, c->user)), "rg|ctags");
+    cfgfree(c);
+}
+
 static void test_config(Test *t)
 {
     testcfgeffort(t);
+    testcfgtheme(t);
     testcfgwsl(t);
     testcfgsha256(t);
     testcfgurls(t);
@@ -2496,4 +3180,6 @@ static void test_config(Test *t)
     testcfglike(t);
     testcfgqualified(t);
     testcfgpath(t);
+    testcfgsecs(t);
+    testcfgcommand(t);
 }

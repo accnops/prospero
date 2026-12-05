@@ -15,22 +15,34 @@ command in the background at once. It reads a job's output while it
 runs, and is told when it ends.
 
 You need not wait for the timeout: Run in background, on the running
-command's row, or Ctrl+B, moves it to the background as a job now,
+command's row, or <kbd>Ctrl+B</kbd>, moves it to the background as a job now,
 and the agent goes on, so that you can talk to it while the command
 runs. The agent is told that you moved it, and is told when it ends,
 as for any job. Only you can do this; the agent cannot. With 16 jobs
 running already in the session, it is refused. Or Stop, right of it,
 kills the command, and the agent goes on with its output so far.
 
-The Jobs pane lists the session's jobs, with their state, run time and
-output size. Kill stops a job and what it started, and the agent is
-told.
+Your own commands (`[command NAME]`) run as shell commands do, with
+Run in background and Stop on their rows. Each has its own `timeout`
+(two minutes by default), at which it becomes a job where the session
+has the job tools, and is killed where it has not.
+
+The Jobs pane lists the session's jobs, newest first. Each is named
+by the agent's description of its command, if it gave one, with the
+command under it; else the command is its name. Hover for all of the
+command and the job's number, which the agent knows it by ("how is job
+3 doing?"). Right of it are its output size and run time, and Kill while
+it runs (else how it ended). Kill stops a job and what it started, and the
+agent is told.
 
 - `[tools] job_timeout`: seconds a job may run, unless the agent asks
   for another limit (1800 by default, at most `job_timeout_max`, 7200).
-- `[tools] auto_resume`: when a job ends while the session is idle,
-  the session starts a turn by itself to report it, at most this many
-  times an hour (5 by default; 0 for never).
+- `[tools] auto_resume`: when a job ends while the session is idle
+  (or a terminal command the agent waits for, see [The agent and your
+  terminals](help:sessions#the-agent-and-your-terminals)), the session
+  starts a turn by itself to report it, at most this many
+  times an hour (30 by default; 0 for never, -1 for no limit). Past
+  that, the job's end waits for your next message, and a note says so.
 
 While it may resume, the agent is told so, and that it may end its turn
 to wait for a job rather than check on it. One that reads a running
@@ -54,14 +66,37 @@ once. Each runs in a role:
 A role's `tools` are read left to right: `*` is every tool, `default`
 those a role has when it names none (every tool but desktop), and
 `-NAME` takes one away. So `tools = default desktop` adds the desktop
-tool, and `tools = * -shell` gives every tool but the shell. The New
+tool, and `tools = * -shell` gives every tool but the shell. A list
+that begins with `+NAME` or `-NAME` changes what the role has without
+one: `[role explore]` with `tools = +rg` keeps explore's tools and
+adds the rg command. The New
 session dialog's Role starts a session in a role, too.
+
+Plan mode's tools and `ask_user` come only by name, never with `*`
+or `default`. With `exit_plan_mode`, a session in the role may use
+Plan mode, from the New session dialog's Plan mode box as from
+`/plan`. With `enter_plan_mode` as well, its agent may ask to plan
+first. With `ask_user`, it may ask you questions, in a session you
+started in the role. So
+`tools = default exit_plan_mode enter_plan_mode ask_user`. A subagent
+never plans or asks you questions on its own, whatever its role says.
 
 A role's `prompt` is added to the system prompt. A longer one can go
 in a file, `prompt_file = roles/writer.md`, relative to the
 configuration file that sets it (or absolute, or under `~`), added
 after `prompt`. It is read as each session starts, so an edit counts
 from the next session on. An include by URL cannot set it.
+
+A role may always load skills: `skills = code-review checklist` puts
+each one's instructions in the system prompt after the role's
+prompt, so the agent has them from the start rather than calling the
+skill tool, and other roles can share the same skill. They add to
+`[skills] load`, which every session loads, and `-NAME` takes one of
+those away, as in `skills = -notes code-review`. A subagent loads its
+own role's skills, never its parent's. A skill hidden from the agent
+loads too; one disabled under `[skills]` does not, nor one from
+another computer. A name with no skill is left out, and the session
+says so when it starts.
 
 A subagent shows under its parent in the sidebar, folded away by its
 arrow. A subagent cannot be resumed, so once three or more under one
@@ -73,10 +108,15 @@ the subagent's own transcript goes back to its parent. That bar also
 shows the subagent's model. A subagent has its parent's mode and
 allowed directories, and cancelling the parent cancels it.
 
+After a subagent's report, the parent is told what the task took: how
+long it worked, the most of its context window it used, how often it
+compacted, and how many requests it made. A parent that hands out a
+large job in pieces can size the next piece by it.
+
 ### Subagents in the background
 
 The parent waits for its subagents to report. Run in background, on a
-task row at work, moves that subagent to the background, and Ctrl+B
+task row at work, moves that subagent to the background, and <kbd>Ctrl+B</kbd>
 every subagent the turn waits for: the parent's call ends at once,
 saying so, and the parent goes on while the subagent works. When the
 subagent is done, its report (or how it failed, or that it was
@@ -89,6 +129,45 @@ Cancelling the parent leaves a subagent in the background at work, as
 it does jobs: stop it from its own session. Quitting or restarting
 Prospero stops it as it stops any turn, and then its parent is not
 told.
+
+### Subagents in worktrees
+
+Subagents share their parent's files, so two of them must not change
+the same ones. The agent may instead start a subagent in a
+[worktree](help:sessions#worktree-sessions) of its own, which is made
+for it: a new worktree in `.prospero/worktrees`, on a branch of its
+own (`prospero/NAME`, named after its task) cut from its parent's
+HEAD. Several such subagents may change the same files, each on its
+branch, and the parent reviews and merges their work, as you would
+worktree sessions'.
+
+- **Its work**: the subagent is told to commit on its branch before it
+  reports, and its parent's uncommitted changes do not go with it.
+  After its report, the parent is told what git found there: the
+  worktree, the branch, its commits, and any files left uncommitted.
+- **Merging**: the parent merges the branch into its own from its own
+  checkout (`git merge`). Its file tools ask before they change the
+  subagent's worktree; it may build and test there with the shell, or
+  send the subagent a message to have it change or rebase its branch.
+- **Removal**: a subagent that committed nothing has its worktree and
+  branch removed once it reports. Otherwise they stay until a turn of
+  the parent's in which the branch got merged, and go when that turn
+  ends. Only a merge counts, not a squash or a cherry-pick: such a
+  branch stays until its session is archived or moved to the Trash,
+  which removes a clean worktree as for any worktree session, and
+  keeps a branch not merged. A worktree with uncommitted changes is
+  kept.
+- **Working again**: a message to a subagent whose worktree was removed
+  makes it again, from its branch, for that turn. Opening it only to
+  read does not.
+- **Grants**: the parent's grants and denies in its checkout hold in
+  the subagent's worktree, at the same places.
+
+It needs a git repository with a commit. A session in a folder that
+is not in a repository yet may make one first, as a new project's may,
+and then start such subagents. It is not offered in plan mode, in a
+session of no folder, or on another host. The subagent's terminal tabs
+are its own, in its worktree.
 
 ### Subagents on other hosts
 

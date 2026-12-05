@@ -141,7 +141,7 @@ static void testlogcopy(Test *t)
         "{\"sid\":\"B\",\"seq\":7,\"ts\":9,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"done\"}\n"
         "{\"sid\":\"B\",\"seq\":8,\"ts\":9,\"ev\":\"job.end\",\"job\":1}\n"
         "{\"sid\":\"B\",\"seq\":9,\"ts\":100,\"ev\":\"title\",\"text\":\"First (fork)\","
-        "\"by\":\"auto\"}\n";
+        "\"by\":\"auto\",\"copy_of\":\"A\"}\n";
     expect(t, "logcopy", c.log, want);
     expect(t, "logcopy title", c.title, "First (fork)");
     expect(t, "logcopy files", joinlines(&a, c.files), "out/c1.logout/c2.logsnap/3.snap/3");
@@ -171,7 +171,7 @@ static void testlogcopy(Test *t)
                "{\"sid\":\"B\",\"seq\":4,\"ts\":100,\"ev\":\"mode\",\"mode\":\"default\","
                "\"by\":\"fork\",\"path\":\"/s/sessions/B/plan.md\"}\n"
                "{\"sid\":\"B\",\"seq\":5,\"ts\":100,\"ev\":\"title\",\"text\":\"Untitled (fork)\","
-               "\"by\":\"auto\"}\n");
+               "\"by\":\"auto\",\"copy_of\":\"A\"}\n");
         ml.len = 2;
         c = logcopy(&a, scratch, ml, "A", "B", posix, posixnew, -1, 100, 0);
         expect(t, "logcopy plan", logseqs(&a, c.log), "1 2 3");
@@ -239,7 +239,7 @@ static void testlogwt(Test *t)
         "{\"sid\":\"B\",\"seq\":7,\"ts\":6,\"ev\":\"user\",\"text\":\"edit /r/sub/a.c\"}\n"
         "{\"sid\":\"B\",\"seq\":8,\"ts\":100,\"ev\":\"notice\",\"kind\":\"worktree\","
         "\"text\":\"Here.\"}\n"
-        "{\"sid\":\"B\",\"seq\":9,\"ts\":100,\"ev\":\"title\",\"text\":\"\",\"by\":\"auto\"}\n");
+        "{\"sid\":\"B\",\"seq\":9,\"ts\":100,\"ev\":\"title\",\"text\":\"\",\"by\":\"auto\",\"copy_of\":\"A\"}\n");
 
     expect(t, "remap win", copyremap(&a, "c:\\R\\Sub\\a.c", "C:/r", "C:/r/.p/w", 1),
            "C:\\r\\.p\\w\\Sub\\a.c");
@@ -247,6 +247,193 @@ static void testlogwt(Test *t)
            "C:/r/.p/w/x");
     expect(t, "remap posix case", copyremap(&a, "/R/x", "/r", "/w", 0), "");
     expect(t, "remap self", copyremap(&a, "/r", "/r", "/w", 0), "/w");
+}
+
+// The lines of a log whose seqs are lo through hi.
+static Str seqlines(Arena *a, Str log, i64 lo, i64 hi)
+{
+    Buf b(a, 1024);
+    for (Str rest = log; rest.len;) {
+        Cut   c   = cut(rest, '\n');
+        EvRec rec = evparse(a, c.head);
+        rest = c.tail;
+        if (rec.seq>=lo && rec.seq<=hi) {
+            print(&b, c.head);
+            putbyte(&b, '\n');
+        }
+    }
+    return finish(&b);
+}
+
+// A replayed session's carry (shcarryrec), for comparison.
+static Str carryshow(Arena *a, Session *s)
+{
+    Buf b(a, 256);
+    print(&b, "cwd=");
+    print(&b, s->shcwd);
+    print(&b, " pwd=");
+    print(&b, s->shpwd);
+    print(&b, " env=");
+    print(&b, s->shenv);
+    return finish(&b);
+}
+
+// bash (builtin)'s carry in tool results (shell_cwd, shell_pwd,
+// shell_env) through each kind of copy (copycarry): a plain fork keeps
+// the directory and exports but not the logical directory, which names
+// the original's folder by its links; a side chat in a worktree has the
+// directory remapped into the worktree when below the original's
+// checkout (on Windows in either case and separator), kept when empty
+// or outside, and no exports, which often name the old checkout; a fork
+// into another folder keeps none; an import drops all three; and a
+// result without them is copied as it was, untouched. Then the replay
+// of such results (shcarryrec): a missing key leaves the carry, ""
+// clears it, and exports only from a state file in this session's out/.
+static void testlogcarry(Test *t)
+{
+    Arena a       = t->perm;
+    Arena scratch = t->perm;
+    scratch.beg  += (scratch.end - scratch.beg)/2;
+    Str src[] = {
+        "{\"sid\":\"A\",\"seq\":1,\"ts\":5,\"ev\":\"session\",\"proto\":0,\"cwd\":\"/r\"}\n",
+        "{\"sid\":\"A\",\"seq\":2,\"ts\":6,\"ev\":\"user\",\"text\":\"one\"}\n",
+        "{\"sid\":\"A\",\"seq\":3,\"ts\":6,\"ev\":\"turn\",\"n\":1}\n",
+        "{\"sid\":\"A\",\"seq\":4,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\",\"text\":\"t\","
+        "\"shell_cwd\":\"/r/sub\",\"shell_pwd\":\"/l/sub\",\"shell_env\":\"out/c1.state\"}\n",
+        "{\"sid\":\"A\",\"seq\":5,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c2\",\"text\":\"t\","
+        "\"shell_cwd\":\"\",\"shell_pwd\":\"\"}\n",
+        "{\"sid\":\"A\",\"seq\":6,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c3\",\"text\":\"t\","
+        "\"shell_cwd\":\"/tmp/x\",\"shell_env\":\"out/c3.state\"}\n",
+        "{\"sid\":\"A\",\"seq\":7,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c4\",\"text\":\"t\","
+        "\"shell_cwd\":\"/rx/y\"}\n",
+        "{\"sid\":\"A\",\"seq\":8,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c5\", \"text\": \"plain\"}\n",
+        "{\"sid\":\"A\",\"seq\":9,\"ts\":8,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"done\"}\n",
+    };
+    Slice<Str> lines = {src, countof(src), countof(src)};
+    // Spaced as no rewrite would leave it
+    Str plain = "{\"sid\":\"B\",\"seq\":8,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c5\", "
+                "\"text\": \"plain\"}\n";
+
+    // A plain fork
+    LogCopy c = logcopy(&a, scratch, lines, "A", "B", {}, {}, -1, 100, 0);
+    expect(t, "logcarry fork", seqlines(&a, c.log, 4, 8), concat(&a,
+        "{\"sid\":\"B\",\"seq\":4,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\",\"text\":\"t\","
+        "\"shell_cwd\":\"/r/sub\",\"shell_env\":\"out/c1.state\"}\n"
+        "{\"sid\":\"B\",\"seq\":5,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c2\",\"text\":\"t\","
+        "\"shell_cwd\":\"\"}\n"
+        "{\"sid\":\"B\",\"seq\":6,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c3\",\"text\":\"t\","
+        "\"shell_cwd\":\"/tmp/x\",\"shell_env\":\"out/c3.state\"}\n"
+        "{\"sid\":\"B\",\"seq\":7,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c4\",\"text\":\"t\","
+        "\"shell_cwd\":\"/rx/y\"}\n", plain));
+    expect(t, "logcarry fork files", joinlines(&a, c.files), "out/c1.stateout/c3.state");
+
+    // A side chat in a worktree
+    CopyWt wt = {};
+    wt.cwd    = "/r/.prospero/worktrees/w";
+    wt.record = "{\"name\":\"w\",\"src\":\"/r\"}";
+    wt.src    = "/r";
+    wt.path   = "/r/.prospero/worktrees/w";
+    wt.notice = "Here.";
+    c = logcopy(&a, scratch, lines, "A", "B", {}, {}, -1, 100, 0, COPY_SIDE, &wt);
+    Str side = seqlines(&a, c.log, 4, 8);
+    expect(t, "logcarry worktree", side, concat(&a,
+        "{\"sid\":\"B\",\"seq\":4,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\",\"text\":\"t\","
+        "\"shell_cwd\":\"/r/.prospero/worktrees/w/sub\"}\n"
+        "{\"sid\":\"B\",\"seq\":5,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c2\",\"text\":\"t\","
+        "\"shell_cwd\":\"\"}\n"
+        "{\"sid\":\"B\",\"seq\":6,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c3\",\"text\":\"t\","
+        "\"shell_cwd\":\"/tmp/x\"}\n"
+        "{\"sid\":\"B\",\"seq\":7,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c4\",\"text\":\"t\","
+        "\"shell_cwd\":\"/rx/y\"}\n", plain));
+    expect(t, "logcarry worktree files", istr(&a, joinlines(&a, c.files).len), "0");
+
+    // The same on Windows, the directory in another case and separator
+    {
+        Str winsrc[] = {
+            "{\"sid\":\"A\",\"seq\":1,\"ts\":5,\"ev\":\"session\",\"proto\":0,"
+            "\"cwd\":\"C:\\\\r\"}\n",
+            "{\"sid\":\"A\",\"seq\":2,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\","
+            "\"shell_cwd\":\"c:\\\\R\\\\sub\",\"shell_env\":\"out/c1.state\"}\n",
+        };
+        CopyWt ww = {};
+        ww.cwd    = "C:\\r\\.prospero\\worktrees\\w";
+        ww.record = "{\"name\":\"w\",\"src\":\"C:\\\\r\"}";
+        ww.src    = "C:/r";
+        ww.path   = "C:\\r\\.prospero\\worktrees\\w";
+        c = logcopy(&a, scratch, {winsrc, 2, 2}, "A", "B", {}, {}, -1, 100, 1, COPY_SIDE, &ww);
+        expect(t, "logcarry worktree windows", seqlines(&a, c.log, 2, 2),
+            "{\"sid\":\"B\",\"seq\":2,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\","
+            "\"shell_cwd\":\"C:\\\\r\\\\.prospero\\\\worktrees\\\\w\\\\sub\"}\n");
+    }
+
+    // A fork into another folder
+    CopyWt mv = {};
+    mv.cwd    = "/n";
+    mv.src    = "/r";
+    c = logcopy(&a, scratch, lines, "A", "B", {}, {}, -1, 100, 0, COPY_MOVE, &mv);
+    expect(t, "logcarry move", seqlines(&a, c.log, 4, 8), concat(&a,
+        "{\"sid\":\"B\",\"seq\":4,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\",\"text\":\"t\"}\n"
+        "{\"sid\":\"B\",\"seq\":5,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c2\",\"text\":\"t\"}\n"
+        "{\"sid\":\"B\",\"seq\":6,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c3\",\"text\":\"t\"}\n"
+        "{\"sid\":\"B\",\"seq\":7,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c4\",\"text\":\"t\"}\n",
+        plain));
+    expect(t, "logcarry move files", istr(&a, joinlines(&a, c.files).len), "0");
+
+    // An import
+    Buf data(&a, 2048);
+    for (iz i = 0; i < countof(src); i++) {
+        print(&data, src[i]);
+    }
+    LogImport r = logimport(&a, scratch, finish(&data), "N", "/here", "mm", "http://e/",
+                            {}, 100);
+    expect(t, "logcarry import err", r.err, "");
+    expect(t, "logcarry import", seqlines(&a, r.log, 4, 8),
+        "{\"sid\":\"N\",\"seq\":4,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c1\",\"text\":\"t\"}\n"
+        "{\"sid\":\"N\",\"seq\":5,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c2\",\"text\":\"t\"}\n"
+        "{\"sid\":\"N\",\"seq\":6,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c3\",\"text\":\"t\"}\n"
+        "{\"sid\":\"N\",\"seq\":7,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c4\",\"text\":\"t\"}\n"
+        "{\"sid\":\"N\",\"seq\":8,\"ts\":7,\"ev\":\"tool.end\",\"call\":\"c5\", "
+        "\"text\": \"plain\"}\n");
+
+    // Replayed in order: each result's carry, or the last where it has
+    // none (a missing or non-string shell_cwd); exports refused unless
+    // out/NAME.state, NAME with no separator or ".."
+    Session *s = alloc<Session>(&a);
+    s->perm = carve(&a, 1<<16);
+    struct {
+        Str rec;
+        Str want;
+    } replays[] = {
+        {"{\"shell_cwd\":\"/r/sub\",\"shell_pwd\":\"/l/sub\",\"shell_env\":\"out/c1.state\"}",
+         "cwd=/r/sub pwd=/l/sub env=out/c1.state"},
+        {"{\"text\":\"t\"}", "cwd=/r/sub pwd=/l/sub env=out/c1.state"},
+        {"{\"shell_cwd\":7,\"shell_env\":\"out/c2.state\"}",
+         "cwd=/r/sub pwd=/l/sub env=out/c1.state"},
+        {"{\"shell_cwd\":\"\"}", "cwd= pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"out/c3.state\"}", "cwd=/a pwd= env=out/c3.state"},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"out/../c3.state\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"out/..state\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"out/d/c3.state\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"out/d\\\\c3.state\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"/etc/c3.state\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"snap/c3.state\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":\"out/c3.log\"}", "cwd=/a pwd= env="},
+        {"{\"shell_cwd\":\"/a\",\"shell_env\":7}", "cwd=/a pwd= env="},
+    };
+    for (iz i = 0; i < countof(replays); i++) {
+        Arena tmp = scratch;
+        shcarryrec(s, evparse(&tmp, replays[i].rec).root);
+        expect(t, concat(&a, "logcarry replay ", istr(&a, i)), carryshow(&a, s),
+               replays[i].want);
+    }
+
+    // The worktree's copy replays to the worktree's directory, no exports
+    {
+        Arena tmp = scratch;
+        shcarryrec(s, evparse(&tmp, cut(side, '\n').head).root);
+        expect(t, "logcarry replay worktree", carryshow(&a, s),
+               "cwd=/r/.prospero/worktrees/w/sub pwd= env=");
+    }
 }
 
 // A side chat's copy (COPY_SIDE), cut into a turn at work: a result for
@@ -310,7 +497,7 @@ static void testlogside(Test *t)
         "where the main agent may still be working. Do not change files unless the "
         "user asks you to.\"}\n"
         "{\"sid\":\"B\",\"seq\":21,\"ts\":100,\"ev\":\"title\",\"text\":\"Work (side chat)\","
-        "\"by\":\"auto\"}\n");
+        "\"by\":\"auto\",\"copy_of\":\"A\"}\n");
 
     // Opened as it is: nothing left to close
     Os *os = newos(&a, 1<<20);
@@ -327,7 +514,7 @@ static void testlogside(Test *t)
         "\"status\":\"forked\",\"text\":\"still running in the original session when this "
         "fork was made\",\"notice\":0}\n"
         "{\"sid\":\"B\",\"seq\":10,\"ts\":100,\"ev\":\"title\",\"text\":\"Work (fork)\","
-        "\"by\":\"auto\"}\n");
+        "\"by\":\"auto\",\"copy_of\":\"A\"}\n");
     // Imported, the job is left for logopen
     c = logcopy(&a, scratch, lines, "A", "B", {}, {}, -1, 100, 0, COPY_IMPORT);
     expect(t, "logimport job", istr(&a, find(c.log, "forked")), "-1");
@@ -390,7 +577,7 @@ static void testlogimport(Test *t)
         "\"from_title\":\"U\",\"hop\":1,\"text\":\"hi\"}\n"
         "{\"sid\":\"N\",\"seq\":19,\"ts\":9,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"done\"}\n"
         "{\"sid\":\"N\",\"seq\":20,\"ts\":100,\"ev\":\"title\",\"text\":\"First (imported)\","
-        "\"by\":\"auto\"}\n";
+        "\"by\":\"auto\",\"copy_of\":\"A\"}\n";
     expect(t, "logimport", r.log, want);
     expect(t, "logimport memory", istr(&a, importkeeps(EV_MEMORY)), "0");
     expect(t, "logimport err", r.err, "");
@@ -639,9 +826,10 @@ static void test_events(Test *t)
                "session title user turn attempt assistant tool.start "
                "tool.end ask answer retry nudge turn.end note compact job.start "
                "job.end todo snap rewind instructions notice prefix model grant mode "
-               "task.host task.report memory shell ask.deadline cut uncut ");
+               "task.host task.report memory shell ask.deadline cut uncut pause revoke deny effort "
+               "usage tools ");
         expect(t, "synced events", finish(&sync),
-               "tool.start ask answer turn.end rewind task.report cut uncut ");
+               "tool.start ask answer turn.end rewind task.report cut uncut pause revoke deny ");
         expect(t, "unknown event", istr(a, evfind("tool")), istr(a, EV_NONE));
         expect(t, "empty event", istr(a, evfind("")), istr(a, EV_NONE));
         for (i32 cmd = 1; cmd < CMD_COUNT; cmd++) {
@@ -670,7 +858,9 @@ static void test_events(Test *t)
                "\"git\",\"trash\",\"trash.empty\",\"relay.offer\",\"relay.data\","
                "\"relay.more\",\"relay.peer\",\"relay.call\",\"offer\",\"ask.touch\",\"ask.hold\",\"shell.env\",\"call.stop\","
                "\"cut\",\"uncut\",\"approve\",\"endpoint.auth\",\"endpoint.logout\","
-               "\"term.open\",\"term.input\",\"term.resize\",\"term.ack\",\"term.close\"],"
+               "\"term.open\",\"term.input\",\"term.resize\",\"term.ack\",\"term.close\","
+               "\"fs.read\",\"fs.stat\",\"pause\",\"continue\",\"skill.fetch\","
+               "\"grants\",\"grant\",\"effort\"],"
                "\"caps\":[\"close.forget\",\"config.refresh\",\"file.base64\",\"desktop\","
                "\"subagents\",\"rename\",\"title.by\",\"archive\",\"group\",\"draft\","
                "\"compact\",\"model\",\"gauge\",\"answer.always\",\"scratch\","
@@ -679,7 +869,8 @@ static void test_events(Test *t)
                "\"git\",\"answer.trust\",\"web\",\"question\",\"files\",\"worktree\",\"worktree.side\","
                "\"trash\",\"relay\",\"question.deadline\",\"ask.deadline\",\"ask.hold\",\"shell.env\",\"call.stop\","
                "\"cut\",\"approve\",\"files.path\",\"sessions.mention\",\"fork.cwd\",\"endpoint.auth\",\"endpoint.copilot\","
-               "\"term\",\"term.host\",\"pdf\"]}");
+               "\"term\",\"term.host\",\"pdf\",\"fs\",\"pause\",\"skill.fetch\",\"term.edit\",\"term.run\",\"term.marks\","
+               "\"grants\",\"effort\",\"plan.clear\",\"command\",\"new.group\"]}");
         b.len = 0;
         w = {&b};
         putobject(&w);
@@ -749,6 +940,8 @@ static void test_events(Test *t)
             {EV_TURNEND,   "done",        1},
             {EV_TURNEND,   "cancel",      1},
             {EV_TURNEND,   "interrupted", 0},
+            {EV_TURNEND,   "paused",      0},
+            {EV_PAUSE,     {},            0},
             {EV_SESSION,   {},            0},
             {EV_TITLE,     {},            0},
             {EV_ASSISTANT, {},            0},
@@ -1131,6 +1324,34 @@ static void test_events(Test *t)
         logclose(&log);
     }
 
+    // A turn left paused: closed as paused, which a pause ended does not
+    {
+        Os  *os   = newos(a, 1<<20);
+        Str  path = "s16.jsonl";
+        Str  good =
+            "{\"sid\":\"s16\",\"seq\":1,\"ts\":0,\"ev\":\"turn\",\"n\":1}\n"
+            "{\"sid\":\"s16\",\"seq\":2,\"ts\":0,\"ev\":\"pause\",\"on\":1}\n";
+        Str  end  =
+            "{\"sid\":\"s16\",\"seq\":3,\"ts\":0,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"paused\"}\n";
+        os_write(os, scratch, path, good);
+        EventLog log = logopen(os, a, scratch, path, "s16", 1<<20);
+        expect(t, "paused", logshow(a, &log), "ok=1 seq=3 turn=1 torn=0 bad=0 synth=1");
+        expect(t, "paused file", vcontents(os, a, path), concat(a, good, end));
+        logclose(&log);
+
+        Str  path2 = "s17.jsonl";
+        Str  good2 =
+            "{\"sid\":\"s17\",\"seq\":1,\"ts\":0,\"ev\":\"turn\",\"n\":1}\n"
+            "{\"sid\":\"s17\",\"seq\":2,\"ts\":0,\"ev\":\"pause\",\"on\":1}\n"
+            "{\"sid\":\"s17\",\"seq\":3,\"ts\":0,\"ev\":\"pause\",\"on\":0}\n";
+        Str  end2 =
+            "{\"sid\":\"s17\",\"seq\":4,\"ts\":0,\"ev\":\"turn.end\",\"turn\":1,\"why\":\"interrupted\"}\n";
+        os_write(os, scratch, path2, good2);
+        log = logopen(os, a, scratch, path2, "s17", 1<<20);
+        expect(t, "resumed", vcontents(os, a, path2), concat(a, good2, end2));
+        logclose(&log);
+    }
+
     // Faults (main_test.cpp failure hooks): truncation refused, as for
     // an append-only file, ends the torn tail to be judged as a line
     {
@@ -1258,7 +1479,8 @@ static void test_events(Test *t)
                "tool.start=1 tool.end=0 ask=1 answer=1 retry=0 nudge=0 "
                "turn.end=1 note=0 compact=0 job.start=0 job.end=0 todo=0 snap=0 "
                "rewind=1 instructions=0 notice=0 prefix=0 model=0 grant=0 mode=0 "
-               "task.host=0 task.report=1 memory=0 shell=0 ask.deadline=0 cut=1 uncut=1 ");
+               "task.host=0 task.report=1 memory=0 shell=0 ask.deadline=0 cut=1 uncut=1 pause=1 "
+               "revoke=1 deny=1 effort=0 usage=0 tools=0 ");
         logclose(&log);
 
         Str start = "{\"sid\":\"s13\",\"seq\":1,\"ts\":0,\"ev\":\"tool.start\",\"call\":\"a\"}\n";
@@ -1304,6 +1526,7 @@ static void test_events(Test *t)
     testlogcopy(t);
     testlogside(t);
     testlogwt(t);
+    testlogcarry(t);
     testlogimport(t);
     testlogcuts(t);
     testolder(t);

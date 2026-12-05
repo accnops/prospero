@@ -10,12 +10,18 @@
 // a re-parse, and be copied as text or as markdown. Text md4c makes up
 // (break newlines, indentation, U+FFFD) is synthetic: len 0, at the
 // nearest source offset. md4c's dialect is GitHub's, with raw HTML off
-// so that text like Vec<T> or <thinking> stays visible.
+// so that text like Vec<T> or <thinking> stays visible. The one tag
+// read is <kbd>, a key or a shortcut, as <kbd>Ctrl+,</kbd>: its text
+// is drawn as a key cap (STYLE_KBD), the tags themselves hidden. Not in
+// what the user typed, which is shown as written.
 //
 // Code blocks go through the highlighter, which splits their pieces at
 // token boundaries. Concatenated, a code block's piece texts are its
 // code exactly, tabs and trailing spaces included, which is what makes
 // copied code byte-exact.
+//
+// A source file's text is no markdown: parsesource makes a DOC_LINE
+// block of each line, highlighted from tokens over the whole file.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -27,6 +33,7 @@ enum : i32 {
     DOC_HR,
     DOC_CELL,   // a table cell
     DOC_PLAIN,  // a line of plain text, not markdown
+    DOC_LINE,   // a line of a source file, highlighted (parsesource)
 };
 
 enum : i32 {
@@ -37,6 +44,7 @@ enum : i32 {
     STYLE_LINK   = 1<<4,
     STYLE_HEADER = 1<<5,   // table header cell
     STYLE_DIM    = 1<<6,   // de-emphasized: reasoning, notes
+    STYLE_KBD    = 1<<7,   // a key or shortcut, drawn as a key cap
     STYLE_HSHIFT = 8,      // heading level 1-6 in bits 8-10
     STYLE_HMASK  = 7<<STYLE_HSHIFT,
 };
@@ -45,11 +53,15 @@ enum : u8 {
     PIECE_SYNTH = 1<<0,  // display text with no source bytes
     PIECE_HARD  = 1<<1,  // a hard line break
     PIECE_SOFT  = 1<<2,  // a soft line break: a space when wrapped
+    PIECE_CAND  = 1<<3,  // an inline-code span that may name a file
+    PIECE_KBD0  = 1<<4,  // the first piece of a <kbd> span
+    PIECE_KBD1  = 1<<5,  // and its last
 };
 
 enum : i32 {
     DOC_MAXDEPTH = 32,        // list and quote nesting tracked
     DOC_MAXSIZE  = 1 << 20,   // larger messages are shown as plain text
+    DOC_HLMAX    = 2 << 20,   // source text past this is not highlighted
 };
 
 struct Piece {
@@ -78,7 +90,17 @@ struct DocBlock {
     Str lang;         // code: the fence's info word
     i32 table;        // cells: table index in the document
     i32 row, col;     // cells: position, header row 0
+    u8  keyed;        // cells: a frontmatter's, keys in column 0, no header row
     u64 hash;         // everything layout depends on: the cache key
+};
+
+// An inline-code span outside any link that may name a file (codepath):
+// not a link, and kept out of Doc.links, until its file is found
+// (ui.cpp's codelinks). Its one piece is flagged PIECE_CAND.
+struct DocCand {
+    i32 off;   // its text's source range
+    i32 len;
+    Str text;  // the span's text, a reference as fileref takes it
 };
 
 struct Doc {
@@ -87,6 +109,7 @@ struct Doc {
     Slice<Piece> pieces;
     Slice<Str>   links;
     Slice<i32>   images;  // the links that are images' sources
+    Slice<DocCand> cands; // in source order
     i32          ntables;
     b32          plain;  // parsed as plain text
 };
@@ -116,10 +139,14 @@ struct DocParse {
     u8       task;     // the pending item's task state
     i32      bold, italic, code, strike;  // span nesting counts
     i32      link;     // innermost open link, -1 if none
+    i32      cand;     // an open code span's first piece, -1 if in a link
     i32      table, row, col;
     u8       align;
     b32      header;
     b32      hardbreaks;  // a soft line break is a hard one, as typed
+    b32      kbdtags;  // <kbd> spans are read (not in what was typed)
+    b32      kbd;      // in a <kbd> span
+    b32      kbd0;     // its first piece is still to come
 };
 
 static i32 clampdepth(i32 d)
@@ -136,6 +163,7 @@ static i32 curstyle(DocParse *p)
     s |= p->strike ? STYLE_STRIKE : 0;
     s |= p->link>=0 ? STYLE_LINK  : 0;
     s |= p->header ? STYLE_HEADER : 0;
+    s |= p->kbd    ? STYLE_KBD    : 0;
     return s;
 }
 
@@ -294,10 +322,59 @@ static b32 rawindent(DocParse *p, i32 off, i32 cols, Piece *pc)
     return 0;
 }
 
+// The length of the tag, <kbd> (open) or </kbd>, that s starts with, in
+// any case, or 0 if none.
+static i32 kbdtag(Str s, b32 open)
+{
+    Str tag = open ? Str("<kbd>") : Str("</kbd>");
+    return s.len>=tag.len && equalfold(takehead(s, tag.len), tag) ? (i32)tag.len : 0;
+}
+
 static int mdtext(MD_TEXTTYPE type, MD_CHAR const *text, MD_SIZE size, void *ud)
 {
     DocParse *p = (DocParse *)ud;
     u8       *s = (u8 *)text;
+
+    // A <kbd> tag in plain text (with raw HTML off, md4c passes it on as
+    // text): the text around it goes on as before, and the tag only
+    // switches the style. A </kbd> with none open is text.
+    // A loop over the tags, not a call per tag: md4c passes a whole line
+    // at once, and a line of many tags would recurse as deep. The text
+    // before a tag holds none, so its call goes one level only.
+    for (b32 again = type==MD_TEXT_NORMAL && p->kbdtags && insource(p, s); again;) {
+        again = 0;
+        for (iz i = 0; i < (iz)size; i++) {
+            if (s[i] != '<') {
+                continue;
+            }
+            Str rest  = {s+i, (iz)size-i};
+            i32 open  = kbdtag(rest, 1);
+            i32 close = p->kbd ? kbdtag(rest, 0) : 0;
+            if (!open && !close) {
+                continue;
+            }
+            if (i) {
+                mdtext(type, text, (MD_SIZE)i, ud);
+            }
+            Doc *d = p->doc;
+            if (close && !p->kbd0 && d->pieces.len) {
+                d->pieces[d->pieces.len-1].flags |= PIECE_KBD1;
+            }
+            p->kbd     = open>0;
+            p->kbd0    = open>0;
+            iz n       = open ? open : close;
+            p->lastoff = (i32)(s + i + n - p->base);
+            if (i+n >= (iz)size) {
+                return 0;
+            }
+            text  += i + n;
+            size  -= (MD_SIZE)(i + n);
+            s      = (u8 *)text;
+            again  = 1;
+            break;
+        }
+    }
+
     Piece    pc = {};
     pc.style = curstyle(p);
     if (p->cur>=0 && p->doc->blocks[p->cur].type==DOC_HEADING) {
@@ -305,12 +382,16 @@ static int mdtext(MD_TEXTTYPE type, MD_CHAR const *text, MD_SIZE size, void *ud)
     }
     pc.link  = p->link;
     pc.text  = {s, (iz)size};
+    if (p->kbd && p->kbd0) {
+        pc.flags |= PIECE_KBD0;
+        p->kbd0   = 0;
+    }
     if (insource(p, s)) {
         pc.off = (i32)(s - p->base);
         pc.len = (i32)size;
     } else {
-        pc.off   = p->lastoff;
-        pc.flags = PIECE_SYNTH;
+        pc.off    = p->lastoff;
+        pc.flags |= PIECE_SYNTH;
     }
 
     switch (type) {
@@ -441,6 +522,45 @@ static void highlightblock(DocParse *p, DocBlock *b)
     }
 }
 
+// Whether the piece opens with "**": bold text right after its delimiter.
+static b32 boldopen(DocParse *p, Piece *pc)
+{
+    return !(pc->flags&PIECE_SYNTH) && pc->style&STYLE_BOLD && pc->off>=2 &&
+           p->base[pc->off-2]=='*' && p->base[pc->off-1]=='*';
+}
+
+// A paragraph whose every line opens with bold text, such as
+// "**7. Title** — detail" lines one after another, is a list of lines
+// as GitHub comments show it: its soft breaks become hard. A wrapped
+// paragraph almost never has every line start that way.
+static void boldlines(DocParse *p, DocBlock *b)
+{
+    Doc *d = p->doc;
+    if (p->hardbreaks || (b->type!=DOC_PARA && b->type!=DOC_ITEM)) {
+        return;
+    }
+    i32 nsoft  = 0;
+    b32 atline = 1;
+    for (i32 i = 0; i < b->npiece; i++) {
+        Piece *pc = &d->pieces[b->piece0+i];
+        if (pc->flags & (PIECE_SOFT|PIECE_HARD)) {
+            nsoft += !!(pc->flags & PIECE_SOFT);
+            atline = 1;
+        } else if (atline) {
+            if (!boldopen(p, pc)) {
+                return;
+            }
+            atline = 0;
+        }
+    }
+    for (i32 i = 0; nsoft && i<b->npiece; i++) {
+        Piece *pc = &d->pieces[b->piece0+i];
+        if (pc->flags & PIECE_SOFT) {
+            pc->flags = (u8)((pc->flags & ~PIECE_SOFT) | PIECE_HARD);
+        }
+    }
+}
+
 static void closeblock(DocParse *p)
 {
     if (p->cur < 0) {
@@ -451,7 +571,10 @@ static void closeblock(DocParse *p)
     if (b->type==DOC_CODE && b->npiece) {
         highlightblock(p, b);
     }
+    boldlines(p, b);
     p->indent0 = -1;
+    p->kbd     = 0;  // a <kbd> left open ends with its block
+    p->kbd0    = 0;
     if (!b->npiece && (b->type==DOC_HR || b->type==DOC_CODE)) {
         b->off0    = nextline({p->base, p->size}, b->off0);
         b->off1    = lineend({p->base, p->size}, b->off0);
@@ -462,13 +585,14 @@ static void closeblock(DocParse *p)
     Hash64 h = {};
     i64 attrs[] = {
         b->type, b->level, b->depth, b->quote, b->number, b->item, b->task,
-        b->align, b->row, b->col, b->fence,
+        b->align, b->row, b->col, b->fence, b->keyed,
     };
     hashbytes(&h, attrs, sizeof(attrs));
     hashbytes(&h, b->lang.data, b->lang.len);
     for (i32 i = 0; i < b->npiece; i++) {
         Piece *pc = &d->pieces[b->piece0+i];
-        u64 w = (u64)pc->style | (u64)pc->hl<<16 | (u64)pc->flags<<24;
+        u8  fl = (u8)(pc->flags & ~PIECE_CAND);  // drawn, not laid out
+        u64 w  = (u64)pc->style | (u64)pc->hl<<16 | (u64)fl<<24;
         hashword(&h, w);
         hashbytes(&h, pc->text.data, pc->text.len);
     }
@@ -599,7 +723,10 @@ static int mdenterspan(MD_SPANTYPE type, void *detail, void *ud)
     switch (type) {
     case MD_SPAN_EM:     p->italic++; break;
     case MD_SPAN_STRONG: p->bold++;   break;
-    case MD_SPAN_CODE:   p->code++;   break;
+    case MD_SPAN_CODE:
+        p->code++;
+        p->cand = p->link<0 ? (i32)p->doc->pieces.len : -1;
+        break;
     case MD_SPAN_DEL:    p->strike++; break;
     case MD_SPAN_A: {
         MD_SPAN_A_DETAIL *a = (MD_SPAN_A_DETAIL *)detail;
@@ -632,13 +759,95 @@ static int mdenterspan(MD_SPANTYPE type, void *detail, void *ud)
     return 0;
 }
 
+// A code span just closed: a candidate if it is one piece of source
+// text, outside any link, that codepath says may name a file. Lines
+// listed after commas ("a.c:10-12,20") are each a candidate of their
+// own, a piece naming the same file at those lines ("a.c:20"), and the
+// commas between are not.
+static void codecand(DocParse *p)
+{
+    Doc *d = p->doc;
+    i32  i = p->cand;
+    p->cand = -1;
+    if (i<0 || i!=d->pieces.len-1) {
+        return;
+    }
+    Piece *pc = &d->pieces[i];
+    if (pc->flags&PIECE_SYNTH || pc->len!=pc->text.len || !codepath(pc->text)) {
+        return;
+    }
+
+    Str       text = pc->text;
+    FrefLines l    = {};
+    iz        more = frefmore(text);
+    iz        suf  = more ? frefsuffix(text, &l) : 0;
+    if (!l.ok || suf<=more) {
+        more = 0;
+    }
+    Str path = cuttail(text, suf);  // its ':' and lines dropped
+    Str rest = cuthead(text, text.len-more);
+
+    Piece last = *pc;
+    pc->flags |= PIECE_CAND;
+    if (more) {
+        pc->flags &= (u8)~PIECE_KBD1;  // the last piece's
+    }
+    pc->len    = (i32)(text.len - more);
+    pc->text   = takehead(text, pc->len);
+    d->cands   = push(p->perm, d->cands, DocCand{pc->off, pc->len, pc->text});
+
+    while (rest.len) {
+        Cut c   = cut(cuthead(rest, 1), ',');  // past its comma
+        i32 off = last.off + (i32)(rest.data - text.data);
+
+        Piece comma = last;
+        comma.flags = 0;
+        comma.off   = off;
+        comma.len   = 1;
+        comma.text  = takehead(rest, 1);
+        addpiece(p, comma);
+
+        Piece lines = last;
+        lines.flags = PIECE_CAND | (c.ok ? 0 : last.flags&PIECE_KBD1);
+        lines.off   = off + 1;
+        lines.len   = (i32)c.head.len;
+        lines.text  = c.head;
+        addpiece(p, lines);
+
+        Str ref  = concat(p->perm, concat(p->perm, path, ":"), c.head);
+        d->cands = push(p->perm, d->cands, DocCand{lines.off, lines.len, ref});
+        rest     = c.ok ? cuthead(rest, 1+c.head.len) : Str{};
+    }
+}
+
+// The candidate a PIECE_CAND piece is, else null.
+static DocCand *doccand(Doc *d, Piece *pc)
+{
+    if (!(pc->flags & PIECE_CAND)) {
+        return 0;
+    }
+    iz lo = 0, hi = d->cands.len;
+    while (lo < hi) {
+        iz mid = lo + (hi - lo)/2;
+        if (d->cands[mid].off+d->cands[mid].len <= pc->off) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo<d->cands.len && d->cands[lo].off<=pc->off ? &d->cands[lo] : 0;
+}
+
 static int mdleavespan(MD_SPANTYPE type, void *, void *ud)
 {
     DocParse *p = (DocParse *)ud;
     switch (type) {
     case MD_SPAN_EM:     p->italic--; break;
     case MD_SPAN_STRONG: p->bold--;   break;
-    case MD_SPAN_CODE:   p->code--;   break;
+    case MD_SPAN_CODE:
+        p->code--;
+        codecand(p);
+        break;
     case MD_SPAN_DEL:    p->strike--; break;
     case MD_SPAN_A:      p->link = -1; break;
     case MD_SPAN_IMG:    p->link = -1; p->italic--; break;
@@ -717,12 +926,258 @@ static Doc *parseshell(Arena *perm, Str src, iz cmdlen, HlMemo **memo)
     return d;
 }
 
+// A source file's tokens, for parsesource: the whole text highlighted at
+// once, so that comments and strings spanning lines come out right, but
+// only its lines within the first DOC_HLMAX bytes. The rest is plain.
+static Slice<HlTok> hlsource(Arena *perm, Str lang, Str text)
+{
+    if (text.len > DOC_HLMAX) {
+        iz n = DOC_HLMAX;
+        for (; n>0 && text[n-1]!='\n'; n--) {}
+        text = takehead(text, n);
+    }
+    return highlight(perm, lang, text).toks;
+}
+
+// Source text as a file shows it: a DOC_LINE block per line, which '\n'
+// ends (a final '\n' starts no line of its own; "" is one empty line),
+// its pieces split at the tokens' boundaries. The tokens cover the text
+// src lies within, at offset tokoff, so that the chunks of one file
+// share them; text they don't cover is plain. A piece never holds the
+// '\n', and an empty line's block, with no pieces, is at its own offset.
+static Doc *parsesource(Arena *perm, Str src, Slice<HlTok> toks, i32 tokoff)
+{
+    Doc     *d = alloc<Doc>(perm);
+    DocParse p = {};
+    p.perm  = perm;
+    p.doc   = d;
+    p.cur   = -1;
+    p.base  = src.data;
+    p.size  = src.len;
+    d->src   = src;
+    d->plain = 1;
+
+    // The first token that ends past src's start
+    iz t = 0;
+    for (iz hi = toks.len; t < hi;) {
+        iz mid = t + (hi - t)/2;
+        if (toks[mid].end <= tokoff) {
+            t = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    for (i32 ls = 0;;) {
+        i32 le = lineend(src, ls);
+        p.lastoff = ls;
+        openblock(&p, DOC_LINE);
+        for (i32 at = ls; at < le;) {
+            i32 pos = tokoff + at;
+            for (; t<toks.len && toks[t].end<=pos; t++) {}
+            i32 cls = HL_PLAIN;
+            i32 end = le;
+            if (t < toks.len) {
+                if (toks[t].beg > pos) {
+                    i32 gap = toks[t].beg - tokoff;  // uncovered: plain
+                    end = gap<le ? gap : le;
+                } else {
+                    i32 te = toks[t].end - tokoff;
+                    cls = toks[t].cls;
+                    end = te<le ? te : le;
+                }
+            }
+            Piece pc = {};
+            pc.off   = at;
+            pc.len   = end - at;
+            pc.text  = {src.data+at, (iz)(end-at)};
+            pc.style = STYLE_CODE;
+            pc.hl    = (u8)cls;
+            pc.link  = -1;
+            addpiece(&p, pc);
+            at = end;
+        }
+        closeblock(&p);
+        if (le+1 >= src.len) {
+            break;  // the last line, or no line follows its '\n'
+        }
+        ls = le + 1;
+    }
+    return d;
+}
+
+// Frontmatter: a Markdown file that opens with a "---" line, through
+// the next "---" or "..." line, is YAML, as a skill's SKILL.md and a
+// memory's file have. A file's Markdown (parsedoc's front) shows it as
+// a table, a row for each key: its key in a shaded column (keyed), its
+// value as the YAML says it, without quotes or a block scalar's | or >,
+// a plain value's lines joined, other lines (a list's items, a nested
+// mapping's keys) each on its own. YAML that is no key: value lines at
+// the top is no frontmatter, which a document that opens and goes on
+// with rules may be: then it is all Markdown, as before.
+
+struct DocFront {
+    i32 beg;   // its first line, after the opening ---
+    i32 end;   // the closing line's start
+    i32 past;  // past the closing line: where the Markdown begins
+};
+
+// The line at offset at, without its line break, and in *next where the
+// line after it begins.
+static Str frontline(Str src, i32 at, i32 *next)
+{
+    i32 e = lineend(src, at);
+    *next = e<src.len ? e+1 : e;
+    Str l = {src.data+at, (iz)(e-at)};
+    return l.len && l[l.len-1]=='\r' ? takehead(l, l.len-1) : l;
+}
+
+// src's frontmatter, else all zero.
+static DocFront docfront(Str src)
+{
+    DocFront r  = {};
+    i32      at = startswith(src, "\xef\xbb\xbf") ? 3 : 0;
+    i32      beg;
+    if (trimright(frontline(src, at, &beg)) != "---") {
+        return r;
+    }
+    for (i32 ln = beg, nx; ln < src.len; ln = nx) {
+        Str t = trimright(frontline(src, ln, &nx));
+        if (t=="---" || t=="...") {
+            r.beg  = beg;
+            r.end  = ln;
+            r.past = nx;
+            return r;
+        }
+    }
+    return r;
+}
+
+struct FrontKey {
+    Str key;
+    Str val;    // the value on its key's line, trimmed
+    i32 more0;  // its other lines: indented, blank, items, comments
+    i32 more1;
+};
+
+// Frontmatter's keys, in order, else none: a line at the top that is no
+// key: value, or no key at all.
+static Slice<FrontKey> frontkeys(Arena *perm, Str src, DocFront f)
+{
+    Slice<FrontKey> r = {};
+    for (i32 at = f.beg, nx; at < f.end;) {
+        Str line = frontline(src, at, &nx);
+        Str t    = trim(line);
+        if (!t.len || t[0]=='#') {
+            at = nx;
+            continue;
+        } else if (whitespace(line[0]) || t[0]=='-') {
+            return {};
+        }
+        Cut kv  = cut(line, ':');
+        Str key = trim(kv.head);
+        if (!kv.ok || !key.len || (kv.tail.len && !whitespace(kv.tail[0]))) {
+            return {};
+        }
+        FrontKey k = {};
+        k.key   = key;
+        k.val   = trim(kv.tail);
+        k.more0 = at = nx;
+        for (; at < f.end; at = nx) {
+            Str l = frontline(src, at, &nx);
+            if (trim(l).len && !whitespace(l[0]) && l[0]!='-' && l[0]!='#') {
+                break;
+            }
+        }
+        k.more1 = at;
+        r = push(perm, r, k);
+    }
+    return r;
+}
+
+// A piece of s, a slice of the source.
+static void addslice(DocParse *p, Str s, i32 style)
+{
+    Piece pc = {};
+    pc.off   = (i32)(s.data - p->base);
+    pc.len   = (i32)s.len;
+    pc.text  = s;
+    pc.style = style;
+    pc.link  = -1;
+    addpiece(p, pc);
+    p->lastoff = pc.off + pc.len;
+}
+
+// A line break of no source, at offset off.
+static void addbreak(DocParse *p, i32 off, u8 flag)
+{
+    Piece pc = {};
+    pc.off   = off;
+    pc.text  = "\n";
+    pc.flags = (u8)(PIECE_SYNTH | flag);
+    pc.link  = -1;
+    addpiece(p, pc);
+}
+
+static void opencell(DocParse *p, i32 table, i32 row, i32 col)
+{
+    DocBlock *b = &p->doc->blocks[openblock(p, DOC_CELL)];
+    b->table = table;
+    b->row   = row;
+    b->col   = col;
+    b->keyed = 1;
+}
+
+// The frontmatter's table, for its keys.
+static void addfront(DocParse *p, Str src, Slice<FrontKey> keys)
+{
+    i32 table = p->doc->ntables++;
+    for (i32 r = 0; r < (i32)keys.len; r++) {
+        FrontKey *k = &keys[r];
+        opencell(p, table, r, 0);
+        addslice(p, k->key, STYLE_BOLD);
+        closeblock(p);
+
+        opencell(p, table, r, 1);
+        Str v     = k->val;
+        b32 block = v.len && (v[0]=='|' || v[0]=='>');
+        b32 lines = !v.len || (block && v[0]=='|');  // a line break each
+        if (!block && v.len) {
+            b32 quoted = v.len>=2 && (v[0]=='"' || v[0]=='\'') && v[v.len-1]==v[0];
+            addslice(p, quoted ? Str{v.data+1, v.len-2} : v, 0);
+        }
+        i32 blanks = 0;
+        for (i32 at = k->more0, nx; at < k->more1; at = nx) {
+            Str l = frontline(src, at, &nx);
+            Str t = trim(l);
+            if (!t.len) {
+                blanks++;
+                continue;
+            } else if (t[0]=='#' && (!block || !whitespace(l[0]))) {
+                continue;  // a comment: in a block scalar, only unindented
+            }
+            if (p->doc->blocks[p->cur].npiece) {
+                b32 hard = lines || blanks;
+                addbreak(p, at, hard ? PIECE_HARD : PIECE_SOFT);
+                for (i32 b = 1; lines && b <= blanks; b++) {
+                    addbreak(p, at, PIECE_HARD);
+                }
+            }
+            blanks = 0;
+            addslice(p, t, 0);
+        }
+        closeblock(p);
+    }
+}
+
 // Parse markdown into a document in perm, referring into src. Messages
 // past DOC_MAXSIZE are shown as plain text. The memo, if given, keeps
 // highlighted code across parses of a growing message. With hardbreaks,
 // every line break stays one, as in what a person typed, where markdown
-// would join a paragraph's lines.
-static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0)
+// would join a paragraph's lines. With front, a file's Markdown, its
+// frontmatter is a table (addfront).
+static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0,
+                     b32 front = 0)
 {
     if (src.len > DOC_MAXSIZE) {
         return parseplain(perm, src, 0);
@@ -737,8 +1192,10 @@ static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0)
     p.size    = src.len;
     p.cur     = -1;
     p.link    = -1;
+    p.cand    = -1;
     p.indent0 = -1;
     p.hardbreaks = hardbreaks;
+    p.kbdtags    = !hardbreaks;
     d->src    = src;
 
     MD_PARSER parser = {};
@@ -748,8 +1205,18 @@ static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0)
     parser.enter_span  = mdenterspan;
     parser.leave_span  = mdleavespan;
     parser.text        = mdtext;
-    if (src.len) {
-        md_parse((MD_CHAR *)src.data, (MD_SIZE)src.len, &parser, &p);
+    i32 at = 0;
+    if (front) {
+        DocFront        f    = docfront(src);
+        Slice<FrontKey> keys = f.past ? frontkeys(perm, src, f) : Slice<FrontKey>{};
+        if (keys.len) {
+            addfront(&p, src, keys);
+            at        = f.past;
+            p.lastoff = at;
+        }
+    }
+    if (src.len > at) {
+        md_parse((MD_CHAR *)src.data+at, (MD_SIZE)(src.len-at), &parser, &p);
     }
     closeblock(&p);
     return d;
@@ -759,6 +1226,9 @@ static Doc *parsedoc(Arena *perm, Str src, HlMemo **memo, b32 hardbreaks = 0)
 // image's source is no link to follow.
 static Str doclinkat(Doc *d, i32 off)
 {
+    if (!d->links.len) {
+        return {};  // a file's lines: nothing to look through
+    }
     for (iz i = 0; i < d->pieces.len; i++) {
         Piece *pc = &d->pieces[i];
         if (pc->link>=0 && off>=pc->off && off<pc->off+pc->len) {

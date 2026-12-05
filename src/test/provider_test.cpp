@@ -135,6 +135,35 @@ static void test_provider(Test *t)
                "https://h/x/models?limit=1000");
     }
 
+    // OpenCode's inference takes the conversation's ID in
+    // x-opencode-session, and only at its own host
+    {
+        Endpoint ep = {};
+        ep.url = "https://opencode.ai/inference/go/openai/v1";
+        Str h = authheaders(a, &ep, "text/event-stream", {},
+                            "20260101-000000-abcd");
+        expect(t, "opencode session header",
+               istr(a, find(h, "x-opencode-session: 20260101-000000-abcd\r\n")>=0), "1");
+        Str none = authheaders(a, &ep, "application/json");
+        expect(t, "opencode header needs a session",
+               istr(a, find(none, "x-opencode-session")>=0), "0");
+
+        Str hosts[][2] = {
+            {"https://api.opencode.ai/v1", "1"},
+            {"https://opencode.ai:443/v1", "1"},
+            {"https://OPENCODE.AI/v1", "1"},
+            {"https://api.openai.com/v1", "0"},
+            {"https://opencode.ai.example/v1", "0"},
+            {"https://xopencode.ai/v1", "0"},
+        };
+        for (iz i = 0; i < countof(hosts); i++) {
+            ep.url = hosts[i][0];
+            Str x = authheaders(a, &ep, "application/json", {}, "sid");
+            expect(t, hosts[i][0],
+                   istr(a, find(x, "x-opencode-session: sid\r\n")>=0), hosts[i][1]);
+        }
+    }
+
     // Classification
     {
         struct { i32 status; Str text; i32 want; } cases[] = {
@@ -142,6 +171,12 @@ static void test_provider(Test *t)
             {500, "Context size has been exceeded.", CLASS_TRANSIENT},
             {400, "{\"error\":{\"type\":\"exceed_context_size_error\"}}", CLASS_OVERFLOW},
             {400, "This model's maximum context length is 8192 tokens", CLASS_OVERFLOW},
+            {400, "{\"error\":{\"code\":\"invalid_parameter_error\",\"message\":"
+                  "\"Range of input length should be [1, 983616]\","
+                  "\"type\":\"invalid_request_error\"}}", CLASS_OVERFLOW},
+            {400, "{\"error\":{\"code\":\"invalid_parameter_error\",\"message\":"
+                  "\"Range of max_tokens should be [1, 65536]\","
+                  "\"type\":\"invalid_request_error\"}}", CLASS_DETERMINISTIC},
             {400, "Error rendering prompt with jinja template", CLASS_DETERMINISTIC},
             {400, "bad request", CLASS_DETERMINISTIC},
             {401, "", CLASS_FATAL},
@@ -191,6 +226,10 @@ static void test_provider(Test *t)
         expect(t, "retry-after past date",
                istr(a, retryafter("Retry-After: Sun, 06 Nov 1994 08:49:27 GMT\r\n", at)), "0");
         expect(t, "httpdate bad", istr(a, httpdate("yesterday")), "-1");
+        expect(t, "httpdate huge day", istr(a, httpdate("Sun, 9223372036854775807 Nov "
+                                                       "1994 08:49:37 GMT")), "-1");
+        expect(t, "httpdate huge year", istr(a, httpdate("Sun, 06 Nov "
+                                                        "922337203685477580 08:49:37 GMT")), "-1");
 
         i64 bases[] = {500, 1000, 2000, 4000, 8000, 8000, 8000, 8000, 8000, 8000};
         for (i32 n = 1; n <= 10; n++) {
@@ -259,6 +298,9 @@ static void test_provider(Test *t)
              "8192 tokens. However, you requested 9000 tokens (8000 in the "
              "messages, 1000 in the completion).\"}}", 8000, 8192},
             {"maximum context length is 4096 tokens", 0, 4096},
+            {"{\"error\":{\"code\":\"invalid_parameter_error\",\"param\":null,"
+             "\"message\":\"Range of input length should be [1, 983616]\","
+             "\"type\":\"invalid_request_error\"},\"id\":\"x\"}", 0, 983616},
             {"prompt is too long", 0, 0},
             {"", 0, 0},
         };

@@ -17,30 +17,227 @@ static void testroles(Test *t)
     e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
     e->ini = e->cfg->ini;
 
-    Role ex = findrole(e, "explore");
+    Role ex = findrole(e, &a, "explore");
     expect(t, "explore over the built-in", concat(&a, concat(&a, ex.model, "|"),
            istr(&a, ex.deny==tooldeny("read grep glob skill"))), "small|1");
     expect(t, "explore keeps its prompt", istr(&a, startswith(ex.prompt, "Explore the code")), "1");
-    Role rd = findrole(e, "reader");
+    Role rd = findrole(e, &a, "reader");
     expect(t, "reader", concat(&a, concat(&a, rd.desc, "|"), concat(&a, rd.prompt,
            concat(&a, "|", rd.endpoint))), "Reads|Only read.|fast");
     expect(t, "reader tools", istr(&a, rd.deny==tooldeny("read glob")), "1");
-    Role op = findrole(e, "open");
+    Role op = findrole(e, &a, "open");
     expect(t, "a section's default tools", istr(&a, op.ok*10 + (op.deny==(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))), "11");
-    expect(t, "general", istr(&a, findrole(e, "general").deny),
+    expect(t, "general", istr(&a, findrole(e, &a, "general").deny),
            istr(&a, TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK));
-    expect(t, "no such role", istr(&a, findrole(e, "nope").ok), "0");
-    expect(t, "no empty role", istr(&a, findrole(e, "").ok), "0");
+    expect(t, "no such role", istr(&a, findrole(e, &a, "nope").ok), "0");
+    expect(t, "no empty role", istr(&a, findrole(e, &a, "").ok), "0");
 
     ToolEnv te = {};
     taskroles(e, &a, v.scratch, &te);
     expect(t, "task roles", te.roles,
            "\n- explore: Finds and reads code to answer a question, and reports "
-           "what it found; it cannot change files or run commands (tools: read, "
+           "what it found; it cannot change files or use the shell (tools: read, "
            "grep, glob, skill)\n- general: Does any task, with every tool (every tool)\n"
            "- reader: Reads (tools: read, glob)\n- open: (no description) (every tool)");
     expect(t, "task role enum", te.roleenum,
            "\"enum\":[\"explore\",\"general\",\"reader\",\"open\"]");
+}
+
+// Roles and the user's own commands: a role naming one has it, -NAME
+// takes it away again from *, a role with no tools has every one, and
+// explore none; "(every tool)" only where every command comes too. An
+// include's [command] is no command of the user's.
+static void testcmdroles(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/r/inc.ini", "[command lint]\nusage = lint <x>\n");
+    os_write(v.os, a, "/r/h.ini",
+             "include = inc.ini\n"
+             "[command rg]\nusage = rg <pattern>\n"
+             "[command ctags]\nusage = ctags -x <src:read>...\n"
+             "[role finder]\ndescription = Finds\ntools = read rg\n"
+             "[role norg]\ndescription = No rg\ntools = * -rg\n"
+             "[role open]\n"
+             "[role explore]\ntools = +rg -skill\n"
+             "[role lean]\ndescription = Lean\ntools = -shell -ctags\n");
+    Engine *e = alloc<Engine>(&a);
+    e->os  = v.os;
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini = e->cfg->ini;
+
+    ToolEnv te = {};
+    taskroles(e, &a, v.scratch, &te);
+    expect(t, "task roles with commands", te.roles,
+           "\n- explore: Finds and reads code to answer a question, and reports "
+           "what it found; it cannot change files or use the shell (tools: read, "
+           "grep, glob, rg)\n- general: Does any task, with every tool (every tool)\n"
+           "- finder: Finds (tools: read, rg)\n"
+           "- norg: No rg (tools: read, write, edit, shell, grep, glob, todo_write, "
+           "jobs, job_output, job_kill, task, desktop, skill, sessions, "
+           "send_message, memory, web_search, web_fetch, read_terminal, "
+           "open_mcp_server, ctags)\n"
+           "- open: (no description) (every tool)\n"
+           "- lean: Lean (tools: read, write, edit, grep, glob, todo_write, "
+           "jobs, job_output, job_kill, task, skill, sessions, "
+           "send_message, memory, web_search, web_fetch, read_terminal, "
+           "open_mcp_server, rg)");
+
+    Buf     b(&a, 1024);
+    JsonOut w = {&b};
+    putobject(&w);
+    putroles(e, &w);
+    putend(&w);
+    JsonDoc d = jsonparse(&a, finish(&b));
+    Buf     got(&a, 256);
+    for (Json *r = jsonget(d.root, "roles")->child; r; r = r->next) {
+        print(&got, jsonstr(jsonget(r, "name")));
+        print(&got, "=");
+        print(&got, jsonget(r, "commands")->raw);
+        print(&got, " ");
+    }
+    expect(t, "roles' commands", finish(&got),
+           "explore=[\"rg\"] general=[\"rg\",\"ctags\"] finder=[\"rg\"] "
+           "norg=[\"ctags\"] open=[\"rg\",\"ctags\"] lean=[\"rg\"] ");
+    expect(t, "an edited list over explore's",
+           roletools(&a, "read grep glob skill", "+rg -skill"),
+           "read grep glob skill  rg -skill");
+    expect(t, "an edited list over none", roletools(&a, "* -desktop", "-shell"),
+           "* -desktop -shell");
+    expect(t, "a plus later on", roletools(&a, "x", "read +rg"), "read  rg");
+    Str same = "read rg";
+    expect(t, "a plain list as is", istr(&a, roletools(&a, "x", same).data==same.data), "1");
+    expect(t, "a lone + is a word", roletools(&a, "x", "read +"), "read +");
+}
+
+// Settings' view of the user's commands (config.get's commands): the
+// program found on PATH, or why none is offered, and the forms as the
+// agent sees them, hidden words left out.
+static void testcmdstatus(Test *t)
+{
+    if (HOST_WINDOWS) {
+        return;  // Windows paths, and no commands there yet (winline)
+    }
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_mkdirs(v.os, a, "/usr/bin");
+    os_write(v.os, a, "/usr/bin/rg", "");
+    os_write(v.os, a, "/r/h.ini",
+             "[command rg]\nusage = rg {--no-config} <pattern>\nusage.files = rg --files\n"
+             "[command bad]\nprogram = rg\nusage = bad [-x\n"
+             "[command none]\nprogram = rg\n"
+             "[command gone]\nusage = gone\n");
+    Engine *e = alloc<Engine>(&a);
+    e->os   = v.os;
+    e->cfg  = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini  = e->cfg->ini;
+    e->home = "/home/u";
+    Str env[] = {"PATH=/usr/bin"};
+    e->env = {env, 1, 1};
+
+    Buf     b(&a, 1024);
+    JsonOut w = {&b};
+    putobject(&w);
+    putcommands(&w, cmdstatuses(e, &a));
+    putend(&w);
+    JsonDoc d = jsonparse(&a, finish(&b));
+    Buf     got(&a, 512);
+    for (Json *c = jsonget(d.root, "commands")->child; c; c = c->next) {
+        print(&got, jsonstr(jsonget(c, "name")));
+        print(&got, "|");
+        print(&got, jsonstr(jsonget(c, "program")));
+        print(&got, "|");
+        print(&got, jsonstr(jsonget(c, "problem")));
+        print(&got, "|");
+        print(&got, jsonget(c, "forms")->raw);
+        print(&got, "\n");
+    }
+    expect(t, "command statuses", finish(&got),
+           "rg|/usr/bin/rg||[\"rg <pattern>\",\"rg --files\"]\n"
+           "bad|/usr/bin/rg|a usage line does not parse (a [ is not closed, at column 5)"
+           "|[\"bad [-x\"]\n"
+           "none|/usr/bin/rg|it has no usage|[]\n"
+           "gone||gone is not found on PATH|[\"gone\"]\n");
+
+    // Past the 64 a session may have, each says so
+    Buf many(&a, 4096);
+    for (i32 i = 0; i < CMD_TOOLS+2; i++) {
+        print(&many, "[command c");
+        print(&many, (i64)i);
+        print(&many, "]\nprogram = rg\nusage = rg <p>\n");
+    }
+    os_write(v.os, a, "/r/many.ini", finish(&many));
+    e->cfg = newconfig(v.os, &a, v.scratch, "/r/many.ini", 0);
+    e->ini = e->cfg->ini;
+    Slice<CmdStatus> st = cmdstatuses(e, &a);
+    expect(t, "command statuses: count", istr(&a, (i32)st.len), istr(&a, CMD_TOOLS+2));
+    if (st.len == CMD_TOOLS+2) {
+        expect(t, "command statuses: 64th", st[CMD_TOOLS-1].problem, "");
+        expect(t, "command statuses: 65th", st[CMD_TOOLS].problem,
+               "it comes after the first 64 commands, the most a session has, "
+               "unless its role leaves out some of those");
+        expect(t, "command statuses: 66th", istr(&a, !!st[CMD_TOOLS+1].problem.len), "1");
+    }
+}
+
+// Where a command's program may not be: where the agent may write, the
+// memory directory too, by path or by where it leads. A PATH entry
+// there is passed over, as are relative ones, when a program is looked
+// for and in the PATH it runs with.
+static void testcmdwritable(Test *t)
+{
+    Arena  a = t->perm;
+    CfgEnv v = newcfgenv(&a);
+    os_write(v.os, a, "/r/h.ini", "");
+    os_mkdirs(v.os, a, "/w");
+    os_mkdirs(v.os, a, "/w/bin");
+    os_mkdirs(v.os, a, "/m/mem");
+    os_mkdirs(v.os, a, "/m/mem/bin");
+    os_mkdirs(v.os, a, "/usr/bin");
+    os_write(v.os, a, "/w/bin/rg", "");
+    os_write(v.os, a, "/m/mem/bin/rg", "");
+    os_write(v.os, a, "/m/mem/bin/mine", "");
+    os_write(v.os, a, "/usr/bin/rg", "");
+    Engine *e = alloc<Engine>(&a);
+    e->os   = v.os;
+    e->cfg  = newconfig(v.os, &a, v.scratch, "/r/h.ini", 0);
+    e->ini  = e->cfg->ini;
+    e->home = "/home/u";
+    Str env[] = {"PATH=/w/bin:rel:/m/mem/bin:/usr/bin"};
+    e->env = {env, 1, 1};
+    Session *s = alloc<Session>(&a);
+    s->e      = e;
+    s->memdir = "/m/mem";
+    s->guard  = newguard(v.os, &a, "/w", "/home/u", {}, "", 0);
+
+    struct { Str path; b32 want; } cases[] = {
+        {"/w/bin/rg",     1},
+        {"/w",            1},
+        {"/m/mem/bin/rg", 1},
+        {"/m/mem",        1},
+        {"/m/memo",       0},
+        {"/usr/bin/rg",   0},
+        {"/",             0},
+    };
+    for (iz i = 0; i < countof(cases); i++) {
+        expect(t, concat(&a, "cmdwritable ", cases[i].path),
+               istr(&a, cmdwritable(s, v.scratch, cases[i].path)), istr(&a, cases[i].want));
+    }
+    Str why = {};
+    expect(t, "cmdprogram on PATH", cmdprogram(s, &a, v.scratch, "rg", &why), "/usr/bin/rg");
+    b32 gone = 0;
+    Str none = cmdprogram(s, &a, v.scratch, "mine", &why, &gone);
+    expect(t, "cmdprogram skips writable entries", concat(&a, why, istr(&a, none.len+gone)),
+           "mine is not found on PATH (directories the agent may write to are skipped)1");
+    gone = 0;
+    none = cmdprogram(s, &a, v.scratch, " /w/bin/rg ", &why, &gone);
+    expect(t, "cmdprogram in the cwd", concat(&a, why, istr(&a, none.len+gone)),
+           "/w/bin/rg is in a directory the agent may write to0");
+    none = cmdprogram(s, &a, v.scratch, "/usr/bin/nope", &why);
+    expect(t, "cmdprogram no file", why, "/usr/bin/nope is not a file");
+    expect(t, "cmdprogram absolute", cmdprogram(s, &a, v.scratch, "/usr/bin/../bin/rg", &why),
+           "/usr/bin/rg");
+    expect(t, "cmdpath", cmdpath(s, &a), "/usr/bin");
 }
 
 // Sessions in a state directory of the test platform, each a session
@@ -573,6 +770,15 @@ static void testtargets(Test *t)
            "No subagent was started: no model \"nope\" is configured or listed "
            "at http://fast/v1. Give one of these, or none for the default: "
            "small, big, solo, listed, other.");
+    {
+        // A huge name from the agent, in the 64 KiB carve the task uses
+        Arena s    = v.scratch;
+        Arena keep = carve(&s, 1<<16);
+        Buf   mb(&s, 100001);
+        for (i32 i = 0; i < 100000; i++) putbyte(&mb, 'x');
+        Str why = submodel(e, &keep, s, finish(&mb), "fast", url);
+        expect(t, "submodel huge", istr(&a, why.len>0 && why.len<2000), "1");
+    }
     notekinds(e, v.scratch, url, "{\"data\":[{\"id\":\"nope\"}]}");
     expect(t, "submodel listed anew", submodel(e, &a, v.scratch, "nope", "fast", url), "");
     expect(t, "submodel listed no more", istr(&a,
@@ -1388,8 +1594,152 @@ static void testdeskkeep2(Test *t)
     }
 }
 
+// What a subagent spent, as its parent reads it after the report
+// (issue #40): its context's peak against the window, its compactions,
+// its requests; and the line it goes in.
+static void testtaskspent(Test *t)
+{
+    Arena    a = t->perm;
+    Session *s = alloc<Session>(&a);
+    s->mc.ctx = 131072;
+    s->tpeak  = 118000;
+    s->treqs  = 41;
+    expect(t, "spent", taskspent(&a, s),
+           "Its context peaked at 118k of 131k tokens (90%), over 41 requests.");
+    s->tsumms = 1;
+    expect(t, "spent once", taskspent(&a, s),
+           "Its context peaked at 118k of 131k tokens (90%), compacted once, "
+           "over 41 requests.");
+    s->tsumms = 2;
+    expect(t, "spent twice", taskspent(&a, s),
+           "Its context peaked at 118k of 131k tokens (90%), compacted twice, "
+           "over 41 requests.");
+    s->tsumms = 3;
+    s->mc.ctx = 0;
+    s->tpeak  = 8540;
+    s->treqs  = 1;
+    expect(t, "spent unknown", taskspent(&a, s),
+           "Its context peaked at 8.5k tokens, its window unknown, compacted "
+           "3 times, over 1 request.");
+    s->mc.ctx  = 0;
+    s->ctxhint = 32768;
+    s->tsumms  = 0;
+    expect(t, "spent hint", taskspent(&a, s),
+           "Its context peaked at 8.5k of 33k tokens (26%), over 1 request.");
+    expect(t, "line", spentline(&a, 372000, "Its context peaked at 8.5k."),
+           "[The subagent worked for 6 min 12 s. Its context peaked at 8.5k.]");
+    expect(t, "line old", spentline(&a, 1500, {}), "[The subagent worked for 1.5 s.]");
+    expect(t, "line untimed", spentline(&a, 0, "Its context peaked at 8.5k."),
+           "[Its context peaked at 8.5k.]");
+}
+
+// fs.read, fs.stat and dir through command(), on fswork's pool: with no
+// threads in this build each job runs inline, inside fscmd.
+static void testfscmd(Test *t)
+{
+    Arena   a = t->perm;
+    CfgEnv  v = newcfgenv(&a);
+    Engine *e = alloc<Engine>(&a);
+    e->os       = v.os;
+    e->out      = newmailbox(&a, 1<<16, 0, 0);
+    e->statedir = "/s";
+    e->perm     = carve(&a, 1<<20);
+    Str root    = HOST_WINDOWS ? Str("C:") : Str("");
+    e->home     = concat(&a, root, "/h");
+    os_mkdirs(v.os, v.scratch, concat(&a, root, "/h/w"));
+    os_mkdirs(v.os, v.scratch, concat(&a, root, "/h/w/sub"));
+    os_write(v.os, v.scratch, concat(&a, root, "/h/w/hello.txt"), "hello\n");
+
+    command(e, v.scratch, "{\"cmd\":\"fs.read\",\"id\":1,\"path\":\"~/w/hello.txt\"}");
+    command(e, v.scratch, "{\"cmd\":\"fs.read\",\"id\":2,\"path\":\"~/w/hello.txt\",\"off\":2,\"max\":2}");
+    command(e, v.scratch, "{\"cmd\":\"fs.read\",\"id\":3,\"path\":\"~/w/sub\"}");
+    command(e, v.scratch, "{\"cmd\":\"fs.read\",\"id\":4,\"path\":\"w/hello.txt\"}");
+    command(e, v.scratch, "{\"cmd\":\"fs.stat\",\"id\":5,\"paths\":"
+                          "[\"~/w/hello.txt\",\"~/w/sub\",\"~/w/none\",7]}");
+    command(e, v.scratch, "{\"cmd\":\"fs.stat\",\"id\":6}");
+    command(e, v.scratch, "{\"cmd\":\"dir\",\"id\":7,\"path\":\"~/w\"}");
+    command(e, v.scratch, "{\"cmd\":\"dir\",\"id\":8,\"path\":\"~/w\",\"dirs\":1}");
+    command(e, v.scratch, "{\"cmd\":\"dir\",\"id\":9,\"path\":\"~/none\"}");
+    {
+        Arena s    = v.scratch;
+        Buf   long_(&s, FS_ARGMAX + 64);
+        print(&long_, "{\"cmd\":\"fs.read\",\"id\":10,\"path\":\"/");
+        for (i32 i = 0; i < FS_ARGMAX; i++) {
+            putbyte(&long_, 'x');
+        }
+        print(&long_, "\"}");
+        command(e, s, finish(&long_));
+    }
+    e->quitting = 1;
+    command(e, v.scratch, "{\"cmd\":\"fs.read\",\"id\":11,\"path\":\"~/w/hello.txt\"}");
+    command(e, v.scratch, "{\"cmd\":\"fs.stat\",\"id\":12,\"paths\":[\"~/w\"]}");
+    command(e, v.scratch, "{\"cmd\":\"dir\",\"id\":13,\"path\":\"~/w\"}");
+
+    Buf  got(&a, 4096);
+    Mail m = mailtake(e->out);
+    for (Record r; (r = mailnext(&m)).ok;) {
+        EvRec rec = evparse(&a, r.data);
+        if (rec.ev != EV_REPLY) {
+            continue;
+        }
+        Json *k = rec.root;
+        print(&got, jsonint(jsonget(k, "id"), 0));
+        putbyte(&got, jsonint(jsonget(k, "ok"), 0) ? '+' : '-');
+        print(&got, jsonstr(jsonget(k, "err")));
+        if (jsonget(k, "data")->type == JSON_STRING) {
+            Str real = jsonstr(jsonget(k, "real"));
+            print(&got, " ");
+            print(&got, jsonstr(jsonget(k, "path")));
+            print(&got, " ");
+            print(&got, cuthead(real, root.len));
+            print(&got, " size=");
+            print(&got, jsonint(jsonget(k, "size"), -1));
+            print(&got, " mtime=");
+            print(&got, jsonint(jsonget(k, "mtime"), -1) >= 0);
+            print(&got, " off=");
+            print(&got, jsonint(jsonget(k, "off"), -1));
+            print(&got, " more=");
+            print(&got, jsonint(jsonget(k, "more"), -1));
+            print(&got, " data=");
+            print(&got, jsonstr(jsonget(k, "data")));
+        }
+        for (Json *s = jsonget(k, "stats")->child; s; s = s->next) {
+            putbyte(&got, ' ');
+            print(&got, jsonstr(jsonget(s, "type")));
+        }
+        Json *ents = jsonget(k, "entries");
+        if (ents->type == JSON_ARRAY) {
+            iz n = 0, dirs = 0;
+            for (Json *d = ents->child; d; d = d->next, n++) {
+                dirs += (iz)jsonint(jsonget(d, "dir"), 0);
+            }
+            print(&got, " entries=");
+            print(&got, n);
+            print(&got, " dirs=");
+            print(&got, dirs);
+        }
+        putbyte(&got, '\n');
+    }
+    expect(t, "fs commands", finish(&got),
+           "1+ ~/w/hello.txt /h/w/hello.txt size=6 mtime=1 off=6 more=0 data=aGVsbG8K\n"
+           "2+ ~/w/hello.txt /h/w/hello.txt size=6 mtime=1 off=4 more=1 data=bGw=\n"
+           "3-that is a folder\n"
+           "4-the path must be absolute, or begin with ~\n"
+           "5+ file dir missing bad\n"
+           "6-paths is required\n"
+           "7+ entries=2 dirs=1\n"
+           "8+ entries=1 dirs=1\n"
+           "9-no such directory\n"
+           "10-command too long\n"
+           "11-the engine is stopping\n"
+           "12-the engine is stopping\n"
+           "13-the engine is stopping\n");
+}
+
 static void test_engine(Test *t)
 {
+    testfscmd(t);
+    testtaskspent(t);
     testcallimages(t);
     testdeskkeepset(t);
     testdeskkeep2(t);
@@ -1398,6 +1748,9 @@ static void test_engine(Test *t)
     testremotetask(t);
     testtilde(t);
     testroles(t);
+    testcmdroles(t);
+    testcmdstatus(t);
+    testcmdwritable(t);
     testlist(t);
     testsidecars(t);
     testdelete(t);
@@ -1447,6 +1800,19 @@ static void test_engine(Test *t)
     for (iz i = 0; i < countof(titles); i++) {
         expect(t, concat(a, "title ", titles[i].in), cleantitle(a, titles[i].in, TITLE_MAX),
                titles[i].want);
+    }
+
+    // A title of only marks: emptied, never indexed past
+    expect(t, "titletext quotes", titletext(a, "\"\""), "");
+    expect(t, "titletext stars", titletext(a, "**"), "");
+
+    // A damaged log's MCP grant shorter than its prefix
+    {
+        Buf  gb(a, 256);
+        Grant g = {};
+        g.mcp = "mcp";
+        grantline(&gb, g, 1, 0);
+        expect(t, "grantline short mcp", istr(a, finish(&gb).len > 0), "1");
     }
 
     // Exactly 60 code points of two-byte characters: no ellipsis

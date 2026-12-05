@@ -202,10 +202,13 @@ static Str sselabel(Arena *a, Str name, Str mode, iz i, iz j)
 }
 
 // Chunking must not matter: split src once at every offset (empty chunks
-// at either end included), twice at every pair of offsets if it's short,
-// and into single bytes, and compare each trace with the whole one. Each
-// mode reports its first difference, labeled with the offsets.
-static void ssesplits(Test *t, Arena a, Str name, Str src, iz max, Str whole)
+// at either end included), twice at every pair of offsets if it's short
+// and pairs is set, and into single bytes, and compare each trace with
+// the whole one. Each mode reports its first difference, labeled with
+// the offsets. The pairs are quadratic in the length, and under the arena
+// checker they once took most of the unit tests' time.
+static void ssesplits(Test *t, Arena a, Str name, Str src, iz max, Str whole,
+                      b32 pairs = 1)
 {
     Arena tmp = a;
     Str   got = whole;
@@ -217,7 +220,7 @@ static void ssesplits(Test *t, Arena a, Str name, Str src, iz max, Str whole)
     }
     expect(t, sselabel(&tmp, name, ".split", at, -1), got, whole);
 
-    if (src.len <= 256) {
+    if (pairs && src.len<=256) {
         tmp = a;
         got = whole;
         at  = -1;
@@ -523,7 +526,7 @@ static void test_sse(Test *t)
             if (n < 100) {
                 Str name = sselabel(&tmp, "random", "", n, -1);
                 expect(t, sselabel(&tmp, name, ".model", -1, -1), whole, model);
-                ssesplits(t, tmp, name, src, max, whole);
+                ssesplits(t, tmp, name, src, max, whole, n<10);  // pairs: few
             } else if (whole != model) {
                 miss = n;  // keep tmp, which holds both
                 got  = whole;
@@ -672,8 +675,8 @@ static void test_sse(Test *t)
     }
 
     // Lines, types and data that grow step by step to the cap: each
-    // buffer grows at most once, so the tokenizer stays within its
-    // documented 3*max + 5 KiB of perm
+    // buffer doubles up to it, so the tokenizer stays within its
+    // documented 6*max + 5 KiB of perm
     {
         Arena tmp   = a;
         iz    max   = ((iz)1<<16) + 8;
@@ -719,7 +722,59 @@ static void test_sse(Test *t)
 
         // All three buffers reached the cap, and stopped there
         iz used = state.beg - mark;
-        expect(t, "grow.used", istr(&tmp, used/max), "3");
-        expect(t, "grow.bound", istr(&tmp, used <= 3*max+(5<<10)), "1");
+        expect(t, "grow.used", istr(&tmp, used >= 3*max), "1");
+        expect(t, "grow.bound", istr(&tmp, used <= 6*max+(5<<10)), "1");
+    }
+
+    // The same, but every growth copies, something else allocated after
+    // each feed: still within the bound
+    {
+        Arena tmp   = a;
+        iz    max   = ((iz)1<<16) + 8;
+        Arena state = carve(&tmp, 16*max);
+        byte *mark  = state.beg;
+        Sse   s     = newsse(&state, max);
+        Buf   in(&tmp, 1<<20);
+        for (iz n = 32;; n = n*3/2) {  // up to the longest line
+            n = n<max-7 ? n : max-7;
+            ssefill(&in, "event: ", n, 'e', "\n");
+            ssefill(&in, "data: ", n, 'd', "\n\n");
+            if (n == max-7) {
+                break;
+            }
+        }
+        Str src    = finish(&in);
+        iz  spacer = 0;
+        for (iz i = 0; i < src.len; i += 4096) {
+            Arena feed = tmp;
+            Str   c    = {src.data+i, src.len-i<4096 ? src.len-i : 4096};
+            ssefeed(&s, c, &feed);
+            allocbytes(&state, 1);
+            spacer++;
+        }
+        iz used = state.beg - mark - spacer;
+        expect(t, "copies.end", istr(&tmp, sseend(&s)), "0");
+        expect(t, "copies.bound", istr(&tmp, used <= 6*max+(5<<10)), "1");
+    }
+
+    // An event a little over the first buffers takes a little more, not
+    // the cap (#124: 16 MiB committed per session, for good)
+    {
+        Arena tmp   = a;
+        Arena state = carve(&tmp, 1<<20);
+        byte *mark  = state.beg;
+        Sse   s     = newsse(&state, (iz)16<<20);
+        Buf   in(&tmp, 1<<14);
+        ssefill(&in, "data: ", 3000, 'd', "\n\n");
+        Str src = finish(&in);
+        iz  n   = 0;
+        for (iz i = 0; i < src.len; i += 700) {  // split lines, too
+            Arena feed = tmp;
+            Str   c    = {src.data+i, src.len-i<700 ? src.len-i : 700};
+            n += ssefeed(&s, c, &feed).len;
+        }
+        iz used = state.beg - mark;
+        expect(t, "small.events", istr(&tmp, n), "1");
+        expect(t, "small.used", istr(&tmp, used < (32<<10)), "1");
     }
 }

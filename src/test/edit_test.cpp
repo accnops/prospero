@@ -108,6 +108,13 @@ static void test_edit(Test *t)
         expect(t, "crlf reindented", rep(a, "\xef\xbb\xbf" "a\r\n  b\r\n  c\r\n", "b\nc \n",
                                          "b\nB2\nc\n", 0),
                "\xef\xbb\xbf" "a\r\n  b\r\n  B2\r\n  c\r\n");
+
+        // Mixed files follow their majority: one stray CRLF line does
+        // not make lines added to an LF file CRLF (issue #82)
+        expect(t, "mostly lf", rep(a, "a\nb\nc\r\nd\n", "b\n", "B\nB2\n", 0),
+               "a\nB\nB2\nc\r\nd\n");
+        expect(t, "mostly crlf", rep(a, "a\r\nb\r\nc\nd\r\n", "b\n", "B\nB2\n", 0),
+               "a\r\nB\r\nB2\r\nc\nd\r\n");
     }
 
     // Ambiguity is shown, never guessed
@@ -122,6 +129,19 @@ static void test_edit(Test *t)
         expect(t, "loose ambiguous", istr(a, startswith(rep(a, "  a\nb\n    a\n", "a\n", "c\n", 0),
                                                         "!old_string matches 2 places")), "1");
         expect(t, "loose replace all", rep(a, "  a\nb\n    a\n", "a\n", "c\n", 1), "  c\nb\n    c\n");
+        {
+            // Every match, to a result past what the arena holds: told,
+            // not changed, rather than run out
+            Arena  tmp = *a;  // megabytes, given back
+            Arena *a   = &tmp;
+            Buf d(a, 1<<15), n(a, 1<<11);
+            for (i32 i = 0; i < 10000; i++) print(&d, "x\n");
+            for (i32 i = 0; i < 1000; i++)  putbyte(&n, 'y');
+            Arena   small = carve(a, 1<<22);
+            EditOut o     = editreplace(&small, finish(&d), "f.c", "x", finish(&n), 1);
+            expect(t, "replace all too large", istr(a, !o.data.data && find(o.text, "too large")>=0),
+                   "1");
+        }
     }
 
     // Fuzzy: used when clearly the place, else shown

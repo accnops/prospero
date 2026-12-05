@@ -126,6 +126,95 @@ static void test_compact(Test *t)
                istr(a, endswith(newest, taketail(all, 40))), "1");
     }
 
+    // Reasoning the agent never surfaced in a text, within each user
+    // turn, goes in, its end (issue #41)
+    {
+        // Messages of one block each, or a think and then a block
+        auto user = [&](Str text) {
+            Msg m = {};
+            m.role = ROLE_USER;
+            m.text = text;
+            return m;
+        };
+        auto said = [&](Str think, i32 type, Str text) {
+            Msg m = {};
+            m.role = ROLE_ASSISTANT;
+            Block k[2] = {};
+            k[0].type = BLOCK_THINK;
+            k[0].text = think;
+            k[1].type = type;
+            k[1].text = text;
+            k[1].name = "read";
+            k[1].args = "{}";
+            Block *p = alloc<Block>(a, 2);
+            p[0] = k[0];
+            p[1] = k[1];
+            m.blocks = {p, 2, 2};
+            return m;
+        };
+        Msg tool = testmsg(a, ROLE_TOOL, 10, {});
+
+        // Silent: every step's reasoning
+        Slice<Msg> h = {};
+        h = push(a, h, user("Find the bug."));
+        h = push(a, h, said("think one", BLOCK_CALL, {}));
+        h = push(a, h, tool);
+        h = push(a, h, said("think two", BLOCK_CALL, {}));
+        h = push(a, h, tool);
+        Str s = transcript(a, tmp, h, 0, h.len, 0);
+        expect(t, "silent one", istr(a, find(s, "[assistant reasoning]\nthink one\n") > 0), "1");
+        expect(t, "silent two", istr(a, find(s, "[assistant reasoning]\nthink two\n") > 0), "1");
+
+        // A reply later in the turn surfaces what came before it
+        h = push(a, h, said("think three", BLOCK_TEXT, "Found it."));
+        s = transcript(a, tmp, h, 0, h.len, 0);
+        expect(t, "said", istr(a, find(s, "[assistant reasoning]")), "-1");
+
+        // A new user turn starts again: the earlier turn's silence kept
+        Slice<Msg> g = {};
+        g = push(a, g, user("Find the bug."));
+        g = push(a, g, said("think one", BLOCK_CALL, {}));
+        g = push(a, g, tool);
+        g = push(a, g, user("And?"));
+        g = push(a, g, said("think two", BLOCK_TEXT, "Here."));
+        s = transcript(a, tmp, g, 0, g.len, 0);
+        expect(t, "turn kept", istr(a, find(s, "think one") > 0), "1");
+        expect(t, "turn said", istr(a, find(s, "think two")), "-1");
+
+        // In one message: reasoning after its text is kept
+        Slice<Msg> f = {};
+        f = push(a, f, user("Go."));
+        Msg m = said("before", BLOCK_TEXT, "Reading.");
+        Block *p = alloc<Block>(a, 3);
+        p[0] = m.blocks[0];
+        p[1] = m.blocks[1];
+        p[2].type = BLOCK_THINK;
+        p[2].text = "after";
+        m.blocks = {p, 3, 3};
+        f = push(a, f, m);
+        s = transcript(a, tmp, f, 0, f.len, 0);
+        expect(t, "message before", istr(a, find(s, "before")), "-1");
+        expect(t, "message after", istr(a, find(s, "[assistant reasoning]\nafter\n") > 0), "1");
+
+        // Long reasoning: its end, marked as cut
+        Buf lb(a, 5000);
+        for (i32 i = 0; i < 400; i++) print(&lb, "pondering ");
+        print(&lb, "so the fix is in parse.c");
+        Slice<Msg> l = {};
+        l = push(a, l, user("Go."));
+        l = push(a, l, said(finish(&lb), BLOCK_CALL, {}));
+        s = transcript(a, tmp, l, 0, l.len, 0);
+        expect(t, "long end", istr(a, find(s, "so the fix is in parse.c\n") > 0), "1");
+        expect(t, "long cut", istr(a, find(s, "[assistant reasoning]\n[... ") > 0), "1");
+        expect(t, "long bounded", istr(a, s.len < 3000), "1");
+
+        // The prompt says what it is only when there is some
+        Str with = summaryprompt(a, {}, s, 300, {}, 0);
+        Str none = summaryprompt(a, {}, "[user]\nhi\n\n", 300, {}, 0);
+        expect(t, "prompt with", istr(a, find(with, "unseen by the user") > 0), "1");
+        expect(t, "prompt none", istr(a, find(none, "unseen by the user")), "-1");
+    }
+
     // The request: text only, the template, the previous summary
     {
         ModelConf mc = {};
@@ -136,6 +225,11 @@ static void test_compact(Test *t)
         expect(t, "summary request parses", istr(a, d.ok), "1");
         expect(t, "summary no tools",
                istr(a, jsonget(d.root, "tools")->type == JSON_MISSING), "1");
+        expect(t, "summary cached",
+               istr(a, jsonget(d.root, "cache_prompt")->type == JSON_MISSING), "1");
+        Str  lone = encodesummary(a, tmp, &mc, "old", "[user]\nhi\n\n", 300, {}, 0, 0);
+        Json *cp  = jsonget(jsonparse(a, lone).root, "cache_prompt");
+        expect(t, "summary oneoff", istr(a, cp->type==JSON_BOOL && !cp->boolean), "1");
         Json *msgs = jsonget(d.root, "messages");
         expect(t, "summary system", takehead(jsonstr(jsonget(jsonat(msgs, 0), "content")), 30),
                "You summarize a coding session");
@@ -235,6 +329,10 @@ static void test_compact(Test *t)
                "T\n\n## Files (kept by the harness)\n- wrote y.c\n- wrote x.c\n"
                "- read x.c");
         expect(t, "withfiles none", withfiles(a, "T", {}), "T");
+        Str text = clone(a, "T");
+        Str bare = withfiles(a, text, {});
+        expect(t, "withfiles none copied", bare.data==text.data ? Str("in place")
+                                                                : Str("copied"), "copied");
         Slice<Str> many = {};
         for (i32 i = 0; i < COMPACT_FILES+5; i++) {
             many = addfile(a, many, istr(a, i));
@@ -242,5 +340,75 @@ static void test_compact(Test *t)
         many = addfile(a, many, "3");
         expect(t, "files kept", istr(a, many.len), istr(a, COMPACT_FILES));
         expect(t, "files newest", many[many.len-1], "3");
+    }
+
+    // A plan approved with a clean context: the harness's checkpoint
+    {
+        Slice<Msg> h = {};
+        Msg nudge = {};
+        nudge.role = ROLE_USER;
+        nudge.text = "A REMINDER";
+        Msg mine = {};
+        mine.role = ROLE_USER;
+        mine.user = 1;
+        mine.text = "  First, do not commit.  ";
+        h = push(a, h, mine);
+        h = push(a, h, testmsg(a, ROLE_ASSISTANT, 0, "read"));
+        h = push(a, h, nudge);
+        mine.text = "Second.";
+        h = push(a, h, mine);
+        PlanClear pc = {};
+        pc.prev     = "## Goal\nOLD GOAL\n\n## Progress\nOLD PROGRESS";
+        pc.plan     = "# Plan\n\n- PLANNED";
+        pc.planfile = "/s/plan.md";
+        pc.todo     = 1;
+        Str  s  = planclearsummary(a, h, &pc);
+        auto in = [&](Str x) { return find(s, x)>=0 ? Str("in") : Str("out"); };
+        expect(t, "planclear goal", istr(a, hasgoal(s)), "1");
+        expect(t, "planclear first", in("<user-message>\nFirst, do not commit.\n</user-message>"), "in");
+        expect(t, "planclear order", istr(a, find(s, "First,") < find(s, "Second.")), "1");
+        expect(t, "planclear no nudge", in("REMINDER"), "out");
+        expect(t, "planclear prev goal", in("OLD GOAL"), "in");
+        expect(t, "planclear prev progress", in("OLD PROGRESS"), "out");
+        expect(t, "planclear plan", in("also in /s/plan.md:\n\n# Plan\n\n- PLANNED"), "in");
+        expect(t, "planclear todo", in("todo_write"), "in");
+
+        // Again, after a plan's checkpoint: its user's words, not its
+        // plan, which was carried out, nor its intro twice
+        PlanClear pc2 = {};
+        pc2.prev     = s;
+        pc2.plan     = "# Plan two";
+        pc2.planfile = "/s/plan.md";
+        Str  s2  = planclearsummary(a, h, &pc2);
+        auto in2 = [&](Str x) { return find(s2, x)>=0 ? Str("in") : Str("out"); };
+        auto n2  = [&](Str x) {
+            i64 n = 0;
+            for (iz at = find(s2, x); at >= 0; n++) {
+                iz next = find(cuthead(s2, at+1), x);
+                at = next<0 ? -1 : at+1+next;
+            }
+            return istr(a, n);
+        };
+        expect(t, "planclear again first plan", in2("PLANNED"), "out");
+        expect(t, "planclear again plan", in2("# Plan two"), "in");
+        expect(t, "planclear again words", in2("First, do not commit."), "in");
+        expect(t, "planclear again intro", n2("The user approved the plan below"), "1");
+        expect(t, "planclear again sections", n2("## Approved plan"), "1");
+        expect(t, "planclear again next", n2("## Next steps"), "1");
+
+        // Too long to repeat, many messages: the file named, the oldest left out
+        Slice<Msg> many = {};
+        mine.text = testmsg(a, ROLE_USER, 6000, {}).text;
+        for (i32 i = 0; i < 6; i++) {
+            many = push(a, many, mine);
+        }
+        pc = {};
+        pc.planfile = "/s/plan.md";
+        s = planclearsummary(a, many, &pc);
+        expect(t, "planclear file", in("In /s/plan.md, too long to repeat here"), "in");
+        expect(t, "planclear dropped", in("(3 older ones left out)"), "in");
+        expect(t, "planclear cut", in("bytes omitted"), "in");
+        expect(t, "planclear no prev", in("summary of the conversation before"), "out");
+        expect(t, "planclear no todo", in("todo_write"), "out");
     }
 }

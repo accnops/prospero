@@ -1,6 +1,8 @@
 // The GUI's embedded fonts, and which characters they have
 //
-// Prose is Roboto Medium, code JetBrains Mono. Roboto lacks most of the
+// Prose is Roboto Medium, bold prose Roboto Bold (a real face: FreeType's
+// synthetic bold, a fraction of a pixel wider, blurred at 1x), code
+// JetBrains Mono, its bold synthetic. Roboto lacks most of the
 // symbols models write in prose (arrows, check marks, box drawing), so
 // each Roboto face falls back on JetBrains Mono, and both on small
 // subsets of Noto Sans Symbols 2 and Noto Sans Math for what neither has
@@ -33,6 +35,9 @@
 static u8 const robotottf[] = {
     #embed "../assets/Roboto-Medium.ttf"
 };
+static u8 const robotoboldttf[] = {
+    #embed "../assets/Roboto-Bold.ttf"
+};
 static u8 const monottf[] = {
     #embed "../assets/JetBrainsMono-Regular.ttf"
 };
@@ -55,6 +60,7 @@ static u8 const emojittf[] = {
 // Prose's fallbacks after Roboto, in order: JetBrains Mono, then the
 // symbol subsets, which are also code's fallbacks.
 static Str fontroboto()  { return {(u8 *)robotottf, countof(robotottf)}; }
+static Str fontbold()    { return {(u8 *)robotoboldttf, countof(robotoboldttf)}; }
 static Str fontmono()    { return {(u8 *)monottf, countof(monottf)}; }
 static Str fontsymbols() { return {(u8 *)symbolsttf, countof(symbolsttf)}; }
 static Str fontmath()    { return {(u8 *)mathttf, countof(mathttf)}; }
@@ -76,28 +82,33 @@ static Str fontemoji()   { return {(u8 *)emojittf, countof(emojittf)}; }
 #define ICON_TERMINAL   "\xee\xaa\x85"  // U+EA85
 #define ICON_DISCONNECT "\xee\xab\x90"  // U+EAD0, debug-disconnect
 #define ICON_STOP       "\xee\xab\x97"  // U+EAD7, debug-stop
+#define ICON_PAUSE      "\xee\xab\x91"  // U+EAD1, debug-pause
+#define ICON_CONTINUE   "\xee\xab\x8f"  // U+EACF, debug-continue
 #define ICON_FOLDER     "\xee\xab\xb7"  // U+EAF7, folder-opened
 #define ICON_PLUG       "\xee\xac\xad"  // U+EB2D
 #define ICON_REFRESH    "\xee\xac\xb7"  // U+EB37
 #define ICON_TOOLS      "\xee\xad\xad"  // U+EB6D
 #define ICON_SHELL      "\xee\xaf\x8a"  // U+EBCA, terminal-bash
 #define ICON_COPY       "\xee\xaf\x8c"  // U+EBCC
+#define ICON_PLAY       "\xee\xac\xac"  // U+EB2C
 #define ICON_SEND       "\xee\xb0\x8f"  // U+EC0F
 #define ICON_ATTACH     "\xee\xb0\xb4"  // U+EC34
 #define ICON_UP         "\xee\xaa\xa1"  // U+EAA1, arrow-up
 #define ICON_SESSION    "\xee\xab\x87"  // U+EAC7, comment-discussion
 #define ICON_SORT       "\xee\xad\x95"  // U+EB55, sort-precedence
+#define ICON_TREE       "\xee\xae\x86"  // U+EB86, list-tree
 #define ICON_ARCHIVE    "\xee\xaa\x98"  // U+EA98
 #define ICON_UNARCHIVE  "\xee\xb1\xb6"  // U+EC76
 #define ICON_GRIPPER    "\xee\xac\x84"  // U+EB04
 #define ICON_NEWFOLDER  "\xee\xaa\x80"  // U+EA80, new-folder
+#define ICON_SHIELD     "\xee\xad\x93"  // U+EB53
 
 // Their characters, for the unit tests
 static Str fonticonsused =
     ICON_ADD ICON_TRASH ICON_HISTORY ICON_CHECK ICON_DISCARD ICON_EXTERNAL ICON_LIGHTBULB ICON_INFO ICON_CLOSE ICON_FILE ICON_REPLY
-    ICON_TERMINAL ICON_DISCONNECT ICON_STOP ICON_FOLDER ICON_PLUG
-    ICON_REFRESH ICON_TOOLS ICON_COPY ICON_SEND ICON_ATTACH ICON_UP ICON_SESSION ICON_SORT
-    ICON_ARCHIVE ICON_UNARCHIVE ICON_GRIPPER ICON_NEWFOLDER;
+    ICON_TERMINAL ICON_DISCONNECT ICON_STOP ICON_PAUSE ICON_CONTINUE ICON_FOLDER ICON_PLUG
+    ICON_REFRESH ICON_TOOLS ICON_COPY ICON_SEND ICON_ATTACH ICON_UP ICON_SESSION ICON_SORT ICON_TREE
+    ICON_ARCHIVE ICON_UNARCHIVE ICON_GRIPPER ICON_NEWFOLDER ICON_PLAY ICON_SHIELD;
 
 // Symbols models commonly write in prose: arrows, check marks and
 // crosses, bullets, math, shapes, ballot boxes, keyboard symbols, box

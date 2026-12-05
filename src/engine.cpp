@@ -89,7 +89,15 @@
 //
 // Locks: each session's directory has a lock file, held while a process
 // has the session open. A second process opens it read-only: it replays
-// and lists, but refuses anything that would write.
+// and lists, but refuses anything that would write. While open, it
+// follows the log for what the holder writes, and says when the holder
+// lets go (released), after which an open takes it over (logtail).
+//
+// Files of this machine for a frontend (fs.read, fs.stat and dir) are
+// read on fswork.cpp's workers, never on this thread, so that a dead
+// mount stops nothing here; their replies may come before those of
+// commands sent earlier. Quitting answers any still out, waiting for
+// none.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -102,7 +110,9 @@ enum : u32 {
     MAIL_GIT,         // git's answer for a repository (git.cpp)
     MAIL_WORKTREE,    // a worktree job's answer (worktree.cpp)
     MAIL_CTR,         // a container job's answer, for subagents (hostlink.cpp)
+    MAIL_FS,          // an fs.read, fs.stat or dir job's end (fswork.cpp)
 };
+static_assert(MAIL_FS == 108);
 
 enum : i64 {
     MS           = 1000,          // in os_ticks units (microseconds)
@@ -118,9 +128,14 @@ enum : i64 {
     ERRBODY_MAX  = 64 << 10,
     MODELS_MAX   = 8 << 20,
     LOG_MAX      = (i64)1 << 30,
-    SSE_MAX      = 16 << 20,      // longest line or event of a stream
+    // Longest line or event of a stream. Its line, data and type buffers
+    // each grow toward it by doubling in the attempt region, which is
+    // 32 MiB in a 32-bit build (newsession): a sixteenth there, or a
+    // broken stream's long lines exit the engine.
+    SSE_MAX      = sizeof(void *)==8 ? 16 << 20 : 2 << 20,
     QUIT_WAIT    = 5*SEC,         // for turns to end after quit
     LIVE_EVERY   = 1*SEC,         // live records while a request runs
+    TAIL_EVERY   = 1*SEC,         // a read-only session's log read again
     TITLE_MAX    = 60,            // code points
     RENAME_MAX   = 120,           // code points of a title from the user
     GROUP_MAX    = 120,           // bytes of a group's name
@@ -129,8 +144,11 @@ enum : i64 {
     SNAPSHOT_MAX = 256 << 10,     // bytes of text in a snapshot
     QUEUE_SHOW   = 4 << 10,       // bytes of a queued message a queue shows
     FILECMD_MAX  = 1 << 20,       // bytes of a file a file command gives
+    PLAN_MAX     = 256 << 10,     // bytes of a plan put to the user (the Plan pane's too)
+    PLAN_INLINE  = 64 << 10,      // and repeated to the agent on approval
     DIRCMD_MAX   = 2000,          // entries a dir command gives
     DIRCMD_BYTES = 256 << 10,     // and bytes of their names
+    FSSTAT_MAX   = 64,            // paths an fs.stat command takes
     PARK_IDLE    = 7*60*SEC,      // idle this long, a session is parked
     TASK_SOFT    = 200,           // a subagent's requests, by default
     HOP_MAX      = 8,             // messages since user input that wake
@@ -162,11 +180,12 @@ enum : i32 {
     S_WORKTREE,  // waiting for git to make its worktree, before a turn
     S_RELAY,     // waiting for a computer to relay its model calls
     S_AUTH,      // waiting for its endpoint's sign-in to be refreshed
+    S_PAUSED,    // the user paused it before its next request (pause)
 };
 
 static Str statenames[] = {
     "idle", "discover", "waiting", "streaming", "error", "backoff", "tool",
-    "ask", "queued", "task", "mcp", "worktree", "relay", "auth",
+    "ask", "queued", "task", "mcp", "worktree", "relay", "auth", "paused",
 };
 
 enum : i32 {
@@ -186,6 +205,7 @@ enum : i32 {
     T_PARK,      // idle so long: free its memory
     T_DESK,      // the desktop helper's answer is due
     T_RELAY,     // no computer relayed its calls in time: the turn ends
+    T_TAIL,      // read-only: what its holder logged since (logtail)
     T_COUNT,
 };
 
@@ -220,16 +240,23 @@ static_assert(countof(nudgeinfo) == N_COUNT);
 enum : i32 {
     REQ_CHAT,     // what a request is for: a step of the turn
     REQ_COMPACT,  // a summary of older messages
+    REQ_TITLE,    // the session's title, after its turn (aside)
+    REQ_SEARCH,   // a web search an Anthropic model makes (Owed only)
+    REQ_WARM,     // the next turn's prefix, prefilled as the user types (aside)
 };
+
+static Str reqnames[] = {"chat", "compact", "title", "search", "warm"};
+
 
 enum : i32 {
     CW_THRESHOLD, // why a compaction: the prompt reached the threshold
     CW_OVERFLOW,  // the server rejected the prompt as too long
     CW_MANUAL,    // the user asked for one (compact)
+    CW_PLAN,      // a plan approved with a clean context (planclear)
     CW_COUNT,
 };
 
-static Str cwnames[] = {"threshold", "overflow", "manual"};
+static Str cwnames[] = {"threshold", "overflow", "manual", "plan"};
 static_assert(countof(cwnames) == CW_COUNT);
 
 enum : i32 {
@@ -269,23 +296,77 @@ static i32 modefind(Str name)
     return -1;
 }
 
+// An "always allow" from the user, or a grant from the Permissions pane:
+// a path (a directory, or a file) the file tools may use from then on,
+// for reads alone or for writes too, or a class of desktop actions, in
+// the session and every session of its tree (see "Grants").
+struct Grant {
+    Str path;   // null for a desktop, MCP or web grant
+    b32 write;
+    u32 desk;   // a desktop grant's class, as its bit (1<<DESKC_*)
+    Str mcp;    // an MCP tool's name (mcp__SERVER__TOOL), or every tool
+                // of a server (mcp__SERVER)
+    Str web;    // "search" for every search, "fetch" for every page of
+    Str host;   // a host; for an MCP grant, its server's url by its
+                // SHA-256 (mcpurlkey), as it holds only while that stays
+    Str image;  // a container image subagents may run in (the task tool's)
+    b32 pane;   // given in the Permissions pane, not by an ask's answer:
+                // the agent is told of it (grantheed)
+};
+
 // Something for the agent to read before its next request: a job that
 // ended, files rewound, instructions for a directory, skills changed,
 // the mode, a message from another session, the report of a subagent
-// in the background.
+// in the background, its permissions changed.
+// What a session's model requests cost at the prices known (price.cpp):
+// its own and its subagents', as a task's or a notice's report carries
+struct Spend {
+    i64 usd;       // microusd, for the requests with a price
+    i64 unpriced;  // requests with no price known
+    b32 has;       // reported at all (a report from before costs: not)
+};
+
+// A background subagent's spend, by its sid: a rewind delivers its
+// notice again, which must not count twice
+struct KidSpend {
+    Str   sid;
+    Spend sp;
+};
+
+// A finished request's usage, priced, for the next record to carry, else
+// a usage record of its own (flushowed)
+struct Owed {
+    b32   has;
+    i32   purpose;   // REQ_*
+    Usage u;
+    i64   microusd;  // -1: no price known
+};
+
 struct Notice {
     Str kind;    // "job", "rewind", "instructions", "skills", "budget",
-                 // "mode", "message", "task", "shell"
+                 // "mode", "message", "task", "shell", "terminal",
+                 // "grants", "mcp", "mcp.lazy"
     Str text;
     i64 job;     // for "job"
     i32 mode;    // for "mode": MODE_*, the one it tells
     Shell shell; // for "shell": the one it tells
     b32 skills;  // its record lists the skills the agent knows now
+    b32 lazy;    // its record lists the MCP servers to open (mcp_lazy)
     Str from;    // for "message": the sender's sid and title; for
     Str ftitle;  // "task": the subagent's
     Str host;    // and for "task", its host, if another
     i32 hop;     // and its hop count (see "Messages")
     Slice<Str> urls;  // for "task": its report's URLs the subagent saw
+    Spend spend;      // and what it and its subagents spent
+    i64 tid;     // for "terminal": the terminal a Run ran in, its exit
+    i32 code;    // (-1 for its tab closed while it ran, 128+N for
+    i64 ms;      // signal N), how long it ran, and its text's hash, by
+    u64 key;     // which a newer one replaces it
+    Slice<Grant> grants;  // for "grants": what the agent knows of once
+    Slice<Str>   denies;  // told, whole (grantheed)
+    i64 queued;  // the log's seq when queued: a rewind gives back one
+                 // queued before the turn it rewinds (cutnotices)
+    i64 recut;   // the cut that gave it back, which an uncut takes back
 };
 
 enum : i32 {
@@ -318,6 +399,7 @@ struct Job {
     i64   n;         // number within the session, from 1
     Str   call;
     Str   command;
+    Str   desc;      // the agent's name for it, or null
     Str   spill;     // absolute
     Str   rel;       // relative to the session directory
     Proc *proc;
@@ -392,7 +474,10 @@ struct TaskRun {
     u64 far;     // a subagent on another host: its HostKid's serial
     Str host;    // and that host's name
     i64 took;    // ticks it worked, once it reported or was cancelled
+    Str spent;   // its context and requests (taskspent), once reported
+    Str wtline;  // what it left in its worktree, if it had one (wtcheckline)
     Slice<Str> urls;  // the report's URLs the subagent saw (webvouch)
+    Spend spend;      // what it and its subagents spent, once reported
 };
 
 // A session parked while idle (park): what its log does not hold, for
@@ -405,6 +490,12 @@ struct Parked {
     b32 attended;
     b32 closed;
     b32 forget;
+    Str blwhich;   // a built-in endpoint that may hold a sequence of its
+                   // (Session.blwhich), else null
+    i64 blpeer;    // and the computer it went to (Session.blpeer)
+    b32 compacted; // its "compacted" notice waits for the next prompt,
+    i64 cqueued;   // queued at this seq, given back by cut crecut, if
+    i64 crecut;    // any (cutnotices)
 };
 
 struct Endpoint {
@@ -460,10 +551,34 @@ struct ShellRun {
     b32  nojob;     // timed out with too many jobs to move it to one
     i32  tool;      // TOOL_SHELL, or TOOL_GREP or TOOL_GLOB searching
     Str  command;   // the shell's
+    Str  desc;      // and its description, should it become a job
     Str  root;      // a search's directory, normalized
     Str  pattern;   // a search's, as given
     Str  glob;      // grep's file filter, or glob's pattern
     b32  fold;      // grep ignore_case
+    // bash (builtin), whose directory carries (decisions.md, 2026-11-24)
+    b32  carried;   // the carry applies to it
+    Str  startdir;  // where it started
+    Str  state;     // absolute: the state file it leaves, foreground only
+    // A [command]'s program, run as the shell's commands are (cmdcall)
+    b32  cmd;
+    Slice<Str> writes;  // its write values, and the configuration's files
+                        // they hold, for cfgwrote
+    b32  any;           // its words went as given (an any placeholder)
+};
+
+// A [command NAME] a session offers (cmdoffer), as its prefix has it:
+// each call takes it up again (cmdkept), and refuses it if the
+// configuration since says otherwise.
+struct CmdTool {
+    Str        name;
+    Str        prog;     // resolved: absolute, lexical
+    Str        value;    // its program setting as written, empty for NAME
+    Str        desc;
+    Slice<Str> forms;    // its usage lines, raw, in file order
+    i64        timeout;  // seconds
+    b32        writes;   // a form has a write placeholder
+    i32        readonly; // its readonly setting: -1 unset (by its usage), 0 or 1
 };
 
 // A session's desktop helper (deskrun), while it runs.
@@ -508,9 +623,43 @@ struct WebRun {
     i32         conts;     // Anthropic: pause_turn continuations
     i32         more;      // Anthropic, or relayed: searches past the first
     b32         retried;
-    WebHits     acc;       // Anthropic: the replies so far
+    WebHits     acc;       // Anthropic: the replies so far, their usage
+                           // too if they failed (websearched)
+    Owed        relayuse;  // relayed: the usage the computer reported
     Str         model;     // Anthropic: the search model, at ep
     Endpoint    ep;
+};
+
+static Str relaysession(WebRun *w);  // relay.cpp: a relayed call's session id
+
+// A fetch of a skill that the computer a thin engine relays to shares
+// (relay://skill/NAME), for a session's skill tool or for the frontend
+// (skill.fetch), before a prompt invokes it: see "Skills relayed".
+struct SkillFetch {
+    SkillFetch *next;
+    Region     *mem;
+    Arena       arena;
+    struct Session *s;
+    Str         name;
+    Str         from;     // the computer's name
+    i64         peer;
+    EHttp      *http;
+    u64         hid;      // its records'
+    i32         status;
+    Buf         body;
+    b32         over;     // the body passed SKILL_FETCHMAX: cancelled
+    b32         retried;  // once, after the computer's connection broke
+    i64         by;       // its deadline, in ticks
+    i64         cmd;      // a skill.fetch's id, else 0, the skill tool's
+    Str         args;     // the tool's arguments
+};
+
+// The copy of a relayed skill that a session's last fetch of it made.
+struct SkillCopy {
+    Str name;
+    Str dir;
+    Str from;
+    b32 cut;  // SKILL.md alone: the rest was too large
 };
 
 // A page web_fetch read, kept for reading on (offset) without asking or
@@ -577,22 +726,10 @@ struct Ask {
     i64       deadline; // epoch ms, as the frontends have it, or 0
     i64       delay;    // ticks: the deadline's, which a touch starts over
     b32       held;     // the user chose to wait for it: no deadline (ask.hold)
-};
-
-// An "always allow" from the user: a path (a directory, or a file) the
-// file tools may use from then on, for reads alone or for writes too,
-// or a class of desktop actions, in the session and every session of
-// its tree (see "Grants").
-struct Grant {
-    Str path;   // null for a desktop, MCP or web grant
-    b32 write;
-    u32 desk;   // a desktop grant's class, as its bit (1<<DESKC_*)
-    Str mcp;    // an MCP tool's name (mcp__SERVER__TOOL), or every tool
-                // of a server (mcp__SERVER)
-    Str web;    // "search" for every search, "fetch" for every page of
-    Str host;   // a host; for an MCP grant, its server's url by its
-                // SHA-256 (mcpurlkey), as it holds only while that stays
-    Str image;  // a container image subagents may run in (the task tool's)
+    Str       cmd;      // a command's path ask: its name, else null
+    Str       cmdwho;   // and "NAME's read" or "NAME's write", as the
+                        // guard's texts name the tool
+    i32       cmdslot;  // and the path's index among the call's paths
 };
 
 // A summary compaction under way (REQ_COMPACT).
@@ -611,6 +748,18 @@ struct Compact {
     iz        rejected;  // of the first one rejected, 0 if none
     i64       toolong;   // tokens of a summary over COMPACT_SUMMAX, 0 if none
     i64       began;     // ticks
+};
+
+// A title being made for the session (REQ_TITLE), by the titler, or by
+// the session's own model on its conversation so far (fork), which
+// shares that conversation's cached prefix.
+struct Titler {
+    Endpoint  ep;
+    Str       model;
+    ModelConf mc;
+    b32       fork;
+    i64       began;  // ticks
+    i32       yields; // times stopped for another's request (titleyield)
 };
 
 // A message from the user waiting to be taken in, which the user may
@@ -674,7 +823,14 @@ struct Session {
                             // instructions, memory and prefix wait for it
     Str          scratch;   // its scratch directory, null if none: a
                             // subagent's is its parent's
-    Slice<Grant> grants;    // "always allow" answers, inherited too
+    Slice<Grant> grants;    // "always allow" answers, inherited too, and
+                            // the Permissions pane's
+    Slice<Str>   denies;    // paths the user keeps the file tools out of
+                            // (the Permissions pane): holes in the guard
+    Slice<Grant> grantsheard;  // the grants the agent knows of, and the
+    Slice<Str>   deniesheard;  // denies (grantheed)
+    b32          grantsagain;  // told set forgotten by a summary: the
+                               // next notice says what holds (grantforget)
     Str          model;
     Str          title;
     b32          usertitle;  // the user named it (rename), not its prompt
@@ -683,7 +839,13 @@ struct Session {
     ModelInfo    info;
     b32          discovered;  // this turn
     Str          system;
-    Str          tools;
+    Str          tools;      // the prefix's, then those that joined it
+    Str          toolsbase;  // the prefix's alone, as logged (logprefix)
+    Slice<ToolAdd> tooladds; // those that joined since, in order (mcpjoin)
+    Slice<Str>   inlineno;   // Anthropic models that refused tools inline,
+                             // learned by this process (failstep)
+    Str          inlined;    // the model of the attempt in flight, if it
+                             // sent tools inline
     ToolEnv      te;         // te.shell: the shell commands run in now
     Str          shellwarn;  // [tools] shell was not found (buildprefix)
     Shell        shellpre;   // the shell the prefix describes
@@ -692,11 +854,22 @@ struct Session {
     Shell        shellfrom;  // a subagent's: its parent's, to start in
     b32          shellset;   // a shell record replayed (loadsession)
     b32          shelluser;  // the user switched it, untold
+    // bash (builtin)'s carry (decisions.md, 2026-11-24): where its next
+    // command starts, and with whose exports. A tool.end records each
+    // change (toolend), so replay and rewind follow it.
+    Str          shcwd;      // native, real; empty: the session folder
+    Str          shpwd;      // its logical form, for PWD; may be empty
+    Str          shenv;      // out/NAME.state, the exports; empty: none
+    b32          shdirty;    // changed during this call, for its tool.end
+    Str          shnote;     // what the call's result says of it
     Guard        guard;
     EventLog     log;
     iz           lock;       // os_lockfile handle, -1 if not held
     b32          readonly;   // another process holds the lock, or kept
     Str          kept;       // the container it ran in, gone (ctrkeep)
+    i64          tailoff;    // read-only: its log read up to here (logtail)
+    b32          tailing;    // read-only and open: its log is followed
+    b32          tailfree;   // the holder let go, told so (released)
     b32          attended;   // a frontend that can answer asks has it open
     Slice<Msg>   history;
     i32          state;
@@ -717,11 +890,19 @@ struct Session {
     u64          lastset;    // hash of the last step's calls
     i32          setrepeat;
     u64          seen;       // what the last step's desktop looks saw
+    u64          termseen;   // what the last read_terminal showed, hashed
     b32          blocked;    // this step's calls repeat too often
     b32          progressed; // a tool succeeded this step
     b32          contnext;   // nudge to continue after the tools
     b32          lengthcut;  // the response stopped at the length limit
     b32          cancelled;
+    b32          paused;     // the user paused it (pause): no request until
+                             // continue, nor a prompt to it while idle
+    b32          endcut;     // its last turn ended cut short (not done):
+                             // continue goes on from it
+    b32          turncompact;// this turn is /compact's: never cut short
+    b32          asis;       // the history ends with a pause_turn response,
+                             // sent back as it is: no note after it
     Slice<Queued> queued;    // prompts waiting for the turn to end
     Slice<Queued> steers;    // input for the next step: asks yield to it
     i64          queueid;    // the latest queued's id
@@ -753,6 +934,8 @@ struct Session {
                                  // (a PDF's), each a file under out/
     DeskRun      desk;       // the desktop helper
     WebRun      *web;        // the web call running, if one is
+    SkillFetch  *skillcall;  // the skill tool's fetch, if one runs
+    Slice<SkillCopy> skillcopies;  // in perm: each relayed skill's last copy
     Proc        *proc;
     u64          procid;
     ShellRun     sh;
@@ -766,10 +949,24 @@ struct Session {
     i64          thinkfrom;  // seq of the latest compaction, which leaves
                              // older reasoning bound to what it changed
     Compact      cp;         // with REQ_COMPACT
+    Titler       tt;         // with REQ_TITLE
+    b32          aside;      // an idle-time request (a title, a warm)
+                             // holds the slot, while the session is idle
+                             // as far as all else can tell (busy, live):
+                             // a turn stops it
+    i64          warmseq;    // the log's seq last warmed (warmstart)
+    b32          titled;     // by a model, or the user: never again
+    i32          titletries; // in this process
     b32          compactnext;  // the turn compacts, as asked (compact)
     Str          cpfocus;    // and what to keep of it
+    b32          planclear;  // the plan approved with a clean context:
+                             // cleared once the step's calls end
+    Str          planctext;  // the plan as approved, null for its file
     i64          ctxhint;    // the window as the log last gave it, shown
                              // until discovery tells (gauge)
+    i64          ovctx;      // the window a server gave in refusing a
+                             // prompt as too long, this model's, logged
+                             // (overflow_ctx) to hold when reopened
     i32          overflows;  // this step's prompts rejected as too long
     i64          ovsize;     // tokens of the first, 0 if none
     Overflow     ovinfo;     // the sizes the latest rejection gave
@@ -785,6 +982,9 @@ struct Session {
     Str          home;       // the primary endpoint (name or URL)
     Str          homemodel;  // and model
     i32          target;     // 0 for the primary, else 1 + fallback index
+    // Effort, as the user picked it (effort)
+    i32          effort;     // effortnames index, 0: the model's own
+    Str          effinfo;    // the effort record as last logged (effortkey)
     i64          homeat;     // ticks: the primary may be tried again
     i64          slowfrom;   // ticks: the slow retries began, 0 if none
     i32          slown;      // slow waits so far
@@ -798,9 +998,17 @@ struct Session {
     b32          noctl;      // the endpoint cannot: cancel instead
     // Relayed model calls (relay.cpp)
     i64          relaypeer;  // the computer chosen last, 0 if none
+    Str          blwhich;    // the built-in endpoint (name or URL) whose
+                             // model may hold a sequence for its sid,
+                             // told to forget it once it is dead (blforget)
+    i64          blpeer;     // the computer serving it then, 0 if unknown
     u8           relayby[64];  // its name, for live
     i32          relaybylen;
     i32          relaylost;  // calls lost in a row before visible output
+    // Images an endpoint refused (refuseimage)
+    i64          reqseq;     // the log's seq when the last step was sent
+    i64          okseq;      // and when the last one taken was (200),
+                             // 0 since the session opened
     // A chatgpt endpoint's sign-in (epauth)
     u64          authsent;   // the access token sent last, hashed
     u64          authstale;  // the one refused (401), to be refreshed
@@ -825,6 +1033,9 @@ struct Session {
     // The todo list
     Slice<TodoItem> todos;
     i32          mutations;  // mutating calls since the list changed
+    i64          todoseq;    // the record that last gave the agent the
+                             // list's items: a todo_write, its error, a
+                             // nudge that listed them
     // Plan mode and Bypass mode
     i32          mode;       // MODE_*, its own: a subagent's Bypass is
                              // its parent's (bypassing)
@@ -852,6 +1063,9 @@ struct Session {
     // Roles and subagents
     Str          role;       // the role's name, empty if none
     Str          rolepr;     // its prompt, in the system prompt
+    Str          loadskills; // skills loaded in its prefix, by name (skillsload)
+    Str          loadwarn;   // those not loaded, and why (buildprefix)
+    Slice<Str>   loaddirs;   // the loaded ones' directories, to grant
     i32          depth;      // 0 for a session of the user's
     Str          psid;       // a subagent's parent, else empty
     Str          pcall;      // and the call that started it
@@ -862,10 +1076,14 @@ struct Session {
     Str          rrelay;     // and its link's token: its offer relays this
     Session     *parent;     // the parent, while both are in memory
     b32          intask;     // the parent waits for this one's report
+    b32          wtcheck;    // and git checks its worktree first (wtchecked)
     b32          bgtask;     // or no longer: the user moved it to the
                              // background, and the report goes to psid
                              // as a notice (bgreport)
     i64          treqs;      // requests made for the task
+    i64          tpeak;      // the most context a request of it sent, est.
+    i64          tsumms;     // its compactions by summary
+    i64          tbegan;     // epoch ms it began
     Slice<TaskRun> tasks;    // the subagents of the calls running
     Slice<TaskAsk> taskasks; // the user's answers for the task calls about
                              // to start, by call (taskasks)
@@ -883,7 +1101,11 @@ struct Session {
     Slice<McpTool>    mcptools;   // offered, as its prefix has them
     Slice<McpServer *> mcpsrvs;   // the servers it offers
     Str          mcpfilter;  // its role's tools, null for every MCP tool
-    b32          mcpfixed;   // its tools were fixed by a request
+    b32          mcpfixed;   // a request used its prefix (sendchat)
+    Slice<Str>   mcpopen;    // lazy servers the agent opened, whose tools
+                             // it has (open_mcp_server)
+    b32          mcpopening; // the call running opens mcpsrv, not calls it
+    Str          mcplazyon;  // the servers to open, as its prefix lists them
     Slice<Str>   mcpwarned;  // servers whose failure it was told
     McpServer   *mcpsrv;     // the server of the call running, if MCP's
     i64          mcpcall;    // that call's request id, -1 until it is sent
@@ -895,6 +1117,11 @@ struct Session {
     Slice<Approval> approving;  // what its approve ask is about
     Slice<Approval> apprno;     // and what the turn was refused, not
                                 // asked again until the next turn
+    // Commands (see "Commands")
+    Slice<CmdTool> cmds;     // offered, as its prefix has them
+    u64          cmdok;      // the paths of the call running allowed, by
+                             // their index (cmdcall)
+    Str          cmdwarn;    // why commands were not offered (cmdoffer)
     // The web (see "Web")
     Map<b32>    *webseen;    // URLs the agent was shown: web_fetch's
     Map<WebSpill> *webspill; // pages read, by URL, to read on
@@ -902,6 +1129,11 @@ struct Session {
     iz           pdfmemobytes;  // perm pdfmemo took, within PDF_MEMOBYTES
     i32          websearches;  // a tree's root's: the tree's searches
     Slice<Str>   callurls;   // a task call's report's URLs its subagent saw
+    Spend        callspend;  // and what it spent, for its tool.end
+    // Cost (price.cpp)
+    Owed         owed;       // the last request's usage, not yet logged
+    Spend        spent;      // its requests' and its task calls' subagents'
+    Slice<KidSpend> bgspent; // its background subagents' (spendall)
 };
 
 // One endpoint's listing for the models command (cmdmodels).
@@ -936,11 +1168,55 @@ struct WtJob {
     i32 kind;
     Str path;
     Str sid;
+    Str holds;  // a session whose turns wait for it, if any (wtgate)
+};
+
+// A worktree that a session's record names (wtrecords).
+struct WtName {
+    Str main;
+    Str name;
+};
+
+// A subagent in a worktree of its own (task {worktree}), with its
+// parent and their parent: a turn's end of any of the three may find
+// its branch merged (wtends).
+struct WtKid {
+    Str sid;
+    Str parent;
+    Str grand;
+};
+
+// A session whose own and descendants' worktrees may go once merged
+// (wtsweep), "" for every subagent's, and how often it was tried.
+struct WtEnd {
+    Str sid;
+    i32 tries;
+};
+
+// A subagent's worktree whose branch was not merged yet, as wtremove
+// found it in merged mode, by the commits of its base and its branch:
+// tried again once either moves.
+struct WtWait {
+    Str path;
+    Str base;
+    Str tip;
 };
 
 // Engine functions take scratch by value, so that whatever a caller has
 // allocated in its own scratch stays intact below them.
 struct Terms;  // ptyhost.cpp
+
+// What fs.read, fs.stat and dir read of the engine, on a worker: set
+// once, before the first (enginefs), and never changed.
+enum : i32 {
+    FSLOST_MAX = 256,  // dropped fs replies remembered, to fail (fsreply)
+};
+
+struct FsEnv {
+    Os  *os;
+    Str  home;
+    iz   outmax;  // the longest record the frontend's mailbox takes
+};
 
 struct Engine {
     Os         *os;
@@ -987,7 +1263,10 @@ struct Engine {
     HostLink   *links;    // to other hosts, for subagents there (hostlink.cpp)
     u64         farserial;
     EHttp      *freehttp; // handles to reuse (ehttp)
+    struct BlForget *blf;    // forgets sent (blforgetsid)
+    struct BlForget *freeblf;
     Relay      *relay;    // offers, relayed calls, and those served (relay.cpp)
+    SkillFetch *skillfetches;  // relayed skills being fetched
     Terms      *terms;    // terminals' shells (ptyhost.cpp)
     b32         gui;      // the GUI's own engine, in its process
     Slice<Str>  distros;  // the WSL distros installed, as last listed
@@ -997,12 +1276,21 @@ struct Engine {
     Str         ctruser;  // and whom Prospero is in its containers (ctruser)
     b32         ctrprobed;   // asked anew (farctrok)
     b32         ctrprobing;  // and not answered yet
+    FsEnv       fsenv;    // what fs.read, fs.stat and dir need on a worker
+    FsPool     *fs;       // and their workers, once asked (enginefs)
+    i64         fslost[FSLOST_MAX];  // their replies dropped (fsreply), to fail
+    i32         nfslost;
     GitWork    *git;      // runs git for sessions' changes, once asked
     GitWork    *wt;       // runs git for worktrees (worktree.cpp)
     Slice<WtJob> wtjobs;  // worktree jobs not yet answered
     i64         wtserial;
     Slice<Str>  wtdue;    // sessions whose worktrees may go now, "" for all
     Slice<WtSess> wtgone; // worktrees of sessions deleted
+    Slice<WtKid> wtkids;  // subagents in worktrees of their own
+    Slice<WtEnd> wtends;  // sessions whose own and descendants' worktrees
+                          // may go once merged
+    i64         wtendsat; // ticks: when wtends is due
+    Slice<WtWait> wtwaits;  // subagents' worktrees not merged yet
     i64         trashat;  // ticks: when the Trash is next purged (trashpurge)
     PrefillLine plines[16];  // prompt processing's lines, by endpoint and model
     u64         pserial;
@@ -1085,10 +1373,26 @@ static i64 tps10(Session *s)
     return (s->tokens - 1)*10*SEC / dt;
 }
 
+// Whether this computer's own window runs ep's model: a builtin endpoint
+// of the engine's own configuration. A thin engine's builtin endpoints
+// are another computer's, relayed as any other.
+static b32 epwindow(Engine *e, Endpoint *ep)
+{
+    return ep->kind==EP_BUILTIN && !e->cfg->thin;
+}
+
 // The endpoint of the current request.
 static Endpoint *reqep(Session *s)
 {
-    return s->purpose==REQ_COMPACT ? &s->cp.ep : &s->ep;
+    return s->purpose==REQ_COMPACT ? &s->cp.ep :
+           s->purpose==REQ_TITLE   ? &s->tt.ep : &s->ep;
+}
+
+// The model of the current request.
+static Str reqmodel(Session *s)
+{
+    return s->purpose==REQ_COMPACT ? s->cp.model :
+           s->purpose==REQ_TITLE   ? s->tt.model : s->model;
 }
 
 // The context's gauge: the window (ctx) and the prompt size at which it
@@ -1102,7 +1406,34 @@ static void putgauge(Session *s, JsonOut *w, i64 tokens)
         putintkey(w, "ctx", ctx);
         putintkey(w, "compact_at", compactat(ctx));
     }
+    if (s->ovctx > 0) {
+        putintkey(w, "overflow_ctx", s->ovctx);
+    }
     putintkey(w, "tokens", tokens);
+}
+
+// The model's window, given the configured context (cfg, 0 if unset),
+// the endpoint's listing and the window until now (was). A configured
+// context caps the window a server reports of a loaded model (learned):
+// a smaller one is a choice, to compact as in a smaller window (issue
+// #88), and a larger one yields to the server's. Any other window from
+// the listing, a --ctx-size that may be a pool shared by slots, fills in
+// only where there is none.
+static i64 windowof(i64 cfg, ModelInfo mi, i64 was)
+{
+    if (mi.learned && mi.ctx>0) {
+        return cfg>0 && cfg<mi.ctx ? cfg : mi.ctx;
+    }
+    return was ? was : mi.ctx;
+}
+
+// A window a server gave in refusing a prompt (ovctx) caps the model's,
+// configured or discovered, from then on.
+static void ctxheed(Session *s)
+{
+    if (s->ovctx>0 && (!s->mc.ctx || s->ovctx<s->mc.ctx)) {
+        s->mc.ctx = s->ovctx;
+    }
 }
 
 static i64 estimate(Session *);
@@ -1118,13 +1449,14 @@ static void live(Session *s)
     Os   *os  = s->e->os;
     i64   now = os_ticks(os);
     EvOut w   = sbegin(s, &b, EV_LIVE);
-    b32   cp  = s->purpose==REQ_COMPACT && requesting(s->state);
-    putstrkey(&w.json, "state", cp ? Str("compacting") : statenames[s->state]);
-    putgauge(s, &w.json, requesting(s->state) ? s->sentest : estimate(s));
+    i32   st  = s->aside ? (i32)S_IDLE : s->state;  // aside: idle
+    b32   cp  = s->purpose==REQ_COMPACT && requesting(st);
+    putstrkey(&w.json, "state", cp ? Str("compacting") : statenames[st]);
+    putgauge(s, &w.json, requesting(st) ? s->sentest : estimate(s));
     if (s->mc.novision) {
         putintkey(&w.json, "novision", 1);  // its model takes no images
     }
-    if (requesting(s->state)) {
+    if (requesting(st)) {
         Endpoint *ep = reqep(s);
         putintkey(&w.json, "idle_ms", (now - s->lastbyte)/MS);
         putkey(&w.json, "tps");
@@ -1147,8 +1479,9 @@ static void live(Session *s)
             putintkey(&w.json, "watchdog_ms", (at>now ? at-now : 0)/MS);
             putintkey(&w.json, "watchdog_of", of/MS);
         }
-        if (ep->relay.len && s->relaybylen) {
-            // The computer relaying it (at most 63 bytes), and its line
+        if (ep->relay.len && s->relaybylen && !epwindow(s->e, ep)) {
+            // The computer relaying it (at most 63 bytes), and its line,
+            // but not the window running the built-in model
             putstrkey(&w.json, "relay", Str(s->relayby, s->relaybylen));
             if (s->relayq) {
                 putintkey(&w.json, "queue_pos", s->relayqpos);
@@ -1158,6 +1491,9 @@ static void live(Session *s)
     } else if (s->state == S_RELAY) {
         i64 left = s->timers[T_RELAY] - now;
         putintkey(&w.json, "relay_until", os_time(os) + left/MS);
+        if (epwindow(s->e, reqep(s))) {
+            putintkey(&w.json, "relay_window", 1);  // it waits for the window
+        }
     } else if (s->state == S_BACKOFF) {
         i64 left = s->timers[T_BACKOFF] - now;
         putintkey(&w.json, "retry_at", os_time(os) + left/MS);
@@ -1224,6 +1560,10 @@ static void sendqueue(Session *s, Arena scratch)
 
 static void setstate(Session *s, i32 state)
 {
+    if (s->aside) {
+        s->state = state;  // the session is idle to all else
+        return;
+    }
     if (s->state != state) {
         s->state = state;
         live(s);
@@ -1264,6 +1604,24 @@ static b32 bypassing(Session *s)
         }
     }
     return 0;
+}
+
+// The command a session offers by this name ([command NAME]), or null.
+static CmdTool *cmdtoolof(Session *s, Str name)
+{
+    for (iz i = 0; i < s->cmds.len; i++) {
+        if (s->cmds[i].name == name) {
+            return &s->cmds[i];
+        }
+    }
+    return 0;
+}
+
+// Whether the agent can follow a job: a command still running at its
+// timeout becomes one only then, and is killed otherwise.
+static b32 cmdjobs(Session *s)
+{
+    return tooloffered(&s->te, TOOL_JOBOUT) && tooloffered(&s->te, TOOL_JOBKILL);
 }
 
 // The mode as the agent should know it.
@@ -1455,7 +1813,8 @@ static void webnotenotice(Session *, Arena, Str kind, Str text, Slice<Str> urls)
 static void webnotetool(Session *, Arena, Str name, Str status, Str text,
                         Slice<Str> urls);
 static void webnote(Session *, Arena, Str text, b32 bare);
-static Slice<Str> webvouch(Session *, Arena *, Str text);
+static Slice<Str> webvouched(Session *, Arena *, Str text);
+static Slice<Str> webvouch(Session *, Arena *, Arena, Str text);
 
 // The urls key of a record: URLs one session vouches for to another.
 static void puturls(JsonOut *w, Slice<Str> urls)
@@ -1490,7 +1849,7 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
                     Slice<MsgImage> images = {}, Slice<MsgFile> files = {},
                     Slice<MsgSess> refs = {})
 {
-    Slice<Str> urls = via=="task" ? webvouch(s->parent, &scratch, text) : Slice<Str>{};
+    Slice<Str> urls = via=="task" ? webvouched(s->parent, &scratch, text) : Slice<Str>{};
     iz    reflen = 0;
     for (iz i = 0; i < refs.len; i++) {
         reflen += 64 + refs[i].sid.len + 2*refs[i].title.len;
@@ -1518,12 +1877,133 @@ static void adduser(Session *s, Arena scratch, Str text, Str via,
     lastactput(s, scratch, w.ts);
     Msg m = {};
     m.role   = ROLE_USER;
+    m.user   = 1;
     m.text   = clone(&s->perm, text);
     m.images   = images;
     m.files    = files;
     m.sessions = refs;
     addmsg(s, m);
     webnoteuser(s, scratch, via, text, urls);
+}
+
+// A usage object: the counts, the cost if priced, which the session's
+// total takes, and the prompt's bytes for calibration if known.
+static void putusage(Session *s, JsonOut *w, Usage *u, i64 microusd, i64 bytes)
+{
+    putkey(w, "usage");
+    putobject(w);
+    putintkey(w, "in", u->in);
+    putintkey(w, "out", u->out);
+    putintkey(w, "cached", u->cached);
+    if (u->written) {
+        putintkey(w, "written", u->written);
+    }
+    if (microusd >= 0) {
+        putintkey(w, "microusd", microusd);
+        s->spent.usd += microusd;
+    } else {
+        s->spent.unpriced++;
+    }
+    if (bytes) {
+        // The prompt's bytes as estimates count them: with in, the
+        // calibration a session opened again starts from
+        putintkey(w, "bytes", bytes);
+    }
+    putend(w);
+}
+
+// The owed usage, if any, for the record being written to carry.
+static void takeowed(Session *s, JsonOut *w, i64 bytes)
+{
+    if (s->owed.has) {
+        putusage(s, w, &s->owed.u, s->owed.microusd, bytes);
+        s->owed = {};
+    }
+}
+
+// The owed usage, if no record took it, in a usage record of its own.
+static void flushowed(Session *s, Arena scratch)
+{
+    if (!s->owed.has) {
+        return;
+    }
+    Buf   b(&scratch, 256);
+    EvOut w = sbegin(s, &b, EV_USAGE);
+    putintkey(&w.json, "turn", s->turn);
+    putstrkey(&w.json, "purpose", reqnames[s->owed.purpose]);
+    takeowed(s, &w.json, 0);
+    ssend(s, &w);
+}
+
+// A subagent's spend, on the record that reports it.
+static void putspend(JsonOut *w, Spend *sp)
+{
+    if (sp->has) {
+        putintkey(w, "child_microusd", sp->usd);
+        putintkey(w, "child_unpriced", sp->unpriced);
+    }
+}
+
+static Spend getspend(Json *j)
+{
+    Spend r    = {};
+    Json *usd  = jsonget(j, "child_microusd");
+    r.has      = usd->type == JSON_NUMBER;
+    r.usd      = jsonint(usd, 0);
+    r.unpriced = jsonint(jsonget(j, "child_unpriced"), 0);
+    return r;
+}
+
+// A background subagent's spend, its latest report replacing any before.
+static void bgspend(Session *s, Str sid, Spend sp)
+{
+    if (!sp.has) {
+        return;
+    }
+    for (iz i = 0; i < s->bgspent.len; i++) {
+        if (s->bgspent[i].sid == sid) {
+            s->bgspent[i].sp = sp;
+            return;
+        }
+    }
+    KidSpend k = {clone(&s->perm, sid), sp};
+    s->bgspent = push(&s->perm, s->bgspent, k);
+}
+
+// All the session spent, its subagents included, as it reports it.
+static Spend spendall(Session *s)
+{
+    Spend r = s->spent;
+    r.has = 1;
+    for (iz i = 0; i < s->bgspent.len; i++) {
+        r.usd      += s->bgspent[i].sp.usd;
+        r.unpriced += s->bgspent[i].sp.unpriced;
+    }
+    return r;
+}
+
+// The session's spend as its log tells it: every record with usage, and
+// its subagents' reports. A rewound request or task was spent all the
+// same; a background subagent's report counts once (bgspend).
+static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
+{
+    (void)gone;
+    Json *u = jsonget(j, "usage");
+    if (u->type == JSON_OBJECT) {
+        Json *usd = jsonget(u, "microusd");
+        if (usd->type == JSON_NUMBER) {
+            s->spent.usd += jsonint(usd, 0);
+        } else {
+            s->spent.unpriced++;
+        }
+    }
+    if (ev == EV_TOOLEND) {
+        Spend sp = getspend(j);
+        s->spent.usd      += sp.usd;
+        s->spent.unpriced += sp.unpriced;
+    } else if (ev==EV_NOTICE && jsonstr(jsonget(j, "kind"))=="task") {
+        bgspend(s, jsonstr(jsonget(j, "child")), getspend(j));
+    }
 }
 
 // Log an assistant record. The blocks are in perm.
@@ -1556,22 +2036,7 @@ static void logassistant(Session *s, Arena scratch, Slice<Block> blocks,
     }
     putend(&w.json);
     putstrkey(&w.json, "finish", finishr);
-    if (u) {
-        putkey(&w.json, "usage");
-        putobject(&w.json);
-        putintkey(&w.json, "in", u->in);
-        putintkey(&w.json, "out", u->out);
-        putintkey(&w.json, "cached", u->cached);
-        if (u->written) {
-            putintkey(&w.json, "written", u->written);
-        }
-        if (s->sentbytes) {
-            // The prompt's bytes as estimates count them: with in, the
-            // calibration a session opened again starts from
-            putintkey(&w.json, "bytes", s->sentbytes);
-        }
-        putend(&w.json);
-    }
+    takeowed(s, &w.json, u ? s->sentbytes : 0);
     putintkey(&w.json, "ms", (os_ticks(s->e->os) - s->sent)/MS);
     if (s->firstout > s->sent) {
         // Its first token: before it, the prompt was read
@@ -1673,6 +2138,9 @@ static void putskills(JsonOut *w, Slice<Skill> list, b32 all)
             putstrkey(w, "path", list[i].path);
             putkey(w, "hidden");
             putbool(w, list[i].hidden);
+            if (list[i].from.len) {
+                putstrkey(w, "from", list[i].from);
+            }
             if (list[i].builtin) {
                 putkey(w, "builtin");
                 putbool(w, 1);
@@ -1690,7 +2158,18 @@ static void notify(Session *s, Str kind, Str text, i64 job)
     n.kind = kind;
     n.text = clone(&s->perm, text);
     n.job  = job;
+    n.queued = s->log.seq;
     s->notices = push(&s->perm, s->notices, n);
+}
+
+// That a summary happened, to be told after it (compacted), or after a
+// revival (revive): its text is always the same, so parking keeps only
+// that it waits.
+static void notifycompacted(Session *s)
+{
+    notify(s, "compacted", "Your conversation was just summarized. If your "
+           "instructions say what to do after a compaction, do it now, "
+           "before you carry on.", 0);
 }
 
 // The user's input resets the hop count (see "Messages"), also of the
@@ -1709,16 +2188,31 @@ static void userinput(Session *s)
 // subagent's follows its parent's.
 static void planheed(Session *, Arena);
 static void shellheed(Session *, Arena);
+static void termheed(Session *, Arena);
+static b32  termwaiting(Session *);
+static void grantheed(Session *, Arena);
+static void putgrant(JsonOut *, Grant);
+static iz   grantsize(Grant);
 static void deliver(Session *s, Arena scratch)
 {
     planheed(s, scratch);
     shellheed(s, scratch);
+    termheed(s, scratch);
+    grantheed(s, scratch);
     for (iz i = 0; i < s->notices.len; i++) {
         Notice *n = &s->notices[i];
         Arena   a = scratch;
-        Buf     b(&a, 256 + n->text.len);
+        iz      size = 256 + n->text.len;
+        for (iz k = 0; k < n->grants.len; k++) {
+            size += grantsize(n->grants[k]);
+        }
+        for (iz k = 0; k < n->denies.len; k++) {
+            size += 16 + n->denies[k].len;
+        }
+        Buf     b(&a, size);
         EvOut   w = sbegin(s, &b, EV_NOTICE);
         putstrkey(&w.json, "kind", n->kind);
+        putintkey(&w.json, "queued", n->queued);
         if (n->job) {
             putintkey(&w.json, "job", n->job);
         }
@@ -1738,15 +2232,43 @@ static void deliver(Session *s, Arena scratch)
         if (n->kind == "mode") {
             putstrkey(&w.json, "mode", modenames[n->mode]);
         }
+        if (n->kind == "terminal") {
+            putintkey(&w.json, "tid", n->tid);
+            putintkey(&w.json, "code", n->code);
+            putintkey(&w.json, "ms", n->ms);
+        }
         if (n->kind == "shell") {
             putstrkey(&w.json, "shell", n->shell.name);
             putstrkey(&w.json, "path", n->shell.path);
+        }
+        if (n->kind == "grants") {
+            putkey(&w.json, "grants");
+            putarray(&w.json);
+            for (iz k = 0; k < n->grants.len; k++) {
+                putobject(&w.json);
+                putgrant(&w.json, n->grants[k]);
+                putend(&w.json);
+            }
+            putend(&w.json);
+            putkey(&w.json, "denies");
+            putarray(&w.json);
+            for (iz k = 0; k < n->denies.len; k++) {
+                putstr(&w.json, n->denies[k]);
+            }
+            putend(&w.json);
         }
         putstrkey(&w.json, "text", n->text);
         if (n->skills) {
             putskills(&w.json, s->skillseen, 0);
         }
+        if (n->lazy) {
+            putstrkey(&w.json, "mcp_lazy", s->mcplazyon);
+        }
         puturls(&w.json, n->urls);
+        if (n->kind == "task") {
+            putspend(&w.json, &n->spend);
+            bgspend(s, n->from, n->spend);
+        }
         ssend(s, &w);
 
         Msg m = {};
@@ -1761,6 +2283,11 @@ static void deliver(Session *s, Arena scratch)
             s->shellheard = n->shell;
             s->shellmiss  = {};
             s->shelluser  = 0;
+        }
+        if (n->kind == "grants") {
+            s->grantsheard = n->grants;
+            s->deniesheard = n->denies;
+            s->grantsagain = 0;
         }
     }
     s->notices = {};
@@ -1852,16 +2379,33 @@ static void release(Session *s, b32 linger)
     pump(e, s->point);
 }
 
-static Str authheaders(Arena *a, Endpoint *ep, Str accept)
+static Str authheaders(Arena *a, Endpoint *ep, Str accept, Str beta = {},
+                       Str sid = {})
 {
-    Buf b(a, 256);
+    Buf b(a, 256 + beta.len);
     print(&b, "Content-Type: application/json\r\n");
     print(&b, "Accept: ");
     print(&b, accept);
     print(&b, "\r\nUser-Agent: prospero/" PROSPERO_VERSION "\r\n");
+    // OpenCode's inference routes and caches a conversation by the ID
+    // in x-opencode-session, and refuses a request without it.
+    if (sid.len) {
+        Url u = parseurl(ep->url);
+        if (u.ok && (equalfold(u.host, "opencode.ai") ||
+                (u.host.len>12 && equalfold(taketail(u.host, 12), ".opencode.ai")))) {
+            print(&b, "x-opencode-session: ");
+            print(&b, sid);
+            print(&b, "\r\n");
+        }
+    }
     if (ep->wire == EP_ANTHROPIC) {
         print(&b, "anthropic-version: ");
         print(&b, anversion);
+        print(&b, "\r\n");
+    }
+    if (ep->wire==EP_ANTHROPIC && beta.len) {
+        print(&b, "anthropic-beta: ");
+        print(&b, beta);
         print(&b, "\r\n");
     }
     if (ep->kind == EP_ANTHROPIC) {
@@ -2016,7 +2560,33 @@ static b32 onprobe(Engine *e, Arena scratch, Record r)
 
 static ModelConf *reqmc(Session *s)
 {
-    return s->purpose==REQ_COMPACT ? &s->cp.mc : &s->mc;
+    return s->purpose==REQ_COMPACT ? &s->cp.mc :
+           s->purpose==REQ_TITLE   ? &s->tt.mc : &s->mc;
+}
+
+// Price the current request's usage, if it reported any, at its own
+// endpoint and model (before a fallback switches them), owed to the next
+// record. The response's model names the price before the id sent: a
+// proxy's alias, or a model the server fell back to.
+static void attemptcost(Session *s, Arena scratch, Partial *p)
+{
+    if (!p || !p->hasusage) {
+        return;
+    }
+    flushowed(s, scratch);  // never lost to a second one
+    Endpoint  *ep = reqep(s);
+    ModelConf *mc = reqmc(s);
+    Usage      u  = p->usage;
+    if (ep->wire==EP_ANTHROPIC && !p->finish.data && u.out<s->tokens) {
+        // Cut off before message_delta counted the output: at least a
+        // token for each chunk that streamed
+        u.out = s->tokens;
+    }
+    Price pr = pricefor(scratch, &mc->price, ep->kind, p->model, mc->name);
+    s->owed.has      = 1;
+    s->owed.purpose  = s->purpose;
+    s->owed.u        = u;
+    s->owed.microusd = costof(&pr, &u, 0);
 }
 
 static i32 confint(Config *cfg, Str kind, Str name, Str key)
@@ -2032,14 +2602,16 @@ static Str kindkey(Arena *a, Str url, Str model)
 
 // Wait for the current request's turn at its endpoint. Returns 1 if it
 // may go now; otherwise the session waits, queued, for its T_ADMIT.
+static void asideyieldat(Engine *, AdmPoint *, Arena, b32 titles);
+
 static b32 admit(Session *s, Arena scratch)
 {
     Engine   *e     = s->e;
     Config   *cfg   = e->cfg;
     Endpoint *ep    = reqep(s);
-    Str       model = s->purpose==REQ_COMPACT ? s->cp.model : s->model;
+    Str       model = reqmodel(s);
     Str       id    = reqmc(s)->name;  // variants of a model share it
-    if (ep->relay.len) {
+    if (ep->relay.len && ep->kind!=EP_BUILTIN) {
         return 1;  // the computer relaying it admits it there
     }
     AdmPoint *p     = admpoint(&e->adm, &e->perm, ep->url);
@@ -2062,16 +2634,26 @@ static b32 admit(Session *s, Arena scratch)
         probe(e, p, ep, scratch);
     }
     pointlimits(p);
+    // The built-in model takes one call at a time, as it uses every core
+    b32 one = ep->kind == EP_BUILTIN;
+    p->maxreq = p->maxreq ? p->maxreq : one;
     i32 cap = confint(cfg, "model", epmodel(e, &scratch, ep->name, model), "max_concurrent");
-    cap = cap ? cap : mi.slots ? mi.slots : p->slots ? p->slots : 4;
+    cap = cap ? cap : one ? 1 : mi.slots ? mi.slots : p->slots ? p->slots : 4;
 
+    // Where requests go one at a time, a title waits for a quiet
+    // endpoint, and gives the place up to any other that must wait; a
+    // warm goes only on a quiet endpoint, and stops for any other
+    b32 bg = (s->purpose==REQ_TITLE && p->maxreq==1) || s->purpose==REQ_WARM;
     s->admid     = s->admid ? s->admid : ++e->nextid;
     s->point     = p;
     s->slot      = SLOT_WAIT;
     s->slotmodel = id;
     admenqueue(p, &e->perm, s->admid, id, cap, mi.llamacpp || p->cfgmodels,
-               os_ticks(e->os));
+               os_ticks(e->os), bg);
     pump(e, p);
+    if (s->slot==SLOT_WAIT && !bg) {
+        asideyieldat(e, p, scratch, p->maxreq==1);
+    }
     if (s->slot == SLOT_HELD) {
         disarm(s, T_ADMIT);  // it goes now
         return 1;
@@ -2083,7 +2665,11 @@ static b32 admit(Session *s, Arena scratch)
 // Model calls, made here or relayed (relay.cpp)
 
 static RelayCall *relaystart(Engine *, Endpoint *, HttpReq *, Session *,
-                             b32 keep, Arena scratch);
+                             b32 keep, Arena scratch, i64 to, Str sid = {});
+struct RelayPeer;
+static b32 relayinline(Session *, Endpoint *);
+static b32 relaywarm(Session *, Endpoint *);
+static Slice<Skill> relayskills(Engine *, Session *, Arena *);
 static void relaycancel(Engine *, RelayCall *);
 static void relayfree(Engine *, RelayCall *);
 static Relay *newrelay(Os *, Arena *);
@@ -2106,16 +2692,21 @@ static i64  termnext(Engine *, i64 now);
 static i32  termcount(Engine *, i64 peer);
 static void termhangupall(Engine *, i64 peer, Str sid);
 static void termaway(Engine *, i64 peer, b32 away);
+static void termstatus(Engine *, JsonOut *);
+static b32  termagent(Engine *);
+static void toolreadterm(Session *, Arena, Args *);
 static Terms *newterms(Arena *);
 
 // Start a request to an endpoint, its records to req->mbox with its id,
 // for a session (s) or not; with no endpoint, a plain request, or at
-// relay://search, a web search that a connected computer runs. A relayed
+// relay://search, a web search that a connected computer runs, or at
+// relay://skill/NAME, a skill's fetch from that computer (to). A relayed
 // one never fails here: a failure arrives as its HTTP_DONE, after the
 // caller's own next steps. A body that keep marks is the base of the
-// next one's delta. Null on failure, as os_lasterr explains.
+// next one's delta. A relayed one without a session may name its sid.
+// Null on failure, as os_lasterr explains.
 static EHttp *ehttp(Engine *e, Endpoint *ep, HttpReq *req, Session *s,
-                    b32 keep, Arena scratch)
+                    b32 keep, Arena scratch, i64 to = 0, Str sid = {})
 {
     EHttp *h = e->freehttp;
     if (h) {
@@ -2125,9 +2716,9 @@ static EHttp *ehttp(Engine *e, Endpoint *ep, HttpReq *req, Session *s,
     }
     *h = {};
     if (ep && ep->relay.len) {
-        h->relay = relaystart(e, ep, req, s, keep, scratch);
+        h->relay = relaystart(e, ep, req, s, keep, scratch, to, sid);
     } else if (!ep && startswith(req->url, "relay://")) {
-        h->relay = relaystart(e, 0, req, s, 0, scratch);  // a search
+        h->relay = relaystart(e, 0, req, s, 0, scratch, to);  // a search or skill
     } else {
         h->os = os_http(e->os, req, scratch);
     }
@@ -2269,6 +2860,93 @@ static b32 onctl(Engine *e, Arena scratch, Record r)
 }
 
 
+// Forgetting sessions on the built-in model
+//
+// The window's model keeps a sequence per session id, which only its
+// LRU would take. Once a session is dead to the engine (closed and idle,
+// trashed or deleted, a subagent that reported, or switched off that
+// endpoint), the model is told: POST v1/chat/completions/forget, its sid
+// as the relay record's session. Fire and forget: an older window or
+// relaying engine answers 404 or "connect", which is fine. Never on park
+// or quit, as the session may well come back.
+
+static b32  endpointconf(Engine *, Arena *, Str which, Endpoint *);
+static void relaydropbase(Engine *, Str key);
+
+struct BlForget {
+    BlForget *next;
+    EHttp    *h;
+    i64       id;
+};
+
+// Tell which, a built-in endpoint (name or URL), that session sid is
+// dead: to peer, the computer its chats went to, else the newest one
+// that offers it.
+static void blforgetsid(Engine *e, Arena scratch, Session *s, Str sid,
+                        Str which, i64 peer)
+{
+    if (e->quitting || !sid.len) {
+        return;
+    }
+    Endpoint ep = {};
+    if (!endpointconf(e, &scratch, which, &ep) || ep.kind!=EP_BUILTIN || !ep.relay.len) {
+        return;
+    }
+    HttpReq r = {};
+    r.method  = "POST";
+    r.url     = apiurl(&scratch, ep.url, "chat/completions/forget");
+    r.headers = "Accept: application/json\r\n";
+    r.body    = "{}";
+    r.readms  = 10000;
+    r.mbox    = e->in;
+    r.id      = ++e->nextid;
+    EHttp *h  = ehttp(e, &ep, &r, s, 0, scratch, peer, sid);
+    if (h) {
+        BlForget *f = e->freeblf;
+        if (f) {
+            e->freeblf = f->next;
+        } else {
+            f = alloc<BlForget>(&e->perm);
+        }
+        f->h   = h;
+        f->id  = r.id;
+        f->next = e->blf;
+        e->blf  = f;
+    }
+    if (e->cfg->thin) {
+        relaydropbase(e, sid);  // its last chat's, for deltas
+    }
+}
+
+// The session is dead to the engine: its built-in sequence, if any, too.
+static void blforget(Session *s, Arena scratch)
+{
+    if (s->blwhich.len && !s->readonly) {
+        blforgetsid(s->e, scratch, s, s->sid, s->blwhich, s->blpeer);
+    }
+    s->blwhich = {};
+    s->blpeer  = 0;
+}
+
+// A record of a forget: only its end matters. Returns 0 if not one.
+static b32 onblforget(Engine *e, Arena, Record r)
+{
+    for (BlForget **p = &e->blf; r.id && *p; p = &(*p)->next) {
+        BlForget *f = *p;
+        if (f->id == (i64)r.id) {
+            if (r.type == HTTP_DONE) {
+                ehttpfree(e, f->h);
+                *p         = f->next;
+                f->next    = e->freeblf;
+                e->freeblf = f;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+
 // Requests
 
 static void stopreq(Session *s)
@@ -2293,8 +2971,7 @@ static b32 authgate(Session *, Arena, Endpoint *);
 
 // What Copilot is told of a request, beyond its body: who began it (the
 // user, only for the step that answers the user's own message, else the
-// agent), what for, and whether it shows images. Its premium requests
-// are counted by the first.
+// agent), what for, and whether it shows images, as VS Code tells it.
 struct CpHint {
     Str initiator;    // "user" or "agent"
     Str interaction;  // "conversation-agent", -subagent or -compaction
@@ -2304,11 +2981,11 @@ struct CpHint {
 static CpHint cphint(Session *s)
 {
     CpHint h  = {};
-    b32    cp = s->purpose == REQ_COMPACT;
+    b32    cp = s->purpose != REQ_CHAT;
     iz     n  = s->history.len;
     b32    us = !cp && n && s->history[n-1].role==ROLE_USER;
     h.initiator   = us ? Str("user") : Str("agent");
-    h.interaction = cp         ? Str("conversation-compaction") :
+    h.interaction = s->purpose==REQ_COMPACT ? Str("conversation-compaction") :
                     s->depth>0 ? Str("conversation-subagent")
                                : Str("conversation-agent");
     for (iz i = 0; !cp && i < n; i++) {
@@ -2320,10 +2997,11 @@ static CpHint cphint(Session *s)
 static Str copilotheaders(Engine *, Arena *, Endpoint *, Str sid, CpHint);
 
 // Start a request whose records go to this session, with keep for a
-// turn's body, which a relayed request's next may be a delta against.
-// 0 on failure.
+// turn's body, which a relayed request's next may be a delta against,
+// and an Anthropic beta it needs, if any. 0 on failure.
 static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
-                    Str url, Str body, Str accept, i32 readms, b32 keep = 0)
+                    Str url, Str body, Str accept, i32 readms, b32 keep = 0,
+                    Str beta = {})
 {
     Engine *e = s->e;
     if (epheld(e, &s->perm, ep)) {
@@ -2332,7 +3010,7 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
     HttpReq r = {};
     r.method    = method;
     r.url       = url;
-    r.headers   = authheaders(&scratch, ep, accept);
+    r.headers   = authheaders(&scratch, ep, accept, beta, s->sid);
     if (ep->kind==EP_CHATGPT && !ep->relay.len) {
         Str more  = chatgptheaders(e, &scratch, ep, s->sid, &s->authsent);
         r.headers = concat(&scratch, r.headers, more);
@@ -2361,21 +3039,36 @@ static b32 startreq(Session *s, Arena scratch, Endpoint *ep, Str method,
         s->httpid = 0;
         return 0;
     }
+    // Only a chat or a warm keeps a sequence there: titles and summaries
+    // are one-off
+    Str which = ep->name.len ? ep->name : ep->url;
+    if (ep->kind==EP_BUILTIN && (s->purpose==REQ_CHAT || s->purpose==REQ_WARM)) {
+        if (s->blwhich != which) {
+            s->blwhich = clone(&s->perm, which);
+        }
+        s->blpeer = s->relaypeer;
+    }
     return 1;
 }
 
 static void endturn(Session *, Arena, Str why, Str err);
 static void prepare(Session *, Arena);
 static void finalize(Session *, Arena);
+static void finalstep(Session *, Arena);
 static void nexttool(Session *, Arena);
 static void sendcompact(Session *, Arena);
 static void compact(Session *, Arena, i64 enough, i64 goal, i32 why);
 static void beginturn(Session *, Arena, Str via);
 static void turnready(Session *, Arena);
+static void mcplazycheck(Session *, Arena);
 static b32  busy(Session *);
+static void setpause(Session *, Arena, b32 on);
+static b32  pausehold(Session *);
+static void holdstep(Session *, Arena);
 static i32  get32(Str);
 static i64  get64(Str);
 static void starttasks(Session *, Arena);
+static Args taskargs(Session *, Arena *, Str);
 static b32  taskasks(Session *, Arena);
 static void taskanswered(Session *, b32, i32, Str, i64);
 static void taskcancel(Session *, Arena);
@@ -2398,6 +3091,7 @@ static void farmail(Engine *, Arena, HostLink *, Record);
 static void farreoffer(Engine *, Arena);
 static b32  farctrok(Engine *, Arena);
 static Str  farctrimages(Engine *, Arena *, Arena);
+static Slice<Str> ctrimagelist(Arena *, Str);
 static b32  farctrlisted(Engine *, Arena, Str);
 static void farctrmail(Engine *, Arena, Record);
 
@@ -2410,11 +3104,23 @@ static void gitquit(Engine *);
 static void wtdone(Engine *, Arena, Str);
 static b32  wtbusy(Engine *);
 static void wtquit(Engine *);
+static b32  wtquitting(Engine *);
 static void wtprobe(Engine *, Arena, i64, Json *);
 static b32  wtexists(Engine *, Arena, WtSess *);
 static b32  wtgate(Session *, Arena, b32 turn = 1);
 static Str  wtmainof(Os *, Arena *, Str path, b32 win);
 static Str  wtnew(Session *, Arena, Json *, Str cwd);
+static Slice<WtName> wtrecords(Engine *, Arena *);
+static Str  wttask(Engine *, Arena *, Arena, Str cwd, Str desc, Slice<WtName> *,
+                   WtSess *, Str *wcwd);
+static b32  wtoffer(Os *, Arena, Str cwd, b32 win);
+static Str  wtfor(Session *to, Arena *, Str from, Str path);
+static void wtkidput(Session *, Session *parent);
+static b32  wtkidof(Engine *, Str sid);
+static b32  wtcheckask(Session *, Arena);
+static Str  wtfallback(Session *, Arena *);
+static b32  wtkid(Session *);
+static void wtend(Engine *, Str sid);
 static void wtrecord(Session *, JsonOut *);
 static void wtload(Session *, Json *);
 static Str  wtpromptline(Session *, Arena *);
@@ -2461,6 +3167,9 @@ static void resetattempt(Session *s)
 {
     s->attempt = newarena(s->aregion);
 }
+static void effortapply(Arena *, ModelConf *, i32 wire, i32 effort);
+static b32  effortsync(Session *, Arena, b32 byuser);
+static Str  effortkey(Arena *, Json *);
 
 // A new attempt's response state, in its fresh arena.
 static void newattempt(Session *s)
@@ -2472,6 +3181,50 @@ static void newattempt(Session *s)
     s->cycleat  = -1;
     s->ctlwhy   = CTL_NONE;
     s->hiddenat = 0;
+    s->inlined  = {};
+}
+
+// Whether a request of a model at an endpoint may define tools that
+// joined mid-conversation where they joined (anthropic.cpp), which keeps
+// the prompt cache: as [model] inline_tools says, by default only at
+// Anthropic's own API (not Copilot's, nor another server of its format),
+// directly or through a relay that passes on the beta, for the models
+// known to take it, and never for one that refused it.
+static b32 inlineok(Session *s, Endpoint *ep, ModelConf *mc)
+{
+    if (ep->wire!=EP_ANTHROPIC || mc->inlinetools==INLINE_NO) {
+        return 0;
+    }
+    for (iz i = 0; i < s->inlineno.len; i++) {
+        if (s->inlineno[i] == mc->name) {
+            return 0;
+        }
+    }
+    if (mc->inlinetools == INLINE_YES) {
+        return 1;
+    }
+    Url u = parseurl(ep->url);
+    b32 api = ep->relay.len ? relayinline(s, ep)
+                            : u.ok && equalfold(u.host, "api.anthropic.com");
+    return ep->kind==EP_ANTHROPIC && api && anfamily(mc->name);
+}
+
+// The turn's request as it stands, its model's settings in mc, a copy
+// of the session's, with its pick of effort applied (effortapply).
+static ChatReq turnreq(Session *s, Arena *scratch, ModelConf *mc)
+{
+    effortapply(scratch, mc, s->ep.wire, s->effort);
+    ChatReq req = {};
+    req.mc        = mc;
+    req.system    = s->system;
+    req.tools     = s->tools;
+    req.history   = deskimages(s, scratch);
+    req.thinkfrom = s->thinkfrom;
+    req.cachekey  = s->sid;
+    req.base      = s->toolsbase;
+    req.adds      = s->tooladds;
+    req.inlineok  = inlineok(s, &s->ep, mc);
+    return req;
 }
 
 static void sendchat(Session *s, Arena scratch)
@@ -2480,6 +3233,7 @@ static void sendchat(Session *s, Arena scratch)
     s->attempts++;
     s->sentbytes = s->system.len + s->tools.len + s->bytes;
     s->sentest   = estimate(s);
+    s->tpeak     = s->sentest>s->tpeak ? s->sentest : s->tpeak;
     {
         Arena a = scratch;
         Buf   b(&a, 256 + s->ep.url.len + s->model.len);
@@ -2491,25 +3245,27 @@ static void sendchat(Session *s, Arena scratch)
         putgauge(s, &w.json, s->sentest);
         ssend(s, &w);
     }
+    s->mcpfixed = 1;  // tools join it from now on as the prefix's (mcpgate)
 
     newattempt(s);
 
     // The body goes into the attempt arena, temporaries into scratch
-    ChatReq req = {};
-    req.mc        = &s->mc;
-    req.system    = s->system;
-    req.tools     = s->tools;
-    req.history   = deskimages(s, &scratch);
-    req.thinkfrom = s->thinkfrom;
-    req.cachekey  = s->sid;
+    if (!s->target) {
+        effortsync(s, scratch, 0);  // a wire learned, a configuration reloaded
+    }
+    ModelConf mc  = s->mc;
+    ChatReq   req = turnreq(s, &scratch, &mc);
+    s->reqseq     = s->log.seq;
     i32 wire      = s->ep.wire;
     Str body      = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :
                     epresponses(wire)  ? rsencode(&s->attempt, scratch, &req,
                                                   s->ep.kind==EP_CHATGPT)
                                        : encodechat(&s->attempt, scratch, &req);
     Str url       = callurl(&scratch, &s->ep);
+    Str beta      = req.inlined ? anbeta : Str{};
+    s->inlined    = req.inlined ? clone(&s->attempt, mc.name) : Str{};
 
-    if (!startreq(s, scratch, &s->ep, "POST", url, body, "text/event-stream", 0, 1)) {
+    if (!startreq(s, scratch, &s->ep, "POST", url, body, "text/event-stream", 0, 1, beta)) {
         Str err = os_lasterr(e->os, &scratch);
         err = s->ep.held ? epheldmsg(&scratch, &s->ep)
                          : concat(&scratch, "cannot start a request: ", err);
@@ -2520,10 +3276,41 @@ static void sendchat(Session *s, Arena scratch)
     setstate(s, S_HEAD);
 }
 
+static void asideend(Session *, Arena);
+
+// The warm's request: the turn's as it would go now, then an empty user
+// message, at which the built-in model cuts the prompt it prefills. No
+// attempt, nothing counted, and nothing frozen by it (mcpfixed).
+static void sendwarm(Session *s, Arena scratch)
+{
+    newattempt(s);
+    ModelConf mc  = s->mc;
+    ChatReq   req = turnreq(s, &scratch, &mc);
+    Msg       end = {};
+    end.role        = ROLE_USER;
+    req.history.cap = req.history.len;  // a copy: it may be the history
+    req.history     = push(&scratch, req.history, end);
+    req.warm        = 1;
+    Str body = encodechat(&s->attempt, scratch, &req);
+    Str url  = callurl(&scratch, &s->ep);
+    if (!startreq(s, scratch, &s->ep, "POST", url, body, "text/event-stream", 0)) {
+        asideend(s, scratch);
+        return;
+    }
+    arm(s, T_FIRSTBYTE, s->ep.firstbyte);
+    setstate(s, S_HEAD);
+}
+
+static void sendtitle(Session *, Arena);
+
 static void sendreq(Session *s, Arena scratch)
 {
     if (s->purpose == REQ_COMPACT) {
         sendcompact(s, scratch);
+    } else if (s->purpose == REQ_TITLE) {
+        sendtitle(s, scratch);
+    } else if (s->purpose == REQ_WARM) {
+        sendwarm(s, scratch);
     } else {
         sendchat(s, scratch);
     }
@@ -2546,10 +3333,17 @@ static b32 relaygate(Session *s, Arena scratch, Endpoint *ep)
         i64     budget = scaled(e, cfgms(e->cfg, "endpoint", ep->name,
                                          "slow_retry_budget", 0)*MS);
         Buf b(&scratch, 256 + ep->relay.len);
-        print(&b, "paused: no connected computer relays model calls for "
-                  "endpoint ");
-        print(&b, ep->relay);
-        print(&b, ", so the turn waits for one, for at most ");
+        if (epwindow(e, ep)) {
+            print(&b, "paused: Prospero's window runs the built-in model of "
+                      "endpoint ");
+            print(&b, ep->relay);
+            print(&b, ", so the turn waits for the window to open, for at most ");
+        } else {
+            print(&b, "paused: no connected computer relays model calls for "
+                      "endpoint ");
+            print(&b, ep->relay);
+            print(&b, ", so the turn waits for one, for at most ");
+        }
         print(&b, secstr(&scratch, budget));
         print(&b, " s");
         note(s, scratch, "info", finish(&b));
@@ -2562,9 +3356,17 @@ static b32 relaygate(Session *s, Arena scratch, Endpoint *ep)
 // Send the current request once it is admitted at its endpoint.
 static void request(Session *s, Arena scratch)
 {
+    if (!s->cancelled && s->paused && s->purpose==REQ_CHAT) {
+        holdstep(s, scratch);  // a retry, or a resend: continue goes on
+        return;
+    }
     if (!relaygate(s, scratch, reqep(s)) || !authgate(s, scratch, reqep(s))) {
         return;
     } else if (!admit(s, scratch)) {
+        if (s->purpose == REQ_WARM) {
+            asideend(s, scratch);  // not worth a wait: another goes there
+            return;
+        }
         setstate(s, S_QUEUED);
         return;
     }
@@ -2573,10 +3375,28 @@ static void request(Session *s, Arena scratch)
 
 static void discover(Session *, Arena);
 
+// Take the steers waiting into the conversation, for the request at hand.
+static void takesteers(Session *s, Arena scratch)
+{
+    for (iz i = 0; i < s->steers.len; i++) {
+        adduser(s, scratch, s->steers[i].text, "steer", s->steers[i].images,
+                s->steers[i].files, s->steers[i].sessions);
+        userinput(s);
+    }
+    if (s->steers.len) {
+        s->steers = {};
+        sendqueue(s, scratch);
+    }
+}
+
 // Carry on toward the step's request: the model's listing first, then
 // room in the context, then its turn at the endpoint.
 static void proceed(Session *s, Arena scratch)
 {
+    if (!s->cancelled && s->paused && s->purpose==REQ_CHAT) {
+        holdstep(s, scratch);  // after a compaction, say: continue goes on
+        return;
+    }
     if (!s->discovered) {
         if (relaygate(s, scratch, &s->ep) && authgate(s, scratch, &s->ep)) {
             discover(s, scratch);
@@ -2597,6 +3417,12 @@ static void proceed(Session *s, Arena scratch)
             compact(s, scratch, at*COMPACT_PRUNETO/100, at*4/5, CW_THRESHOLD);
             return;
         }
+    }
+    if (s->purpose == REQ_CHAT) {
+        // Steers sent since the step began (prepare), during a
+        // compaction, say, which can take many minutes: else this
+        // request goes without them, and they wait for the next (#76)
+        takesteers(s, scratch);
     }
     request(s, scratch);
 }
@@ -2713,10 +3539,8 @@ static void discovered(Session *s, Arena scratch, b32 ok)
                 *cached = mi.trained;
                 savetrained(e, scratch);
             }
-            if (!s->mc.ctx || mi.learned) {
-                // A configured limit holds until a server reports one
-                s->mc.ctx = s->mc.ctx && !mi.learned ? s->mc.ctx : mi.ctx;
-            }
+            s->mc.ctx = windowof(s->mc.cfgctx, mi, s->mc.ctx);
+            ctxheed(s);
             s->mc.maxout = mi.maxout;
             if (s->ep.kind == EP_COPILOT) {
                 s->ep.wire = mi.wire;  // each model its own format
@@ -2765,7 +3589,7 @@ enum : i32 {
 static void retryevent(Session *s, Arena scratch, i32 kind, i32 cls,
                        i32 status, i64 delayms, Str msg)
 {
-    Str   model = s->purpose==REQ_COMPACT ? s->cp.model : s->model;
+    Str   model = reqmodel(s);
     Buf   b(&scratch, 512 + msg.len);
     EvOut w = sbegin(s, &b, EV_RETRY);
     putintkey(&w.json, "turn", s->turn);
@@ -2784,6 +3608,7 @@ static void retryevent(Session *s, Arena scratch, i32 kind, i32 cls,
     if (s->purpose == REQ_COMPACT) {
         putintkey(&w.json, "compact", 1);
     }
+    takeowed(s, &w.json, 0);  // the failed attempt's, if billed
     ssend(s, &w);
 }
 
@@ -2821,7 +3646,7 @@ static b32 slowwait(Session *s, Arena scratch, i32 cls, i32 status, Str msg,
     i32     n    = 0;
     Str     list = cfgget(e->cfg, "endpoint", name, "slow_retry", 0);
     for (Str rest = list; rest.len;) {
-        Float f = parsefloat(cfgnextword(&rest));
+        Float f = parsesecs(cfgnextword(&rest));
         if (f.ok && f.val>0) {
             wait = (i64)(f.val * (f64)SEC);
             if (n++ == s->slown) break;
@@ -2856,12 +3681,14 @@ static b32 usetarget(Session *s, Str which, Str model)
         return 0;
     }
     ModelConf mc = {};
+    s->ovctx = model==s->model ? s->ovctx : 0;
     s->ep    = ep;
     s->model = clone(&s->perm, model);
     modelconf(e, &s->perm, ep.name, s->model, &mc);
     s->mc         = mc;
     s->info       = {};
     s->discovered = 0;
+    ctxheed(s);
     s->retries    = 0;
     return 1;
 }
@@ -2955,9 +3782,10 @@ static void overflowed(Session *s, Arena scratch, Str msg)
     static i32 const pct[] = {70, 50, 35};
     Overflow o = s->ovinfo;
     s->ovinfo = {};
-    if (o.ctx>0 && (!s->mc.ctx || o.ctx<s->mc.ctx)) {
-        s->mc.ctx = o.ctx;
+    if (o.ctx>0 && (!s->ovctx || o.ctx<s->ovctx)) {
+        s->ovctx = o.ctx;
     }
+    ctxheed(s);
     if (o.prompt>0 && s->sentbytes>0) {
         s->rate.tokens = o.prompt;
         s->rate.bytes  = s->sentbytes;
@@ -3025,13 +3853,38 @@ static b32 unbind(Session *s)
 }
 
 static b32 refusepdf(Session *, Str);
+static b32 refuseimage(Session *, Str);
 
 // Fail the current attempt. Transient failures back off and retry while
 // nothing visible has streamed, and otherwise commit what streamed and
 // ask the agent to continue. Once quick retries are spent, fallbacks and
 // slow retries follow (above). retryms is the server's wish, -1 if none.
-static void fail(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i64 retryms)
+static void asideend(Session *, Arena);
+
+// Whether a request's failure is its model's or endpoint's refusal of
+// tools inline (anbeta), which it learns for the rest of the session.
+static b32 inlinerefused(Session *s, i32 cls, Str msg)
 {
+    if (cls!=CLASS_DETERMINISTIC || !s->inlined.len ||
+            (!contains(msg, "tool_addition") && !contains(msg, "tool_definition") &&
+             !contains(msg, "inline-tools"))) {
+        return 0;
+    }
+    s->inlineno = push(&s->perm, s->inlineno, clone(&s->perm, s->inlined));
+    s->inlined  = {};
+    return 1;
+}
+
+static void failstep(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i64 retryms)
+{
+    if (s->purpose == REQ_TITLE) {
+        inlinerefused(s, cls, msg);
+        asideend(s, scratch);  // no retries: the prompt's title stays
+        return;
+    } else if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // no retries, nothing shown: the turn's own will do
+        return;
+    }
     if (cls == CLASS_RELAY) {
         // Lost by the computer relaying it, not by the endpoint: with
         // nothing visible, sent again at no cost (to another computer if
@@ -3080,6 +3933,28 @@ static void fail(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i64 re
         // A PDF read that the API takes for one but refuses (damaged),
         // which every request after would carry: the newest left out,
         // which is the one this request added, and the step goes again
+        retryevent(s, scratch, RETRY_QUICK, cls, status, 0, msg);
+        request(s, scratch);
+        return;
+    }
+    if (cls==CLASS_DETERMINISTIC && !visible &&
+            (contains(msg, "image") || contains(msg, "vision")) &&
+            refuseimage(s, msg)) {
+        // Images the endpoint refuses (its moderation, a server without
+        // a vision encoder), which every request after would carry, so
+        // that no step could go (#93): the newest message's that no
+        // request it took carried are left out, a text saying why in
+        // their place, and the step goes again, the agent told
+        retryevent(s, scratch, RETRY_QUICK, cls, status, 0, msg);
+        request(s, scratch);
+        return;
+    }
+    if (inlinerefused(s, cls, msg)) {
+        // Tools inline, which the model or the endpoint does not take:
+        // from now on in the tools, as before, which changes what the
+        // reasoning is bound to, so that goes too, and the step goes
+        // again at once
+        unbind(s);
         retryevent(s, scratch, RETRY_QUICK, cls, status, 0, msg);
         request(s, scratch);
         return;
@@ -3196,6 +4071,18 @@ static void fail(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i64 re
     endturn(s, scratch, "error", err);
 }
 
+// A failed request, its usage, if any, priced (titles price their own,
+// and a warm is free), carried by the record that follows if one does,
+// else logged alone.
+static void fail(Session *s, Arena scratch, i32 cls, i32 status, Str msg, i64 retryms)
+{
+    if (s->purpose!=REQ_TITLE && s->purpose!=REQ_WARM) {
+        attemptcost(s, scratch, s->part);
+    }
+    failstep(s, scratch, cls, status, msg, retryms);
+    flushowed(s, scratch);
+}
+
 static void emitdelta(Session *s, Arena scratch, Delta *d)
 {
     Buf   b(&scratch, 256 + d->text.len);
@@ -3310,6 +4197,9 @@ static PrefillLine *prefillline(Engine *e, u64 key)
 
 static void emitprogress(Session *s, Arena scratch, Chunk *c)
 {
+    if (s->aside) {
+        return;  // the session is idle to its frontends
+    }
     // The server's clock if it gives one (llama.cpp's time_ms), which
     // the network's delays leave out, else this one
     Prefill *p = &s->pf;
@@ -3319,7 +4209,7 @@ static void emitprogress(Session *s, Arena scratch, Chunk *c)
     i64 eta = -1, tps10 = 0;
     if (!p->server || c->pms>=0) {
         i64 ms    = p->server ? c->pms : os_ticks(s->e->os)/MS;
-        Str model = s->purpose==REQ_COMPACT ? s->cp.model : s->model;
+        Str model = reqmodel(s);
         u64 key   = (hash(reqep(s)->url)*3 ^ hash(model)) | 1;
         eta = prefilleta(p, prefillline(s->e, key), key, c->pdone, c->ptotal, ms);
         // Tokens per second, tenths, as the output's (tps10): the tokens
@@ -3437,6 +4327,7 @@ static void onhead(Session *s, i32 status, Str headers)
     if (status == 200) {
         Str type = headervalue(headers, "content-type");
         s->plain = type.len && !contains(type, "event-stream");
+        s->okseq = s->purpose==REQ_CHAT ? s->reqseq : s->okseq;
         arm(s, T_IDLE, reqep(s)->idle);
         arm(s, T_PROGRESS, reqep(s)->progress);
         setstate(s, S_STREAM);
@@ -3693,7 +4584,10 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     Engine *e      = s->e;
     Block  *c      = &s->calls[s->callidx];
     Str     repair = status=="cancelled" ? Str{} : callrepair(&scratch, c, s->callfix);
-    Buf     b(&scratch, 512 + text.len);
+    if (s->shnote.len) {
+        text = concat(&scratch, text, concat(&scratch, "\n", s->shnote));
+    }
+    Buf     b(&scratch, 512 + text.len + s->shcwd.len + s->shpwd.len);
     EvOut   w = sbegin(s, &b, EV_TOOLEND);
     putstrkey(&w.json, "call", c->id);
     putstrkey(&w.json, "status", status);
@@ -3720,6 +4614,11 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     if (child.len) {
         putstrkey(&w.json, "child", child);
     }
+    if (s->shdirty) {  // bash (builtin)'s carry from here on, "" for none
+        putstrkey(&w.json, "shell_cwd", s->shcwd);
+        putstrkey(&w.json, "shell_pwd", s->shpwd);
+        putstrkey(&w.json, "shell_env", s->shenv);
+    }
     if (s->msgto.len) {
         putstrkey(&w.json, "to", s->msgto);  // send_message's target
         putstrkey(&w.json, "to_title", s->msgtitle);
@@ -3727,6 +4626,12 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
         putintkey(&w.json, "hop", s->msghop);
     }
     puturls(&w.json, s->callurls);  // a task's report's (webvouch)
+    putspend(&w.json, &s->callspend);
+    if (s->owed.purpose == REQ_SEARCH) {
+        takeowed(s, &w.json, 0);  // an Anthropic search's (webend)
+    }
+    s->spent.usd      += s->callspend.usd;
+    s->spent.unpriced += s->callspend.unpriced;
 
     Msg m = {};
     m.role   = ROLE_TOOL;
@@ -3759,17 +4664,28 @@ static void toolend(Session *s, Arena scratch, Str status, Str text,
     s->msgtitle  = {};
     s->msghow    = {};
     s->callurls  = {};
+    s->callspend = {};
     b32 done = status=="ok" || status=="background";
     s->progressed |= done;
-    if (done && toolmutates(toolfind(c->name))) {
+    // A command that ran was started this call (startcmd), its writes
+    // its own
+    b32 wrote = done && cmdtoolof(s, c->name) && s->sh.cmd &&
+                (s->sh.writes.len || s->sh.any);
+    if (done && (toolmutates(toolfind(c->name)) || wrote)) {
         s->mutations++;
     }
     s->callfail = {};
     s->callfix  = {};
+    s->cmdok    = 0;
+    s->shdirty  = 0;
+    s->shnote   = {};
     s->callidx++;
 }
 
-static void toolstartat(Session *s, Arena scratch, iz k)
+// A call starts. A command's records what runs, argv (its program
+// first), and the paths it is given, each normalized with its use.
+static void toolstartat(Session *s, Arena scratch, iz k, Slice<Str> argv = {},
+                        Slice<CmdPath> paths = {})
 {
     Block *c = &s->calls[k];
     Buf    b(&scratch, 512 + c->args.len);
@@ -3778,6 +4694,25 @@ static void toolstartat(Session *s, Arena scratch, iz k)
     putstrkey(&w.json, "name", c->name);
     putstrkey(&w.json, "args", c->args);
     putstrkey(&w.json, "cwd", s->cwd);
+    if (argv.len) {
+        putkey(&w.json, "argv");
+        putarray(&w.json);
+        for (iz i = 0; i < argv.len; i++) {
+            putstr(&w.json, argv[i]);
+        }
+        putend(&w.json);
+    }
+    if (paths.len) {
+        putkey(&w.json, "paths");
+        putarray(&w.json);
+        for (iz i = 0; i < paths.len; i++) {
+            putobject(&w.json);
+            putstrkey(&w.json, "path", paths[i].value);
+            putstrkey(&w.json, "use", paths[i].write ? Str("write") : Str("read"));
+            putend(&w.json);
+        }
+        putend(&w.json);
+    }
     ssend(s, &w);
     s->callstart = os_ticks(s->e->os);
     CallMark m = {c->id, s->log.seq, s->turn};
@@ -3901,6 +4836,19 @@ static Slice<Str> instrlist(Session *s, Arena *a)
     return instrnames(a, cfgget(s->e->cfg, "instructions", "", "files", 0));
 }
 
+// Forget the stamps of the files the system prompt had, as it is built
+// again: those below the working directory, loaded since, stay.
+static void instrunstamp(Session *s)
+{
+    Slice<InstrStamp> keep = {};
+    for (iz i = 0; i < s->instrfiles.len; i++) {
+        if (!s->instrfiles[i].prompt) {
+            keep = push(&s->perm, keep, s->instrfiles[i]);
+        }
+    }
+    s->instrfiles = keep;
+}
+
 // Stamp files just loaded: into the system prompt, or later for the
 // files under a directory (under).
 static void instrstamp(Session *s, Slice<InstrFile> files, Str under)
@@ -3956,8 +4904,10 @@ static void loginstr(Session *s, Arena scratch, Slice<InstrFile> files,
 }
 
 // The instructions of directories between the working directory and a
-// file a tool worked on, not loaded yet, for the next request.
-static void instrlazy(Session *s, Arena scratch, Str path)
+// file a tool worked on, not loaded yet, for the next request. Seen when
+// the agent read or wrote that file whole: if it is one of them, the
+// note only names it.
+static void instrlazy(Session *s, Arena scratch, Str path, b32 seen = 0)
 {
     Engine    *e      = s->e;
     Slice<Str> loaded = {};
@@ -3966,15 +4916,25 @@ static void instrlazy(Session *s, Arena scratch, Str path)
     }
     Slice<Str>   names = instrlist(s, &scratch);
     Instructions in    = instrnested(e->os, &scratch, s->guard.cwd, path, names,
-                                     loaded, e->home, s->te.windows);
+                                     loaded, e->home, s->te.windows, seen);
     if (!in.files.len) {
         return;
     }
-    Str dir = normpath(&scratch, in.files[0].path, "..", s->te.windows);
-    Buf b(&scratch, 256 + in.text.len);
+    Str dir   = normpath(&scratch, in.files[0].path, "..", s->te.windows);
+    b32 known = 0;
+    for (iz i = 0; i < in.files.len; i++) {
+        known |= seen && in.files[i].path==path;
+    }
+    Buf b(&scratch, 512 + in.text.len);
     print(&b, "Instructions for the files under ");
     print(&b, showpath(s->guard.cwd, dir));
-    print(&b, " apply from now on. Follow them when you work there:");
+    print(&b, " apply from now on. Follow them when you work there");
+    if (known) {
+        print(&b, ", including ");
+        print(&b, showpath(s->guard.cwd, path));
+        print(&b, ", which you have just seen in full");
+    }
+    print(&b, in.text.len ? Str(":") : Str("."));
     print(&b, in.text);
     Str text = finish(&b);
     loginstr(s, scratch, in.files, in.skipped, "nested", {});
@@ -4359,15 +5319,14 @@ static void toolmemory(Session *s, Arena scratch, Args *args)
 // agent did not ask for reaches it as a notice (planheed), as changed
 // instructions do, and so does the mode again after a compaction.
 
-enum : iz {
-    PLAN_MAX = 64 << 10,  // bytes of a plan put to the user
-};
-
-// What plan mode allows, for the agent.
+// What plan mode allows, for the agent, and for a root session's the
+// user's own instructions for it ([plan] prompt and prompt_file, read
+// each time: cfgplanprompt).
 static Str planrules(Session *s, Arena *a)
 {
     Str dir = s->scratch.len ? normpath(a, s->cwd, s->scratch, s->te.windows) : Str{};
-    Buf b(a, 1024 + s->planfile.len + dir.len);
+    Str own = s->depth ? Str{} : cfgplanprompt(s->e->cfg, a);
+    Buf b(a, 1024 + s->planfile.len + dir.len + own.len);
     if (s->depth) {
         print(&b, "Plan mode is on: the agent you work for is planning, so "
                   "you must not change anything. Do not write or edit "
@@ -4392,13 +5351,22 @@ static Str planrules(Session *s, Arena *a)
     }
     print(&b, ". The plan file stays after plan mode ends. Write your plan there in "
               "Markdown: the goal, the changes file by file, and how to "
-              "verify them. Once it is complete, call exit_plan_mode to ask "
-              "the user to approve it. ");
+              "verify them. Make it stand on its own: the user may approve "
+              "it with a clean context, and then it is carried out without "
+              "this conversation, so name the files, the decisions made and "
+              "the user's constraints rather than refer to what was said. "
+              "Once it is complete, call exit_plan_mode to ask the user to "
+              "approve it. ");
     print(&b, tooloffered(&s->te, TOOL_ASKUSER)
               ? Str("If the user must decide something first, ask with "
                     "ask_user before you write the plan.")
               : Str("If you need the user to decide something first, end "
                     "your turn with the question."));
+    if (own.len) {
+        print(&b, "\n\nThe user's own instructions for plan mode ([plan] in "
+                  "their configuration):\n\n");
+        print(&b, own);
+    }
     return finish(&b);
 }
 
@@ -4604,6 +5572,25 @@ static void shellheed(Session *s, Arena scratch)
     }
 }
 
+// After a compaction, which may have left out the cd that bash
+// (builtin)'s commands start from, where that is, when one of the
+// session's shells is that shell.
+static void shcarryheed(Session *s, Arena scratch)
+{
+    b32 builtin = s->te.shell.kind == SHELL_BUILTIN;
+    for (iz i = 0; i < s->te.shells.len; i++) {
+        builtin |= s->te.shells[i].kind == SHELL_BUILTIN;
+    }
+    if (!builtin || !s->te.bash.exe.len || !s->shcwd.len) {
+        return;
+    }
+    Str dir  = s->shpwd.len ? s->shpwd : s->shcwd;
+    Str text = concat(&scratch, concat(&scratch,
+        "In bash (builtin), the next command starts in ", dir),
+        ", where the last one that ended on its own left off.");
+    notify(s, "shell_cwd", text, 0);
+}
+
 // Whether a normalized absolute path is the session's plan file.
 static b32 isplanfile(Session *s, Str path)
 {
@@ -4611,11 +5598,33 @@ static b32 isplanfile(Session *s, Str path)
                                             : path==s->planfile);
 }
 
+// Whether a normalized absolute path leads to the plan file of one of
+// the session's ancestors in memory: its real path is that file (a
+// real path), however it is spelled, and a link there cannot lead
+// elsewhere. A subagent reads it without asking, as the agent it works
+// for may hand it the plan to carry out (#111), unless the user denied
+// it; it changes it only as any other file outside its roots.
+static b32 ancestorplan(Session *s, Arena scratch, Str path)
+{
+    if (!s->parent) {
+        return 0;
+    }
+    Str real = realpathof(s->e->os, &scratch, path, s->guard.win);
+    for (i32 n = 0; real.data && s->parent && n<=TASK_DEPTH; n++) {
+        s = s->parent;
+        if (isplanfile(s, real)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Whether a write to a normalized absolute path is one Bypass mode
 // refuses: under the state directory, lexically or for real, but
 // neither the plan file (a real path) nor inside the guard's roots, as
-// the user allowed those without it.
-static b32 bypassrefuses(Session *s, Arena scratch, Str path)
+// the user allowed those without it. With tree, a write anywhere under
+// the path (a command's write value), so one holding the directory too.
+static b32 bypassrefuses(Session *s, Arena scratch, Str path, b32 tree = 0)
 {
     Os *os  = s->e->os;
     b32 win = s->guard.win;
@@ -4629,7 +5638,9 @@ static b32 bypassrefuses(Session *s, Arena scratch, Str path)
     Str dir  = normpath(&scratch, s->guard.cwd, s->e->statedir, win);
     Str real = realpathof(os, &scratch, dir, win);
     return within(dir, path, win) ||
-           (real.data && want.data && within(real, want, win));
+           (real.data && want.data && within(real, want, win)) ||
+           (tree && (within(path, dir, win) ||
+                     (real.data && want.data && within(want, real, win))));
 }
 
 // Whether plan mode lets the file tools change the file at a normalized
@@ -4705,7 +5716,9 @@ static PlanText readplan(Session *s, Arena *a)
         Buf b(a, 256 + s->planfile.len);
         print(&b, "The plan is too long to put to the user: keep ");
         print(&b, s->planfile);
-        print(&b, " under 64 KiB, then call exit_plan_mode again.");
+        print(&b, " under ");
+        print(&b, (i64)PLAN_MAX>>10);
+        print(&b, " KiB, then call exit_plan_mode again.");
         r.err = finish(&b);
         r.big = 1;
     } else if (rd.err || !trim(rd.data).len) {
@@ -4726,7 +5739,9 @@ static PlanText readplan(Session *s, Arena *a)
 static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
                         i64 wait)
 {
-    b32 leave = s->ask.tool == TOOL_PLANEXIT;
+    b32 leave  = s->ask.tool == TOOL_PLANEXIT;
+    b32 wclear = s->planclear;  // answered "clear" (cmd answer)
+    s->planclear = 0;
     toolstart(s, scratch);
     if (by == DENY_CANCEL) {
         toolend(s, scratch, "cancelled", "Not run: the user cancelled the turn.",
@@ -4736,12 +5751,25 @@ static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
 
     Str      rules = {};
     PlanText plan  = {};
+    b32      clear = allow && leave && wclear;
     if (allow && !leave) {
         setmode(s, scratch, MODE_PLAN, "agent");
         rules = planrules(s, &scratch);
     } else if (allow) {
         plan = readplan(s, &scratch);
         setmode(s, scratch, MODE_BUILD, "approved");
+    }
+    if (clear && (!plan.err.len || plan.big)) {
+        // Cleared once the step's calls end (toolsdone): the plan as
+        // approved, or where it is when too long to repeat
+        b32 inline_ = !plan.err.len && plan.text.len<=PLAN_INLINE;
+        s->planclear = 1;
+        s->planctext = inline_ ? clone(&s->perm, plan.text) : Str{};
+        toolend(s, scratch, "ok", "The user approved your plan with a clean "
+                "context: plan mode is off, and this conversation gives way to "
+                "a checkpoint with the plan, from which you carry it out.",
+                0, 0, {}, 0);
+        return;
     }
     Buf b(&scratch, 1024 + note.len + rules.len + plan.text.len);
     if (allow && !leave) {
@@ -4750,6 +5778,11 @@ static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     } else if (allow) {
         print(&b, "The user approved your plan, and plan mode is off: carry "
                   "it out now. ");
+        if (clear) {
+            // Emptied since the ask: nothing to carry over
+            print(&b, "The user asked for a clean context, but the plan file "
+                      "was empty, so this conversation stays. ");
+        }
         if (tooloffered(&s->te, TOOL_TODO)) {
             print(&b, "If it has several steps, begin with a todo list of "
                       "them (todo_write), sent with your first tool call, and "
@@ -4759,18 +5792,35 @@ static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
             // The user emptied it, or made it too long, since the ask
             print(&b, "The plan file, ");
             print(&b, s->planfile);
-            print(&b, plan.big ? Str(", grew over 64 KiB before the user approved it: "
-                                     "read it there, and carry out what it says.")
-                               : Str(", was empty or unreadable when the user approved "
-                                     "it: carry out the plan as you wrote it."));
+            if (plan.big) {
+                print(&b, ", grew over ");
+                print(&b, (i64)PLAN_MAX>>10);
+                print(&b, " KiB before the user approved it: read it there, and "
+                          "carry out what it says.");
+            } else {
+                print(&b, ", was empty or unreadable when the user approved it: "
+                          "carry out the plan as you wrote it.");
+            }
         } else if (hash(plan.text) != s->ask.plansum) {
             // Revised by hand (Edit plan), which the user approved
             print(&b, "The user revised the plan before approving it, so it is "
-                      "not the one you wrote: carry out the revised plan, below "
-                      "and in ");
+                      "not the one you wrote: carry out the revised plan");
+            if (plan.text.len > PLAN_INLINE) {
+                // Too long to repeat in the context: the file has it
+                print(&b, ", in ");
+                print(&b, s->planfile);
+                print(&b, ". Read it there first.");
+            } else {
+                print(&b, ", below and in ");
+                print(&b, s->planfile);
+                print(&b, ".\n\n");
+                print(&b, plan.text);
+            }
+        } else if (plan.text.len > PLAN_INLINE) {
+            // The agent wrote it, so it has it: no second copy
+            print(&b, "The plan, as approved, is the one in ");
             print(&b, s->planfile);
-            print(&b, ".\n\n");
-            print(&b, plan.text);
+            print(&b, ".");
         } else {
             print(&b, "The plan, as approved, also in ");
             print(&b, s->planfile);
@@ -4835,9 +5885,12 @@ static void planresolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
 }
 
 // The result of ask_user, as the agent reads it: the answers to qs (qa,
-// for an allow), or why there are none. A cancel has its own.
+// for an allow), or why there are none. A cancel has its own. A skip
+// with a steer waiting (steered), which the agent reads next, sets the
+// questions aside for it rather than taking the recommendations: the
+// user's way to say "not these" (#127).
 static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
-                        b32 allow, i32 by, Str note)
+                        b32 allow, i32 by, Str note, b32 steered)
 {
     iz cap = 512 + note.len;
     for (iz i = 0; i < qs.len; i++) {
@@ -4863,6 +5916,18 @@ static Str questiontext(Arena *a, Slice<AskQuestion> qs, QAnswers *qa,
                 print(&b, "The user skipped your questions, and wrote "
                           "instead: ");
                 print(&b, note);
+                if (steered) {
+                    print(&b, "\n\nA message from them follows these "
+                              "results: read it too.");
+                }
+                break;
+            }
+            if (steered) {
+                print(&b, "The user skipped your questions and sent a "
+                          "message, which follows these results. Read it "
+                          "before going on: it may correct what your "
+                          "questions assumed, so go by it, not by your "
+                          "recommended options.");
                 break;
             }
             print(&b, "The user skipped your questions: ");
@@ -4929,7 +5994,8 @@ static void questionresolve(Session *s, Arena scratch, b32 allow, i32 by,
                 0, 0, {}, 0);
         return;
     }
-    Str text = questiontext(&scratch, args.questions, qa, allow, by, note);
+    Str text = questiontext(&scratch, args.questions, qa, allow, by, note,
+                            s->steers.len > 0);
     toolend(s, scratch, allow ? Str("ok") : Str("denied"), text, 0, 0, {}, 0);
 }
 
@@ -4968,6 +6034,51 @@ static b32 cfgfile(Session *s, Arena scratch, Str path)
         }
     }
     return 0;
+}
+
+// Whether a grant is a path's, not one of a class, a tool, the web or
+// an image.
+static b32 grantispath(Grant g)
+{
+    return !g.desk && !g.mcp.len && !g.web.len && !g.image.len;
+}
+
+// Whether the user let the agent write a configuration file unasked: a
+// write grant of the Permissions pane's that names the file itself. No
+// ask offers one (askcall), and a grant of a directory holding the file
+// leaves it asked about.
+static b32 cfggranted(Session *s, Arena scratch, Str path)
+{
+    Str real = cfgreal(s, &scratch, path);
+    for (iz i = 0; i < s->grants.len; i++) {
+        Grant *g = &s->grants[i];
+        if (g->pane && g->write && grantispath(*g) && g->path.len &&
+                cfgsame(s, cfgreal(s, &scratch, g->path), real)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The configuration's files at or under a normalized absolute path,
+// lexically or where they lead: what a command's write value would let
+// its program change.
+static Slice<Str> cfgheld(Session *s, Arena *a, Str path)
+{
+    Config    *c = s->e->cfg;
+    Slice<Str> r = {};
+    if (!c || !c->path.len || cut(path, 0).ok) {
+        return r;
+    }
+    b32 win  = s->te.windows;
+    Str real = cfgreal(s, a, path);
+    for (iz i = 0; i < c->watch.len; i++) {
+        Str f = normpath(a, s->guard.cwd, c->watch[i], win);
+        if (within(path, f, win) || within(real, cfgreal(s, a, f), win)) {
+            r = push(a, r, f);
+        }
+    }
+    return r;
 }
 
 // A load of the configuration put to use: by the sessions, and by the
@@ -5059,6 +6170,7 @@ struct PatchGuard {
     b32       many;
     Str       nul;
     Str       state;
+    GuardPath deny;  // in Bypass, a file the user denied: refused
 };
 
 static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
@@ -5075,7 +6187,8 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
             } else {
                 f->file = g.path;
             }
-            g.config = !bypassing(s) && cfgfile(s, *a, g.path);
+            g.config = !bypassing(s) && cfgfile(s, *a, g.path) &&
+                       !cfggranted(s, *a, g.path);
             if ((g.inside && !g.config) || g.path==allowed || g.path==r.out.path ||
                     isplanfile(s, g.path)) {
                 continue;
@@ -5087,6 +6200,8 @@ static PatchGuard patchguard(Session *s, Arena *a, Patch *p, Str allowed)
                 r.nul = g.path;
             } else if (!r.state.data && bypassrefuses(s, *a, g.path)) {
                 r.state = g.path;
+            } else if (!r.deny.path.data && g.deny.data && bypassing(s)) {
+                r.deny = g;
             }
         }
     }
@@ -5119,6 +6234,11 @@ static void runpatch(Session *s, Arena scratch, Args *args, Str allowed)
     } else if (pg.state.data) {
         Str text = guardstatedenial(&scratch, toolnames[TOOL_EDIT], pg.state,
                                     e->statedir, s->guard.cwd);
+        toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+        return;
+    } else if (pg.deny.path.data) {
+        Str text = guarddenyrefusal(&scratch, toolnames[TOOL_EDIT], pg.deny.path,
+                                    pg.deny.deny);
         toolend(s, scratch, "denied", text, 0, 0, {}, 0);
         return;
     } else if (pg.out.path.data && !bypassing(s)) {
@@ -5185,8 +6305,17 @@ static b32 readpdf(Session *, Arena, Str, Args *);
 // if the call finished, 0 if it goes on (a search).
 static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
 {
+    Str deny = {};
+    if (bypassing(s) && !(tool==TOOL_EDIT && s->te.edit==EDIT_PATCH)) {
+        // Bypass asks about nothing, but keeps out of the user's denies
+        deny = guardpath(s->e->os, &scratch, &s->guard, path, toolreads(tool)).deny;
+    }
     if (cut(path, 0).ok && bypassing(s)) {
         toolend(s, scratch, "denied", NULREFUSAL, 0, 0, {}, 0);
+        return 1;
+    } else if (deny.data) {
+        Str text = guarddenyrefusal(&scratch, toolnames[tool], path, deny);
+        toolend(s, scratch, "denied", text, 0, 0, {}, 0);
         return 1;
     } else if (tool==TOOL_GREP || tool==TOOL_GLOB) {
         return startsearch(s, scratch, tool, path, args);
@@ -5228,7 +6357,7 @@ static b32 runfile(Session *s, Arena scratch, i32 tool, Str path, Args *args)
         instrown(s, scratch, path);
     }
     if (o.ok) {
-        instrlazy(s, scratch, path);
+        instrlazy(s, scratch, path, tool==TOOL_WRITE || o.whole);
     }
     if (o.ok && (tool==TOOL_WRITE || tool==TOOL_EDIT)) {
         Slice<Str> wrote = {};
@@ -5260,6 +6389,18 @@ static_assert(countof(bynames) == DENY_COUNT);
 // its root too, by "subagent". Every grant is given to every session of
 // the tree in memory, and logged by "parent" in those it was new to.
 // The frozen system prompt never names a grant.
+//
+// The Permissions pane gives grants too, by "user" with pane set, and
+// takes them back: a revoke record drops the grants it names, a path's
+// whatever their access, in every session of the tree in memory, as a
+// grant spreads. A session not in memory keeps what its log gave it.
+// The pane also keeps the file tools out of paths (deny records):
+// holes in the guard, where each use is asked about with no always,
+// Bypass refuses it, and searches leave the files out, unless a grant
+// inside opens a part again, as the deepest decision holds. The agent
+// is told of the pane's changes (grantheed), and learns of the rest
+// from its asks' answers. Engines before these records skip them, so
+// there a revoke or a deny does not hold.
 
 // The desktop classes a session's grants cover, as bits.
 static u32 deskgranted(Session *s)
@@ -5273,13 +6414,6 @@ static u32 deskgranted(Session *s)
     return r;
 }
 
-// Whether a grant is a path's, not one of a class, a tool, the web or
-// an image.
-static b32 grantispath(Grant g)
-{
-    return !g.desk && !g.mcp.len && !g.web.len && !g.image.len;
-}
-
 // A grant's strings in an arena.
 static Grant grantclone(Arena *a, Grant g)
 {
@@ -5289,6 +6423,13 @@ static Grant grantclone(Arena *a, Grant g)
     g.host  = g.host.len ? clone(a, g.host) : Str{};
     g.image = g.image.len ? clone(a, g.image) : Str{};
     return g;
+}
+
+// Whether two grants give the same, wherever they came from.
+static b32 grantsame(Grant a, Grant b)
+{
+    return a.path==b.path && !a.write==!b.write && a.desk==b.desk &&
+           a.mcp==b.mcp && a.web==b.web && a.host==b.host && a.image==b.image;
 }
 
 static b32 hasgrant(Session *s, Grant want)
@@ -5328,6 +6469,22 @@ static void guardgrants(Session *s, Arena *perm, Guard *g)
     }
 }
 
+// Note a grant the agent knows of without being told: one an ask of its
+// own was answered with (always), a skill's, or a copy of either. Of
+// the Permissions pane's, it hears from a notice (grantheed).
+static void grantknown(Session *s, Grant g)
+{
+    if (g.pane) {
+        return;
+    }
+    for (iz i = 0; i < s->grantsheard.len; i++) {
+        if (grantsame(s->grantsheard[i], g)) {
+            return;
+        }
+    }
+    s->grantsheard = push(&s->perm, s->grantsheard, grantclone(&s->perm, g));
+}
+
 // Give a session in memory a grant, from its next call on. Whether it
 // is new to the session.
 static b32 addgrant(Session *s, Grant g)
@@ -5337,11 +6494,297 @@ static b32 addgrant(Session *s, Grant g)
     }
     g = grantclone(&s->perm, g);
     s->grants = push(&s->perm, s->grants, g);
+    grantknown(s, g);
     if (grantispath(g)) {
         i32 flags = ROOT_HIDDEN | ROOT_MISSING | (g.write ? 0 : ROOT_READ);
         guardadd(s->e->os, &s->perm, &s->guard, g.path, flags);
     }
     return 1;
+}
+
+// Whether a revoke of r takes back grant g: a path's grant, whatever its
+// access, a class, an MCP grant by its name, whatever its url, the web
+// grant or the image.
+static b32 grantrevokes(Grant r, Grant g)
+{
+    if (r.desk) {
+        return g.desk == r.desk;
+    } else if (r.image.len) {
+        return g.image == r.image;
+    } else if (r.web.len) {
+        return g.web==r.web && g.host==r.host;
+    } else if (r.mcp.len) {
+        return g.mcp == r.mcp;
+    }
+    return grantispath(g) && r.path.len && g.path==r.path;
+}
+
+// Drop the grants that a revoke of r takes back: how many.
+static iz grantsdrop(Slice<Grant> *gs, Grant r)
+{
+    iz n = 0;
+    for (iz i = 0; i < gs->len; i++) {
+        if (!grantrevokes(r, (*gs)[i])) {
+            (*gs)[n++] = (*gs)[i];
+        }
+    }
+    iz dropped = gs->len - n;
+    gs->len = n;
+    return dropped;
+}
+
+// Where a list of denies has a path, as the pane gave it, else -1.
+static iz denyat(Slice<Str> denies, Str path)
+{
+    for (iz i = 0; i < denies.len; i++) {
+        if (denies[i] == path) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Add a deny to a list, or with on false drop it: whether it changed.
+static b32 denyset(Arena *perm, Slice<Str> *denies, Str path, b32 on)
+{
+    iz at = denyat(*denies, path);
+    if (on && at<0) {
+        *denies = push(perm, *denies, clone(perm, path));
+        return 1;
+    } else if (!on && at>=0) {
+        for (iz i = at+1; i < denies->len; i++) {
+            (*denies)[i-1] = (*denies)[i];
+        }
+        denies->len--;
+        return 1;
+    }
+    return 0;
+}
+
+// Take back a session in memory's grants that r names, from its next
+// call on, its guard made anew without them. Whether it had any.
+static Guard sessionguard(Session *, Arena *);
+static b32 revokegrant(Session *s, Grant r)
+{
+    if (!grantsdrop(&s->grants, r)) {
+        return 0;
+    }
+    if (grantispath(r)) {
+        s->guard = sessionguard(s, &s->perm);
+    }
+    return 1;
+}
+
+// A session in memory's deny of a path, from its next call on, or with
+// on false its end: its guard made anew. Whether it changed.
+static b32 denypath(Session *s, Str path, b32 on)
+{
+    if (!denyset(&s->perm, &s->denies, path, on)) {
+        return 0;
+    }
+    s->guard = sessionguard(s, &s->perm);
+    return 1;
+}
+
+// A path's state among grants and denies, as the Permissions pane sets
+// it: "deny", "write", "read" or "none".
+static Str grantsat(Slice<Grant> gs, Slice<Str> denies, Str path)
+{
+    if (denyat(denies, path) >= 0) {
+        return "deny";
+    }
+    Str r = "none";
+    for (iz i = 0; i < gs.len; i++) {
+        if (grantispath(gs[i]) && gs[i].path==path) {
+            r = gs[i].write ? Str("write") : r=="write" ? r : Str("read");
+        }
+    }
+    return r;
+}
+
+// Whether a list holds a grant the same as g.
+static b32 grantin(Slice<Grant> gs, Grant g)
+{
+    for (iz i = 0; i < gs.len; i++) {
+        if (grantsame(gs[i], g)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// What the agent knows of its permissions after a summary, which may
+// have left out what it was told: the grants it knew of without being
+// told (grantknown), the pane's to be told again, as what still holds
+// rather than as a change (#79).
+static void grantforget(Session *s)
+{
+    s->grantsheard  = {};
+    s->deniesheard  = {};
+    s->grantsagain  = 1;
+    for (iz i = 0; i < s->grants.len; i++) {
+        grantknown(s, s->grants[i]);
+    }
+}
+
+static Str grantclass(Grant);
+
+// One line of a "grants" notice: what changed of a grant of a kind other
+// than a path's, g, given or (on false) taken back. Told again after a
+// summary (again), a grant given is said to hold, not to be new.
+static void grantline(Buf *b, Grant g, b32 on, b32 again)
+{
+    Str may = again ? Str("You may ") : Str("You may now ");
+    print(b, "\n- ");
+    if (g.desk) {
+        print(b, on ? may : Str("The desktop tool's "));
+        print(b, on ? Str("use the desktop tool's ") : Str(""));
+        print(b, grantclass(g));
+        print(b, on ? Str(" actions without asking.") : Str(" actions ask again."));
+    } else if (g.mcp.len) {
+        Str name = startswith(g.mcp, "mcp__") ? cuthead(g.mcp, 5) : g.mcp;  // past "mcp__"
+        Cut c    = cut(name, '_');
+        b32 one  = c.ok && startswith(c.tail, "_");
+        print(b, on ? may : Str("Calls to "));
+        print(b, on ? Str("call ") : Str(""));
+        if (one) {
+            print(b, "the MCP tool ");
+            print(b, g.mcp);
+        } else {
+            print(b, "the tools of the MCP server ");
+            print(b, name);
+        }
+        print(b, on ? Str(" without asking.") : Str(" ask again."));
+    } else if (g.web == "search") {
+        print(b, on ? may : Str("Web searches ask again."));
+        print(b, on ? Str("search the web without asking.") : Str(""));
+    } else if (g.web.len) {
+        print(b, on ? may : Str("Fetching pages of "));
+        print(b, on ? Str("fetch pages of ") : Str(""));
+        print(b, g.host);
+        print(b, on ? Str(" without asking.") : Str(" asks again."));
+    } else if (g.image.len) {
+        print(b, on ? may : Str("Subagents in the container image "));
+        print(b, on ? Str("start subagents in the container image ") : Str(""));
+        print(b, g.image);
+        print(b, on ? Str(" without asking.") : Str(" ask again."));
+    }
+}
+
+// One line of a "grants" notice: a path's state, from was to now. Told
+// again after a summary (again), a state is said to hold, not to be new.
+static void grantpathline(Session *s, Arena scratch, Buf *b, Str path,
+                          Str was, Str now, b32 again)
+{
+    Str may = again ? Str("You may ") : Str("You may now ");
+    print(b, "\n- ");
+    if (now == "write") {
+        print(b, may);
+        print(b, "read and write ");
+        print(b, path);
+        print(b, " (and everything under it) without asking.");
+        if (cfgfile(s, scratch, path)) {
+            print(b, " It is Prospero's own configuration: a write there "
+                     "reloads it.");
+        }
+    } else if (now == "read") {
+        print(b, may);
+        print(b, was=="write" ? Str("only read ") : Str("read "));
+        print(b, path);
+        print(b, was=="write" ? Str(" (and everything under it): writes there ask.")
+                              : Str(" (and everything under it) without asking."));
+    } else if (now == "deny") {
+        print(b, path);
+        print(b, " is denied: keep out of it by any route, the shell too. "
+                 "The file tools ask there, and searches leave it out.");
+    } else if (was == "deny") {
+        print(b, path);
+        print(b, " is no longer denied.");
+    } else {
+        print(b, "Your permission for ");
+        print(b, path);
+        print(b, " was taken back: the file tools ask there again, unless "
+                 "it is in your workspace.");
+    }
+}
+
+// Queue the notice of the user's changes in the Permissions pane, unless
+// the agent knows its permissions as they are: one notice for all the
+// changes since it was last told, a notice of them queued before gone.
+// Its record carries the whole set it leaves the agent knowing. After a
+// summary (grantsagain, the told set emptied of the pane's by
+// grantforget) it says what still holds rather than calling it a change
+// (#79), until such a notice is delivered: one queued at the summary is
+// remade at the next request, and a reopen forgets again.
+static void grantheed(Session *s, Arena scratch)
+{
+    b32 again = s->grantsagain;
+    iz n = 0;
+    for (iz i = 0; i < s->notices.len; i++) {
+        if (!(s->notices[i].kind == "grants")) {
+            s->notices[n++] = s->notices[i];
+        }
+    }
+    s->notices.len = n;
+
+    Slice<Grant> was = s->grantsheard;
+    Slice<Str>   wasd = s->deniesheard;
+    Slice<Str>   paths = {};
+    for (iz i = 0; i < s->grants.len + was.len; i++) {
+        Grant g = i<s->grants.len ? s->grants[i] : was[i-s->grants.len];
+        if (grantispath(g) && g.path.len) {
+            paths = push(&scratch, paths, g.path);
+        }
+    }
+    for (iz i = 0; i < s->denies.len + wasd.len; i++) {
+        paths = push(&scratch, paths, i<s->denies.len ? s->denies[i]
+                                                       : wasd[i-s->denies.len]);
+    }
+
+    Buf b(&scratch, 1024);
+    print(&b, again ? Str("Your permissions as the user set them in the "
+                          "Permissions pane, unchanged by the summary:")
+                    : Str("The user changed your permissions in the "
+                          "Permissions pane:"));
+    iz lines = 0;
+    for (iz i = 0; i < paths.len; i++) {
+        b32 seen = 0;
+        for (iz k = 0; k<i && !seen; k++) {
+            seen = paths[k] == paths[i];
+        }
+        Str from = grantsat(was, wasd, paths[i]);
+        Str to   = grantsat(s->grants, s->denies, paths[i]);
+        if (!seen && from!=to) {
+            grantpathline(s, scratch, &b, paths[i], from, to, again);
+            lines++;
+        }
+    }
+    for (i32 on = 1; on >= 0; on--) {
+        Slice<Grant> a = on ? s->grants : was;
+        Slice<Grant> z = on ? was : s->grants;
+        for (iz i = 0; i < a.len; i++) {
+            Grant g = a[i];
+            b32   proj = startswith(g.mcp, "project");
+            if (!grantispath(g) && !proj && !grantin(z, g)) {
+                grantline(&b, g, on, again);
+                lines++;
+            }
+        }
+    }
+    if (!lines) {
+        s->grantsagain = 0;  // nothing of the pane's to tell again
+        return;
+    }
+    print(&b, "\nThese hold for this session and its subagents, and cover "
+              "the file tools, not shell commands: keep to them there too.");
+    notify(s, "grants", finish(&b), 0);
+    Notice *t = &s->notices[s->notices.len-1];
+    for (iz i = 0; i < s->grants.len; i++) {
+        t->grants = push(&s->perm, t->grants, grantclone(&s->perm, s->grants[i]));
+    }
+    for (iz i = 0; i < s->denies.len; i++) {
+        t->denies = push(&s->perm, t->denies, clone(&s->perm, s->denies[i]));
+    }
 }
 
 // A grant record's grant, not cloned: zero (no path, no class) if it
@@ -5371,6 +6814,7 @@ static Grant grantof(Json *j)
         g.path  = jsonstr(jsonget(j, "path"));
         g.write = jsonstr(jsonget(j, "access")) == "write";
     }
+    g.pane = jsonint(jsonget(j, "pane"), 0) != 0;
     return g;
 }
 
@@ -5385,32 +6829,49 @@ static Str grantclass(Grant g)
     return {};
 }
 
-// The durable record of a grant: by "user" (req, the ask it answered),
-// "parent" (inherited) or "subagent" (from, the subagent it answered).
+// A grant's own keys, as its record has them (grantof): its kind's, and
+// a path's access.
+static void putgrant(JsonOut *w, Grant g)
+{
+    if (g.image.len) {
+        putstrkey(w, "image", g.image);
+    } else if (g.web.len) {
+        putstrkey(w, "web", g.web);
+        if (g.host.len) {
+            putstrkey(w, "host", g.host);
+        }
+    } else if (g.mcp.len) {
+        putstrkey(w, "mcp", g.mcp);
+        if (g.host.len) {
+            putstrkey(w, "sha256", g.host);
+        }
+    } else if (g.desk) {
+        putstrkey(w, "desktop", grantclass(g));
+    } else {
+        putstrkey(w, "path", g.path);
+        putstrkey(w, "access", g.write ? Str("write") : Str("read"));
+    }
+}
+
+// The size a record of g needs, besides its other keys.
+static iz grantsize(Grant g)
+{
+    return 64 + g.path.len + g.mcp.len + g.web.len + g.host.len + g.image.len;
+}
+
+// The durable record of a grant: by "user" (req, the ask it answered, or
+// pane, given in the Permissions pane), "parent" (inherited) or
+// "subagent" (from, the subagent it answered).
 static void loggrant(Session *s, Arena scratch, Grant g, Str by, Str req, Str from)
 {
     if (s->readonly) {
         return;
     }
-    Buf   b(&scratch, 256 + g.path.len + g.host.len + g.image.len + req.len + from.len);
+    Buf   b(&scratch, 256 + grantsize(g) + req.len + from.len);
     EvOut w = sbegin(s, &b, EV_GRANT);
-    if (g.image.len) {
-        putstrkey(&w.json, "image", g.image);
-    } else if (g.web.len) {
-        putstrkey(&w.json, "web", g.web);
-        if (g.host.len) {
-            putstrkey(&w.json, "host", g.host);
-        }
-    } else if (g.mcp.len) {
-        putstrkey(&w.json, "mcp", g.mcp);
-        if (g.host.len) {
-            putstrkey(&w.json, "sha256", g.host);
-        }
-    } else if (g.desk) {
-        putstrkey(&w.json, "desktop", grantclass(g));
-    } else {
-        putstrkey(&w.json, "path", g.path);
-        putstrkey(&w.json, "access", g.write ? Str("write") : Str("read"));
+    putgrant(&w.json, g);
+    if (g.pane) {
+        putintkey(&w.json, "pane", 1);
     }
     putstrkey(&w.json, "by", by);
     if (req.len) {
@@ -5431,11 +6892,20 @@ static Session *treeroot(Session *s)
     return s;
 }
 
+// The checkout a session works in, if a worktree, else null: the
+// repository's main checkout, or none (wtfor).
+static Str wtsrc(Session *s)
+{
+    return s->wt.name.len ? s->wt.path : Str{};
+}
+
 // The user's "always" for the ask of s: logged in s, and in its root if
 // that is another session in memory, then given to the whole tree, and
 // logged by "parent" in each other session of it that lacked it, so
-// that one opened again later has it as it had it here. A skill's
-// directory is granted the same way, by "skill" (skillgrant).
+// that one opened again later has it as it had it here. A subagent in
+// a worktree of its own gets a path in s's checkout as in its worktree
+// (wtfor). A skill's directory is granted the same way, by "skill"
+// (skillgrant).
 static void usergrant(Session *s, Arena scratch, Grant g, Str req, Str by)
 {
     Session *root = treeroot(s);
@@ -5445,11 +6915,127 @@ static void usergrant(Session *s, Arena scratch, Grant g, Str req, Str by)
         loggrant(root, scratch, g, "subagent", req, s->sid);
     }
     for (Session *t = s->e->sessions; t; t = t->next) {
-        if (treeroot(t)==root && addgrant(t, g) &&
+        Arena a  = scratch;
+        Grant tg = g;
+        tg.path  = t==s ? g.path : wtfor(t, &a, wtsrc(s), g.path);
+        if (treeroot(t)==root && addgrant(t, tg) &&
                 t!=s && !(t==root && top)) {
-            loggrant(t, scratch, g, "parent", {}, {});
+            loggrant(t, a, tg, "parent", {}, {});
         }
     }
+}
+
+// The durable record of a revoke of r's grants, or with deny of the
+// deny of r's path, by and from as for a grant's (loggrant). A path's
+// has no access, as it takes back every grant of the path.
+static void logrevoke(Session *s, Arena scratch, Grant r, b32 deny, Str by, Str from)
+{
+    if (s->readonly) {
+        return;
+    }
+    Buf   b(&scratch, 256 + grantsize(r) + from.len);
+    EvOut w = sbegin(s, &b, EV_REVOKE);
+    if (grantispath(r)) {
+        putstrkey(&w.json, "path", r.path);
+        if (deny) {
+            putintkey(&w.json, "deny", 1);
+        }
+    } else {
+        putgrant(&w.json, r);
+    }
+    putstrkey(&w.json, "by", by);
+    if (from.len) {
+        putstrkey(&w.json, "from", from);
+    }
+    ssend(s, &w);
+}
+
+// The durable record of a deny of a path, by and from as for a grant's.
+static void logdeny(Session *s, Arena scratch, Str path, Str by, Str from)
+{
+    if (s->readonly) {
+        return;
+    }
+    Buf   b(&scratch, 256 + path.len + from.len);
+    EvOut w = sbegin(s, &b, EV_DENY);
+    putstrkey(&w.json, "path", path);
+    putstrkey(&w.json, "by", by);
+    if (from.len) {
+        putstrkey(&w.json, "from", from);
+    }
+    ssend(s, &w);
+}
+
+// Who changed a grant or a deny, as a session t of s's tree logs it: by
+// "user" in s itself, "subagent" in its root (from s), "parent" in the
+// rest.
+struct TreeBy {
+    Str by;
+    Str from;
+};
+
+static TreeBy treeby(Session *s, Session *t)
+{
+    Session *root = treeroot(s);
+    b32      top  = root!=s && !root->psid.len;
+    TreeBy   r    = {};
+    r.by   = t==s ? Str("user") : t==root && top ? Str("subagent") : Str("parent");
+    r.from = t!=s && t==root && top ? s->sid : Str{};
+    return r;
+}
+
+// The user's revoke in the Permissions pane, from s: r's grants taken
+// back in each session of the tree in memory that had any, and logged
+// there (treeby). Whether any session had them.
+static b32 userrevoke(Session *s, Arena scratch, Grant r)
+{
+    Session *root = treeroot(s);
+    b32      any  = 0;
+    for (Session *t = s->e->sessions; t; t = t->next) {
+        Arena a  = scratch;
+        Grant tr = r;
+        tr.path  = t==s ? r.path : wtfor(t, &a, wtsrc(s), r.path);
+        if (treeroot(t)==root && revokegrant(t, tr)) {
+            TreeBy b = treeby(s, t);
+            logrevoke(t, a, tr, 0, b.by, b.from);
+            any = 1;
+        }
+    }
+    return any;
+}
+
+// The user's deny of a path in the Permissions pane, from s, or with on
+// false its end: in each session of the tree in memory that it changes,
+// and logged there (treeby). Whether any session changed.
+static b32 userdeny(Session *s, Arena scratch, Str path, b32 on)
+{
+    Session *root = treeroot(s);
+    b32      any  = 0;
+    for (Session *t = s->e->sessions; t; t = t->next) {
+        if (treeroot(t) != root) {
+            continue;
+        }
+        // In a worktree subagent, as in its worktree, and as given too,
+        // as a deny only narrows
+        Arena a     = scratch;
+        Str   in    = t==s ? path : wtfor(t, &a, wtsrc(s), path);
+        Str   paths[2] = {in, path};
+        for (iz i = 0; i < (in.data==path.data ? 1 : 2); i++) {
+            if (!denypath(t, paths[i], on)) {
+                continue;
+            }
+            TreeBy b = treeby(s, t);
+            if (on) {
+                logdeny(t, a, paths[i], b.by, b.from);
+            } else {
+                Grant r = {};
+                r.path = paths[i];
+                logrevoke(t, a, r, 1, b.by, b.from);
+            }
+            any = 1;
+        }
+    }
+    return any;
 }
 
 // Resolve the current call's ask: log the answer, then run the call, or
@@ -5500,6 +7086,9 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         if (trust) {
             putintkey(&w.json, "trust", 1);
         }
+        if (allow && s->planclear) {
+            putintkey(&w.json, "clear", 1);  // with a clean context
+        }
         if (qa) {
             putkey(&w.json, "answers");
             putanswers(&w.json, qa);
@@ -5548,6 +7137,11 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     } else if (k->tool == TOOL_TASK) {
         taskanswered(s, allow, by, note, (t - k->opened + SEC/2) / SEC);
         return;  // the caller's nexttool asks the next, or starts them
+    } else if (k->cmd.len && allow) {
+        // A command's path, allowed for this call: the caller's nexttool
+        // runs the call again, which asks about its next path, or starts
+        s->cmdok |= (u64)1 << k->cmdslot;
+        return;
     }
     toolstart(s, scratch);
     if (k->mcp) {
@@ -5576,7 +7170,7 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
         return;
     }
     GuardDenial d = {};
-    d.tool = toolnames[k->tool];
+    d.tool = k->cmd.len ? k->cmdwho : toolnames[k->tool];
     d.gp   = k->gp;
     d.cwd  = s->guard.cwd;
     d.hint = k->hint;
@@ -5587,37 +7181,48 @@ static void resolve(Session *s, Arena scratch, b32 allow, i32 by, Str note,
     toolend(s, scratch, "denied", text, 0, 0, {}, 0);
 }
 
-// A call the guard does not allow by itself. The user is asked if
+// A path the guard does not allow by itself. The user is asked if
 // attending, and otherwise it is denied at once. Returns 1 if the call
-// finished, 0 if the session now waits for an answer.
-static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
+// finished, 0 if the session now waits for an answer. who names the use
+// in the guard's texts; create says the tool may make the path, for the
+// hint; isdir that "always" offers the path itself, not its directory;
+// req is the request's id. A command's ask (cmd its name) says too what
+// would run (shown), and which of the call's paths it is about (slot).
+static b32 askpath(Session *s, Arena scratch, i32 tool, Str who, b32 read,
+                   b32 create, b32 isdir, GuardPath *gp, Str req, Str shown = {},
+                   Str cmd = {}, i32 slot = 0)
 {
     Engine   *e    = s->e;
     Block    *c    = &s->calls[s->callidx];
-    b32       read = toolreads(tool);
     GuardHint h    = {};
     if (!gp->diverged) {
-        h = guardhint(e->os, &scratch, &s->guard, gp->path, read, tool==TOOL_WRITE);
+        h = guardhint(e->os, &scratch, &s->guard, gp->path, read, create);
     }
-    // What "always" would allow: a search's directory itself, else the
-    // directory the path is in
-    b32 search = tool==TOOL_GREP || tool==TOOL_GLOB;
-    b32 isdir  = search && os_stat(e->os, scratch, gp->path).type==STAT_DIR;
-    Str grant  = gp->config ? Str{} : guardgrant(&scratch, &s->guard, gp, isdir);
+    // What "always" would allow: nothing in a path the user denied, which
+    // only the Permissions pane opens again
+    Str grant  = gp->config || gp->deny.data ? Str{}
+                 : guardgrant(&scratch, &s->guard, gp, isdir);
 
     Ask *k = &s->ask;
     *k = {};
     k->grant       = grant.data ? clone(&s->perm, grant) : Str{};
     k->gwrite      = !read;
-    k->req         = clone(&s->perm, concat(&scratch, c->id, "/ask"));
+    k->req         = clone(&s->perm, req);
     k->tool        = tool;
     k->gp.path     = clone(&s->perm, gp->path);
     k->gp.real     = gp->real.data ? clone(&s->perm, gp->real) : Str{};
+    k->gp.inside   = gp->inside;
     k->gp.diverged = gp->diverged;
     k->gp.config   = gp->config;
+    k->gp.deny     = gp->deny.data ? clone(&s->perm, gp->deny) : Str{};
     k->hint.path   = h.path.data ? clone(&s->perm, h.path) : Str{};
     k->hint.exists = h.exists;
     k->opened      = os_ticks(e->os);
+    if (cmd.len) {
+        k->cmd     = clone(&s->perm, cmd);
+        k->cmdwho  = clone(&s->perm, who);
+        k->cmdslot = slot;
+    }
 
     // A steer waiting for the next step waits behind this ask, as behind
     // every ask: the user may not have seen it when writing the steer
@@ -5629,18 +7234,19 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
         askarm(s, delay);
     }
     {
-        Str   why = guardwhy(&scratch, toolnames[tool], gp, s->guard.cwd);
-        if (gp->config) {
-            why = concat(&scratch, why, " It is Prospero's own configuration, "
-                         "which chooses what runs and where the agent may go, "
-                         "so each change to it is asked about.");
+        Str why = guardwhy(&scratch, who, gp, s->guard.cwd);
+        if (shown.len) {
+            why = concat(&scratch, concat(&scratch, why, "\nIt would run: "), shown);
         }
         Buf   b(&scratch, 512 + why.len);
         EvOut w = sbegin(s, &b, EV_ASK);
         putstrkey(&w.json, "req", k->req);
         putstrkey(&w.json, "call", c->id);
         putstrkey(&w.json, "kind", "path");
-        putstrkey(&w.json, "tool", toolnames[tool]);
+        putstrkey(&w.json, "tool", cmd.len ? cmd : who);
+        if (cmd.len) {
+            putstrkey(&w.json, "use", read ? Str("read") : Str("write"));
+        }
         putstrkey(&w.json, "path", gp->path);
         putstrkey(&w.json, "detail", why);
         if (h.path.data) {
@@ -5660,6 +7266,20 @@ static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
     }
     setstate(s, S_ASK);
     return 0;
+}
+
+// A built-in tool's call whose path the guard does not allow by itself
+// (askpath). "Always" offers a search's directory itself, else the
+// directory the path is in.
+static b32 askcall(Session *s, Arena scratch, i32 tool, GuardPath *gp)
+{
+    Block *c      = &s->calls[s->callidx];
+    b32    read   = toolreads(tool);
+    b32    search = tool==TOOL_GREP || tool==TOOL_GLOB;
+    b32    isdir  = search && os_stat(s->e->os, scratch, gp->path).type==STAT_DIR;
+    Str    req    = concat(&scratch, c->id, "/ask");
+    return askpath(s, scratch, tool, toolnames[tool], read, tool==TOOL_WRITE, isdir,
+                   gp, req);
 }
 
 // out/<call>.log for a call's output, unless a model reused the call id
@@ -5766,6 +7386,12 @@ static Slice<Str> shellover(Session *s, Arena *a, Shell *sh, Slice<Str> env, b32
     if (sh->flavor == FLAVOR_BUSYBOX) {
         env = envhome(a, env, e->home, win);
     }
+    // bash (builtin)'s Unix tools ahead of the rest, behind the section's own
+    Str base = enginepath(e, a, win);
+    if (sh->kind==SHELL_BUILTIN && sh->tools.len) {
+        base = concat(a, concat(a, sh->tools, win ? Str(";") : Str(":")), base);
+        env  = envsetpath(a, env, base, win);
+    }
     if (own) {
         Str pre  = cfgget(e->cfg, "shell", sh->name, "path_prepend", 0);
         Str post = cfgget(e->cfg, "shell", sh->name, "path_append", 0);
@@ -5773,12 +7399,14 @@ static Slice<Str> shellover(Session *s, Arena *a, Shell *sh, Slice<Str> env, b32
             sh->distro  = clone(a, trim(cfgget(e->cfg, "shell", sh->name, "distro", 0)));
             sh->prelude = wslprelude(a, pre, post);
         } else if (pre.len || post.len) {
-            Str path = searchpath(a, pre, enginepath(e, a, win), post, e->home, win);
+            Str path = searchpath(a, pre, base, post, e->home, win);
             env = envsetpath(a, env, path, win);
         }
         sh->login = cfgbool(cfgget(e->cfg, "shell", sh->name, "login", 0)) == 1;
     }
-    if ((sh->login || login) && win && (sh->kind==SHELL_SH || sh->kind==SHELL_BUSYBOX)) {
+    b32 msys = sh->kind==SHELL_SH || sh->kind==SHELL_BUSYBOX ||
+               (sh->kind==SHELL_BUILTIN && sh->root.len);  // its /etc/profile
+    if ((sh->login || login) && win && msys) {
         env = envset(a, env, "CHERE_INVOKING", "1", win);
         env = envset(a, env, "MSYS2_PATH_TYPE", "inherit", win);
         env = envdel(a, env, "ORIGINAL_PATH", win);
@@ -5847,13 +7475,141 @@ static b32 shellcall(Session *s, Arena scratch, Args *args)
     return 0;
 }
 
-// How a command runs in a shell: its argv and environment.
+// bash (builtin)'s carry (decisions.md, 2026-11-24)
+
+// Whether a command in shell sh starts where the last one ended.
+static b32 carries(Session *s, Shell *sh)
+{
+    return sh->kind==SHELL_BUILTIN && s->te.bash.exe.len;
+}
+
+// The carry from here on, recorded by the call's tool.end.
+static void shcarry(Session *s, Str cwd, Str pwd, Str env)
+{
+    s->shcwd   = clone(&s->perm, cwd);
+    s->shpwd   = clone(&s->perm, pwd);
+    s->shenv   = clone(&s->perm, env);
+    s->shdirty = 1;
+}
+
+// A tool.end's change to the carry, on replay: "" clears, and a key
+// missing leaves it. Exports only from a state file of this session's.
+static void shcarryrec(Session *s, Json *j)
+{
+    Json *cwd = jsonget(j, "shell_cwd");
+    if (cwd->type != JSON_STRING) {
+        return;
+    }
+    Str env  = jsonstr(jsonget(j, "shell_env"));
+    Str name = startswith(env, "out/") ? cuthead(env, 4) : Str{};
+    b32 ok   = name.len>6 && endswith(name, ".state") && find(name, "..")<0 &&
+               find(name, "/")<0 && find(name, "\\")<0;
+    s->shcwd = clone(&s->perm, jsonstr(cwd));
+    s->shpwd = clone(&s->perm, jsonstr(jsonget(j, "shell_pwd")));
+    s->shenv = ok ? clone(&s->perm, env) : Str{};
+}
+
+// Whether commands may start in a directory: one they can enter, in the
+// workspace or its grants.
+static b32 shcanstart(Session *s, Arena scratch, Str dir)
+{
+    return dir.len && os_canenter(s->e->os, scratch, dir) &&
+           guardpath(s->e->os, &scratch, &s->guard, dir, 1).inside;
+}
+
+// The carried directory dropped, with a note to the agent about it.
+static void shreset(Session *s, Arena scratch, Str dir, Str why)
+{
+    Buf b(&scratch, 256 + dir.len);
+    print(&b, why);
+    print(&b, dir);
+    print(&b, " is gone or outside your workspace]");
+    s->shnote = clone(&s->perm, finish(&b));
+    shcarry(s, {}, {}, s->shenv);
+}
+
+// Where a command in shell sh starts: for bash (builtin), where the last
+// one ended, while that may be; else the working directory.
+static Str shellstartdir(Session *s, Arena scratch, Shell *sh)
+{
+    if (!carries(s, sh) || !s->shcwd.len) {
+        return s->cwd;
+    } else if (shcanstart(s, scratch, s->shcwd)) {
+        return s->shcwd;
+    }
+    shreset(s, scratch, s->shpwd.len ? s->shpwd : s->shcwd,
+            "[this command started in the working directory: where the last "
+            "one ended, ");
+    return s->cwd;
+}
+
+// The session's guard as bash (builtin) holds a run to it (bashguard.cpp),
+// written for each run to out/shell.guard (os_write replaces it whole,
+// as a run before may still read it). A run reads it as it starts, and so keeps
+// the guard of that moment. Its path, whether written or not: a run
+// that cannot read it refuses to start, never running unguarded.
+static Str shellguardfile(Session *s, Arena *a)
+{
+    Engine   *e    = s->e;
+    Os       *os   = e->os;
+    b32       win  = s->guard.win;
+    Str       dir  = join(a, s->dir, "out");
+    Str       path = join(a, dir, "shell.guard");
+    Arena     t    = *a;  // scratch, past what is returned
+    BashGuard bg   = {};
+    bg.g    = s->guard;
+    bg.mode = planning(s) ? BASHG_PLAN : bypassing(s) ? BASHG_BYPASS : BASHG_BUILD;
+    Config *c = e->cfg;
+    for (iz i = 0; c && c->path.len && i < c->watch.len; i++) {
+        // A file the user let the agent write in the Permissions pane is
+        // no longer asked about (cfggranted)
+        if (!cfggranted(s, t, c->watch[i])) {
+            bg.config = push(&t, bg.config, cfgreal(s, &t, c->watch[i]));
+        }
+    }
+    if (e->statedir.len) {
+        bg.statelex  = normpath(&t, s->guard.cwd, e->statedir, win);
+        bg.statereal = realpathof(os, &t, bg.statelex, win);
+    }
+    bg.planfile = s->planfile;
+    if (s->scratch.len) {
+        bg.scratchlex  = normpath(&t, s->guard.cwd, s->scratch, win);
+        bg.scratchreal = realpathof(os, &t, bg.scratchlex, win);
+    }
+    Str data = bashguardencode(&t, &bg);
+    os_mkdirs(os, t, dir);
+    if (!os_write(os, t, path, data)) {
+        os_remove(os, t, path);
+    }
+    return path;
+}
+
+// How a command runs in a shell: its argv, environment and directory,
+// and for bash (builtin) a foreground one's state file.
 static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
-                           Slice<Str> *env)
+                           Slice<Str> *env, Str *cwd, Str state = {})
 {
     Shell    sh = *in;
     *env = shellenvfor(s, a, &sh);
-    ShellCmd sc = shellcmd(a, &sh, s->te.windows, command);
+    *cwd = shellstartdir(s, *a, &sh);
+    BuiltinRun run = {};
+    if (carries(s, &sh)) {
+        run.exe   = s->te.bash.exe;
+        run.carry = s->shenv.len ? join(a, s->dir, s->shenv) : Str{};
+        run.state = state;
+        run.guard = shellguardfile(s, a);
+        if (!s->te.windows) {
+            Str pwd = *cwd!=s->shcwd ? *cwd : s->shpwd.len ? s->shpwd : s->shcwd;
+            *env = envset(a, *env, "PWD", pwd, 0);
+        } else if (*cwd==s->shcwd && s->shpwd.len) {
+            *env = envset(a, *env, "PWD", s->shpwd, 1);  // its own spelling, /c/x
+        } else {
+            // An inherited one naming the same directory, as a busybox
+            // shell exports it (C:/x), would win over the library's /c/x
+            *env = envdel(a, *env, "PWD", 1);
+        }
+    }
+    ShellCmd sc = shellcmd(a, &sh, s->te.windows, command, run);
     if (sc.env.len) {
         *env = push(a, *env, sc.env);
     }
@@ -5863,13 +7619,14 @@ static ShellCmd sessioncmd(Session *s, Arena *a, Shell *in, Str command,
 // Spawn a process for the current call, its output into spill.
 static Proc *spawncall(Session *s, Arena scratch, Slice<Str> argv, Str cmdline,
                        b32 holdin, Slice<Str> env, Str cwd, Str spill, i64 maxbytes,
-                       u64 *id)
+                       u64 *id, b32 stopevent = 0)
 {
     Engine *e  = s->e;
     Spawn   sp = {};
-    sp.argv     = argv;
-    sp.cmdline  = cmdline;
-    sp.holdin   = holdin;
+    sp.argv      = argv;
+    sp.cmdline   = cmdline;
+    sp.holdin    = holdin;
+    sp.stopevent = stopevent;
     sp.cwd      = cwd;
     sp.env      = env;
     sp.outpath  = spill;
@@ -5940,14 +7697,16 @@ static void jobarm(Session *s)
     s->timers[T_JOBS] = at;
 }
 
-static Job *newjob(Session *s, Arena scratch, Str call, Str command, Proc *proc,
-                   u64 procid, Str spill, Str rel, i64 start, i64 timeout, b32 hidden)
+static Job *newjob(Session *s, Arena scratch, Str call, Str command, Str desc,
+                   Proc *proc, u64 procid, Str spill, Str rel, i64 start,
+                   i64 timeout, b32 hidden)
 {
     Os  *os = s->e->os;
     Job *j  = alloc<Job>(&s->perm);
     j->n        = hidden ? 0 : ++s->njobs;
     j->call     = clone(&s->perm, call);
     j->command  = clone(&s->perm, command);
+    j->desc     = clone(&s->perm, desc);
     j->spill    = spill;
     j->rel      = rel;
     j->proc     = proc;
@@ -5961,11 +7720,14 @@ static Job *newjob(Session *s, Arena scratch, Str call, Str command, Proc *proc,
     s->jobs     = j;
     if (!hidden) {
         i64   now = os_ticks(os);
-        Buf   b(&scratch, 512 + command.len);
+        Buf   b(&scratch, 512 + command.len + desc.len);
         EvOut w = sbegin(s, &b, EV_JOBSTART);
         putintkey(&w.json, "job", j->n);
         putstrkey(&w.json, "call", call);
         putstrkey(&w.json, "command", command);
+        if (desc.len) {
+            putstrkey(&w.json, "description", desc);
+        }
         putstrkey(&w.json, "spill", rel);
         putintkey(&w.json, "deadline", os_time(os) + (j->deadline - now)/MS);
         ssend(s, &w);
@@ -5987,16 +7749,30 @@ static void jobstop(Session *s, Job *j, i32 why)
     jobarm(s);
 }
 
-static b32 canresume(Session *s)
+// [tools] auto_resume: turns an hour, 0 for none, or negative for no
+// limit.
+static i64 resumecap(Engine *e)
 {
-    Engine *e   = s->e;
-    i64     cap = parseint(trim(cfgget(e->cfg, "tools", "", "auto_resume", 0))).val;
-    i64     now = os_ticks(e->os);
-    i64     n   = 0;
+    return parseint(trim(cfgget(e->cfg, "tools", "", "auto_resume", 0))).val;
+}
+
+// Turns the session started by itself in the last hour.
+static i64 resumedhour(Session *s)
+{
+    i64 now = os_ticks(s->e->os);
+    i64 n   = 0;
     for (iz i = 0; i < s->resumed.len; i++) {
         n += now - s->resumed[i] < 3600*SEC;
     }
-    return !e->quitting && !s->readonly && !s->closed && n<cap;
+    return n;
+}
+
+static b32 canresume(Session *s)
+{
+    Engine *e   = s->e;
+    i64     cap = resumecap(e);
+    b32     ok  = cap<0 || resumedhour(s)<cap;
+    return !e->quitting && !s->readonly && !s->closed && ok;
 }
 
 // The hop of the messages waiting that may wake the session, the most
@@ -6025,15 +7801,39 @@ static b32 jobwaiting(Session *s)
             return 1;
         }
     }
-    return 0;
+    return termwaiting(s);  // a terminal's command, as read_terminal's wait
 }
 
-// Start a turn to give the agent its notices, a session left idle.
-static void autoresume(Session *s, Arena scratch)
+// Start a turn to give the agent its notices, a session left idle: via
+// "job", or "terminal" for a terminal's command it waited for.
+static void autoresume(Session *s, Arena scratch, Str via = "job")
 {
     s->resumed = push(&s->perm, s->resumed, os_ticks(s->e->os));
     s->wake    = 0;
-    beginturn(s, scratch, "job");
+    beginturn(s, scratch, via);
+}
+
+// Why the end of what (a background job) started no turn, and what to
+// do about it.
+static Str resumespent(Session *s, Arena *a, Str what = "a background job")
+{
+    i64 cap = resumecap(s->e);
+    Buf b(a, 512);
+    print(&b, what);
+    print(&b, " ended while this session was idle, ");
+    if (cap == 0) {
+        print(&b, "and [tools] auto_resume = 0 keeps it from starting a turn "
+                  "by itself");
+    } else {
+        print(&b, "but it already started ");
+        print(&b, resumedhour(s));
+        print(&b, " turns by itself in the last hour, as many as [tools] "
+                  "auto_resume allows");
+    }
+    print(&b, ". The agent hears of it at the next prompt. Raise "
+              "auto_resume, or set it to -1 for no limit, to have the "
+              "session go on by itself.");
+    return finish(&b);
 }
 
 static Str jobnotice(Session *s, Arena *a, Job *j, i64 bytes)
@@ -6042,6 +7842,11 @@ static Str jobnotice(Session *s, Arena *a, Job *j, i64 bytes)
     Buf b(a, 1024);
     print(&b, "Background job ");
     print(&b, j->n);
+    if (j->desc.len) {
+        print(&b, " (");
+        print(&b, j->desc);
+        putbyte(&b, ')');
+    }
     print(&b, " ended: ");
     switch (j->why) {
     case JOBEND_EXIT:
@@ -6161,9 +7966,8 @@ static void jobend(Session *s, Arena scratch, Job *j)
     if (resume) {
         autoresume(s, scratch);
     } else if (!busy(s) && !s->closed && !s->e->quitting) {
-        note(s, scratch, "info", "a background job ended while this "
-             "session already resumed by itself as often as allowed "
-             "([tools] auto_resume); the agent hears of it at the next prompt");
+        Str why = resumespent(s, &scratch);
+        note(s, scratch, "info", why);
     }
     taskcheck(s, scratch, "done", {});  // a subagent waiting for its jobs
 }
@@ -6290,18 +8094,23 @@ static void startjob(Session *s, Arena scratch, Args *args)
     Str      rel   = {};
     Str      spill = spillfile(s, scratch, c->id, &rel);
     Slice<Str> env = {};
-    ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command, &env);
+    Str        cwd = {};
+    ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command, &env, &cwd);
     u64        id  = 0;
-    Proc      *p   = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, s->cwd,
-                               spill, SHELL_OUTMAX, &id);
+    Proc      *p   = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
+                               spill, SHELL_OUTMAX, &id, sc.stopevent);
     if (!p) {
         Str err  = os_lasterr(e->os, &scratch);
+        if (cwd != s->cwd) {
+            shreset(s, scratch, s->shpwd.len ? s->shpwd : s->shcwd,
+                    "[the next command starts in the working directory: ");
+        }
         Str text = concat(&scratch, "The shell could not be started: ", err);
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return;
     }
-    Job *j = newjob(s, scratch, c->id, args->command, p, id, spill, rel,
-                    os_ticks(e->os), timeout, 0);
+    Job *j = newjob(s, scratch, c->id, args->command, args->desc, p, id,
+                    spill, rel, os_ticks(e->os), timeout, 0);
     Buf b(&scratch, 512);
     print(&b, "Started background job ");
     print(&b, j->n);
@@ -6350,8 +8159,9 @@ static void movetojob(Session *s, Arena scratch, b32 user)
     disarm(s, T_TOOL);
     disarm(s, T_KILL);
     disarm(s, T_DRAIN);
-    Job *j = newjob(s, scratch, c->id, s->sh.command, s->proc, s->procid,
-                    s->sh.spill, s->sh.rel, s->sh.start, s->te.jobtimeout, 0);
+    Job *j = newjob(s, scratch, c->id, s->sh.command, s->sh.desc, s->proc,
+                    s->procid, s->sh.spill, s->sh.rel, s->sh.start,
+                    s->te.jobtimeout, 0);
     jobadopt(s, j);
     s->proc   = 0;
     s->procid = 0;
@@ -6363,6 +8173,8 @@ static void movetojob(Session *s, Arena scratch, b32 user)
     end.moved   = user;
     end.resume  = canresume(s);
     end.ms      = shellran(s);
+    end.direct  = s->sh.cmd;
+    end.nojobtools = s->sh.cmd && !cmdjobs(s);
     ToolOut o  = shellresult(e->os, &scratch, s->sh.spill, &end);
     Stat    st = os_stat(e->os, scratch, s->sh.spill);
     toolend(s, scratch, "background", o.text, 0, 0, s->sh.rel, st.size, j->n);
@@ -6543,14 +8355,28 @@ static b32 startshell(Session *s, Arena scratch, Args *args)
     sh.timeout = args->timeout>0 ? args->timeout : SHELL_DEFAULT;
     sh.start   = os_ticks(e->os);
     sh.command = clone(&s->perm, args->command);
+    sh.desc    = clone(&s->perm, args->desc);
     sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
+    sh.carried = carries(s, callshell(s, args));
+    if (sh.carried) {
+        // Beside the spill, out/ID.state, none left from before
+        sh.state = concat(&s->perm, cuttail(sh.spill, 4), ".state");
+        os_remove(e->os, scratch, sh.state);
+    }
     s->sh = sh;
 
     Slice<Str> env = {};
-    ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command, &env);
-    s->proc = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, s->cwd,
-                        s->sh.spill, SHELL_OUTMAX, &s->procid);
+    Str        cwd = {};
+    ShellCmd   sc  = sessioncmd(s, &scratch, callshell(s, args), args->command,
+                                &env, &cwd, s->sh.state);
+    s->sh.startdir = clone(&s->perm, cwd);
+    s->proc = spawncall(s, scratch, sc.argv, sc.cmdline, sc.holdin, env, cwd,
+                        s->sh.spill, SHELL_OUTMAX, &s->procid, sc.stopevent);
     if (!s->proc) {
+        if (cwd != s->cwd) {
+            shreset(s, scratch, s->shpwd.len ? s->shpwd : s->shcwd,
+                    "[the next command starts in the working directory: ");
+        }
         return 0;
     }
     arm(s, T_TOOL, s->sh.timeout*SEC);
@@ -6649,6 +8475,54 @@ static b32 onlysleeps(Str cmd)
     return num;
 }
 
+// After a bash (builtin) command: where the next one starts, from the
+// state it left if it ended on its own (own), else as before.
+static void shellended(Session *s, Arena scratch, b32 own, i32 code)
+{
+    Engine *e     = s->e;
+    b32     win   = s->te.windows;
+    Str     state = s->sh.state;
+    Read    rd    = own && state.len ? os_read(e->os, &scratch, state, 1<<24) : Read{};
+    BashState st  = rd.data.data ? bashstatedecode(&scratch, rd.data) : BashState{};
+    Str     start = s->sh.startdir;
+    if (!st.ok) {
+        // None: a start that failed, as the reaper's chdir (126), resets
+        // only if the directory now could not be started in
+        if (own && code==126 && start!=s->cwd && !shcanstart(s, scratch, start)) {
+            shreset(s, scratch, start, "[the next command starts in the "
+                    "working directory: ");
+        }
+        if (state.len) os_remove(e->os, scratch, state);
+        return;
+    }
+
+    Str env = st.changed ? cuthead(state, s->dir.len+1) : s->shenv;
+    Str cwd = st.cwd.len ? realpathof(e->os, &scratch, st.cwd, win) : Str{};
+    Str was = realpathof(e->os, &scratch, start, win);
+    Str top = realpathof(e->os, &scratch, s->cwd, win);
+    if (!cwd.data || (was.data && cwd==was)) {
+        // Where it started, or unknown: the directory stays
+        if (env != s->shenv) {
+            shcarry(s, s->shcwd, s->shpwd, env);
+        }
+    } else if (top.data && cwd==top) {
+        shcarry(s, {}, {}, env);
+        s->shnote = "[the next command starts in the working directory]";
+    } else if (shcanstart(s, scratch, cwd)) {
+        Str pwd = st.pwd.len ? st.pwd : cwd;
+        shcarry(s, cwd, st.pwd, env);
+        s->shnote = clone(&s->perm, concat(&scratch, concat(&scratch,
+                          "[the next command starts in ", pwd), "]"));
+    } else {
+        shcarry(s, s->shcwd, s->shpwd, env);
+        shreset(s, scratch, st.pwd.len ? st.pwd : cwd,
+                "[the next command starts in the working directory: ");
+    }
+    if (cuthead(state, s->dir.len+1) != s->shenv) {
+        os_remove(e->os, scratch, state);  // no exports of its own to carry
+    }
+}
+
 // A command or search ends: cancelled with the turn, or stopped alone
 // by the user, or done.
 static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 0)
@@ -6659,8 +8533,8 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
     disarm(s, T_DRAIN);
     if (s->proc && (cancelled || stopped) && !e->quitting) {
         // Stopped as a job is, asked first, while the turn goes on
-        Job *j = newjob(s, scratch, {}, {}, s->proc, s->procid, s->sh.spill,
-                        s->sh.rel, os_ticks(e->os), 0, 1);
+        Job *j = newjob(s, scratch, {}, {}, {}, s->proc, s->procid,
+                        s->sh.spill, s->sh.rel, os_ticks(e->os), 0, 1);
         jobadopt(s, j);
         jobstop(s, j, JOBEND_KILLED);
     } else if (s->proc) {
@@ -6688,6 +8562,7 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
         se.ignorecase = s->sh.fold;
         se.windows    = s->te.windows;
         se.tagged     = s->te.edit == EDIT_HASHLINE;
+        se.guard      = &s->guard;
         ToolOut o = searchresult(e->os, &scratch, s->sh.spill, &se);
         Str status = cancelled ? Str("cancelled") : o.ok ? Str("ok") : Str("error");
         toolend(s, scratch, status, o.text, 0, 0, s->sh.rel, n);
@@ -6706,8 +8581,15 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
     end.timeout   = s->sh.timeout;
     end.nojob     = s->sh.nojob;
     end.ms        = shellran(s);
+    end.direct    = s->sh.cmd;
+    end.nojobtools = s->sh.cmd && !cmdjobs(s);
     ToolOut o = shellresult(e->os, &scratch, s->sh.spill, &end);
-    if (!cancelled && !stopped && jobsrunning(s) && canresume(s) &&
+    if (s->sh.cmd && s->sh.writes.len && !cancelled) {
+        // Its write values may hold the configuration's files: loaded
+        // again if so, and what is wrong in them told
+        o.text = cfgwrote(s, &scratch, s->sh.writes, o.text);
+    }
+    if (!cancelled && !stopped && !s->sh.cmd && jobsrunning(s) && canresume(s) &&
         onlysleeps(s->sh.command)) {
         // Sleeping to wait for a job: say plainly that it need not
         o.text = concat(&scratch, o.text,
@@ -6719,6 +8601,11 @@ static void finishshell(Session *s, Arena scratch, b32 cancelled, b32 stopped = 
                  stopped      ? Str("stopped")   :
                  end.timedout ? Str("timeout")   :
                  o.ok         ? Str("ok")        : Str("error");
+    if (s->sh.carried) {
+        b32 own = !cancelled && !stopped && !end.timedout && !end.signal &&
+                  end.code>=0;
+        shellended(s, scratch, own, end.code);
+    }
     toolend(s, scratch, status, o.text, end.code,
             !cancelled && !stopped && !end.timedout, s->sh.rel, n);
 }
@@ -6730,10 +8617,12 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
 {
     Block          *c      = &s->calls[s->callidx];
     Str             err    = {};
-    b32             resent = todoresent(s->todos, args);
+    Slice<TodoItem> was    = s->todos;
+    i32             resent = todoresent(s->todos, args);
     Slice<TodoItem> now    = todoapply(&scratch, s->todos, args, &err);
     if (err.data) {
         toolend(s, scratch, "error", err, 0, 0, {}, 0);
+        s->todoseq = s->log.seq;  // the error lists it
         return;
     }
     Slice<TodoItem> items = {};
@@ -6762,42 +8651,96 @@ static void tooltodo(Session *s, Arena scratch, Args *args)
         }
         putend(&w.json);
         ssend(s, &w);
+        s->todoseq = s->log.seq;
     }
     // The slow habits, said here, where the agent reads them, since the
     // description alone didn't stop some models: the whole list sent
-    // again, and a response with nothing but the list, a round trip of
-    // its own. Neither for a list now finished, as there's nothing left
-    // to send with it.
+    // again (to reword an item, too), and a response with nothing but
+    // the list, a round trip of its own. Neither for a list now
+    // finished, as there's nothing left to send with it.
     Str  text  = todoshow(&scratch, items);
     b32  alone = s->calls.len == 1;
+    Str  moved = resent ? Str{} : todomoved(&scratch, was, items, args);
+    if (moved.data) {
+        text = concat(&scratch, text, moved);
+    }
     if ((resent || alone) && todoleft(&scratch, items).data) {
-        text = concat(&scratch, text,
-            resent && alone ? Str("Next time, mark items with done and start "
-                                  "instead of sending the whole list, and send "
-                                  "todo_write in the same response as your "
-                                  "other tool calls, not in one of its own.") :
-            resent          ? Str("Next time, mark items with done and start "
-                                  "instead of sending the whole list again.") :
-                              Str("Next time, send todo_write in the same "
-                                  "response as your other tool calls, such as "
-                                  "the first call of the next step, not in a "
-                                  "response of its own."));
+        Str how = resent==TODO_REWORDED ? Str("reword items with rename")
+                                        : Str("mark items with done and start");
+        Buf b(&scratch, 256);
+        print(&b, text);
+        print(&b, "Next time, ");
+        if (resent) {
+            print(&b, how);
+            print(&b, alone ? Str(" instead of sending the whole list, and ")
+                            : Str(" instead of sending the whole list again."));
+        }
+        if (alone) {
+            print(&b, resent ? Str("send todo_write in the same response as "
+                                   "your other tool calls, not in one of its own.")
+                             : Str("send todo_write in the same response as "
+                                   "your other tool calls, such as the first "
+                                   "call of the next step, not in a response "
+                                   "of its own."));
+        }
+        text = finish(&b);
     }
     toolend(s, scratch, "ok", text, 0, 0, {}, 0);
 }
 
+// Whether a compaction summarized away every message that gave the
+// agent the list: the checkpoint, then messages all after it. Then its
+// names may be gone, as a summary need not keep them word for word.
+static b32 todoforgot(Session *s)
+{
+    if (!s->summary.len) {
+        return 0;
+    }
+    return s->history.len<2 || s->history[1].seq>s->todoseq;
+}
+
 // At the end of a turn: items left undone are a reason to go on. Returns
 // 1 if the agent was nudged, and the next step began. An agent waiting
-// for a background job is not: the job's end brings it back.
+// for a background job is not: the job's end brings it back. The nudge
+// is one line, as todo_write's result: the agent has the items from its
+// own calls, and listing them cost every nudge input tokens (#47). Only
+// after a compaction took the list out of its history are they listed.
 static b32 todonudge(Session *s, Arena scratch)
 {
     Str left = todoleft(&scratch, s->todos);
-    if (!left.data || (jobsrunning(s) && canresume(s))) {
+    if (!left.data || (jobsrunning(s) && canresume(s)) || termwaiting(s)) {
         return 0;
     }
-    Buf b(&scratch, 256 + left.len);
-    print(&b, "Your todo list still has items that are not done:\n");
-    print(&b, left);
+    iz  open   = 0;
+    Str active = {};
+    for (iz i = 0; i < s->todos.len; i++) {
+        open += s->todos[i].status != TODO_DONE;
+        if (s->todos[i].status==TODO_ACTIVE && !active.data) {
+            active = s->todos[i].content;
+        }
+    }
+    b32 forgot = todoforgot(s);
+    Buf b(&scratch, 512 + active.len + (forgot ? left.len : 0));
+    print(&b, "Your todo list still has ");
+    print(&b, (i64)open);
+    print(&b, open==1 ? Str(" item") : Str(" items"));
+    print(&b, " not done");
+    if (forgot) {
+        print(&b, ":\n");
+        print(&b, left);
+    } else {
+        print(&b, " (");
+        print(&b, (i64)(s->todos.len - open));
+        print(&b, " of ");
+        print(&b, (i64)s->todos.len);
+        print(&b, " done)");
+        if (active.data) {
+            print(&b, "; in progress: ");
+            print(&b, active);
+        }
+        b32 stop = active.len && active[active.len-1]=='.';
+        print(&b, stop ? Str(" ") : Str(". "));
+    }
     print(&b, "Continue with them now. If some are finished already, or "
               "will not be done, mark them with todo_write (done, or remove) "
               "first, then end your turn.");
@@ -6805,6 +8748,7 @@ static b32 todonudge(Session *s, Arena scratch)
     if (!nudge(s, scratch, N_TODO, text)) {
         return 0;
     }
+    s->todoseq = forgot ? s->log.seq : s->todoseq;
     prepare(s, scratch);
     return 1;
 }
@@ -6818,9 +8762,11 @@ static void todoremind(Session *s, Arena scratch)
     }
     s->mutations = 0;
     nudge(s, scratch, N_REMIND, "You have made 12 changes since your todo "
-          "list last changed. Update it with todo_write (done, start, add or "
-          "remove), in the same response as your next tool call, so that it "
-          "shows what is done and what comes next.");
+          "list last changed. If an item is finished, mark it with todo_write "
+          "(done, start), in the same response as your next tool call. If "
+          "the item in progress is still what you are doing, rename it to say "
+          "how far it got, or leave the list as it is; don't add items for "
+          "parts of it, as add puts them at the end.");
 }
 
 
@@ -6967,6 +8913,23 @@ static b32 refusepdf(Session *s, Str why)
         Msg *m = &s->history[i];
         if (m->pages && !m->pdfbad.len) {
             m->pdfbad = clone(&s->perm, why);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// An endpoint refused a step's images, as why says (fail): mark the
+// newest message with images sent that no request taken this run
+// carried (okseq), which are then left out. Returns 0 if none is left,
+// as the images are not the cause, or not those, and the turn ends.
+static b32 refuseimage(Session *s, Str why)
+{
+    for (iz i = s->history.len-1; !s->mc.novision && i>=0; i--) {
+        Msg *m   = &s->history[i];
+        b32  any = (m->image.len && !m->pages) || m->images.len;
+        if (any && m->seq>s->okseq && !m->imgbad.len) {
+            m->imgbad = clone(&s->perm, utf8head(why, 1000));
             return 1;
         }
     }
@@ -7124,7 +9087,9 @@ static i64 deskkept(Session *s, b32 *keep, i64 drop, iz len)
     }
     for (iz i = len-1; i >= 0; i--) {
         Msg *m = &s->history[i];
-        if (pdfattachset(m)) {
+        if (pdfattachset(m) && m->imgbad.len) {
+            continue;  // refused, so passed over (refuseimage)
+        } else if (pdfattachset(m)) {
             i64 cnt  = 0;
             i64 size = 0;
             for (iz k = 0; k < m->images.len; k++) {
@@ -7155,7 +9120,7 @@ static i64 deskkept(Session *s, b32 *keep, i64 drop, iz len)
         if (!deskitem(m) || --n<drop) {
             continue;
         } else if (!m->image.len) {
-            if (nosets || m->images.len>PDF_REQIMAGES) {
+            if (nosets || m->imgbad.len || m->images.len>PDF_REQIMAGES) {
                 continue;
             }
             i64 size = 0;
@@ -7207,7 +9172,7 @@ static i64 deskimagetokens(Session *s)
     i64 r    = deskkept(s, 0, drop, s->history.len);
     for (iz i = 0, n = 0; !s->mc.novision && i<s->history.len; i++) {
         Msg *m = &s->history[i];
-        if (deskitem(m) && n++>=drop && m->image.len && !m->pages) {
+        if (deskitem(m) && n++>=drop && m->image.len && !m->pages && !m->imgbad.len) {
             r += imagetokens(m->imgw, m->imgh);
         }
     }
@@ -7225,7 +9190,7 @@ static i64 attachtokens(Session *s)
     for (iz i = 0; !s->mc.novision && i<s->history.len; i++) {
         Msg *m = &s->history[i];
         for (iz k = 0; m->role==ROLE_USER && k<m->images.len; k++) {
-            if (pdfattached(&m->images[k])) {
+            if (pdfattached(&m->images[k]) || m->imgbad.len) {
                 continue;
             }
             i64 w    = m->images[k].w;
@@ -7387,6 +9352,21 @@ static Slice<MsgImage> toolimagesin(Session *s, Arena *a, Slice<MsgImage> images
 // the text files attached, as text before their message's own. For a
 // model that takes no images (one switched to), a note in place of each
 // image. The history itself if it has none of them.
+// In a, the text in place of what the endpoint refused (refuseimage),
+// for an image, a screenshot or a set of images, by its call or name.
+static Str refusedalt(Arena *a, Str what, Str id, Str why)
+{
+    Buf b(a, 128 + id.len + why.len);
+    print(&b, "[");
+    print(&b, what);
+    print(&b, " omitted: ");
+    print(&b, id);
+    print(&b, ", which the endpoint refused: ");
+    print(&b, why);
+    print(&b, what=="images" ? Str(". Go on without them.]") : Str(". Go on without it.]"));
+    return finish(&b);
+}
+
 static Slice<Msg> deskimages(Session *s, Arena *a)
 {
     Engine *e   = s->e;
@@ -7425,7 +9405,11 @@ static Slice<Msg> deskimages(Session *s, Arena *a)
             m.floor = FLOOR_READ;  // an attached PDF's images crowded out
         }
         if (!m.image.len && deskitem(&m)) {
-            if (n++<d.drop || !keep[i]) {
+            b32 gone = n++ < d.drop;
+            if (!gone && m.imgbad.len) {
+                m.imgalt = refusedalt(a, "images", m.callid, m.imgbad);
+                m.images = {};
+            } else if (gone || !keep[i]) {
                 m.imgalt = concat(a, concat(a, "[PDF images omitted: ", m.callid),
                                   "; read the file again to see them]");
                 m.images = {};
@@ -7455,6 +9439,8 @@ static Slice<Msg> deskimages(Session *s, Arena *a)
                 m.imgalt = concat(a, concat(a, "[PDF omitted: ", m.callid),
                                   ", for room in the request for newer ones; read "
                                   "the file again to see it]");
+            } else if (!m.pages && m.imgbad.len) {
+                m.imgalt = refusedalt(a, what, m.callid, m.imgbad);
             } else if (!m.pages && blind) {
                 m.imgalt = concat(a, concat(a, concat(a, "[", what), " omitted: "),
                                   concat(a, m.callid, ", since this model takes no images]"));
@@ -7476,13 +9462,15 @@ static Slice<Msg> deskimages(Session *s, Arena *a)
             for (iz k = 0; k < m.images.len; k++) {
                 MsgImage g    = m.images[k];
                 b32      room = !pdfattached(&g) || keep[i];
-                b32      ok   = !blind && room && validimage(g.name);
+                b32      ok   = !blind && room && !m.imgbad.len && validimage(g.name);
                 Read     rd   = {};
                 if (ok) {
                     rd = os_read(e->os, a, join(a, s->dir, g.name), ATTACH_UPLOAD);
                     ok = rd.err==READ_OK && imagetypes[imagesniff(rd.data)].mime==g.mime;
                 }
-                if (!blind && !room) {
+                if (!blind && m.imgbad.len) {
+                    g.alt = refusedalt(a, "image", g.name, m.imgbad);
+                } else if (!blind && !room) {
                     g.alt = concat(a, concat(a, "[image omitted: ", g.label),
                                    ", for room in the request for newer images; read "
                                    "the PDF again to see it]");
@@ -8243,6 +10231,7 @@ enum : i64 {
 };
 
 static b32 relaysearches(Engine *);
+static b32 relayfetches(Engine *);
 
 // The service [web] search names, or on a thin engine where it is not
 // set, a connected computer that searches with its own (relay.cpp).
@@ -8258,12 +10247,36 @@ static i32 websearchservice(Engine *e)
            unset && e->cfg->thin && relaysearches(e) ? WEBS_RELAY : WEBS_NONE;
 }
 
-// Whether web_fetch is on: the configuration has [web], and its fetch
-// is on.
+// Whether a configuration's own [web] reads web pages: it has [web], and
+// its fetch is on. What a computer offers to do for thin engines.
+static b32 cfgwebfetch(Config *c)
+{
+    return inisection(c->ini, "web", "") &&
+           cfgbool(trim(cfgget(c, "web", "", "fetch", 0))) != 0;
+}
+
+// Whether web_fetch reads through a connected computer: on a thin engine
+// with no [web] of its own, one that offers to, with its own (relay.cpp).
+static b32 webfetchrelayed(Engine *e)
+{
+    return !inisection(e->ini, "web", "") && e->cfg->thin && relayfetches(e);
+}
+
+// Whether web_fetch is on: as this configuration's [web] says, else
+// through a connected computer.
 static b32 webfetchon(Engine *e)
 {
-    return inisection(e->ini, "web", "") &&
-           cfgbool(trim(cfgget(e->cfg, "web", "", "fetch", 0))) != 0;
+    return cfgwebfetch(e->cfg) || webfetchrelayed(e);
+}
+
+// read_terminal's bit, denied to a new session but where the user has
+// terminals to read and the agent may: [terminal] agent on, terminals
+// possible here, and a session the user attends (a subagent: one whose
+// parent was offered it). Off later, it refuses at the call instead,
+// which leaves tool lists and the prompt's cache as they were.
+static u32 termdeny(Engine *e, b32 attended)
+{
+    return attended && termagent(e) && os_ptyable(e->os) ? 0 : (u32)TOOL_TERMMASK;
 }
 
 // The web tools' bits denied to a new session: each unless configured.
@@ -8395,7 +10408,8 @@ static void webnoteuser(Session *s, Arena scratch, Str via, Str text, Slice<Str>
 // background subagent's report the URLs it vouched for.
 static void webnotenotice(Session *s, Arena scratch, Str kind, Str text, Slice<Str> urls)
 {
-    if (kind=="instructions" || kind=="skills" || kind=="job" || kind=="mcp") {
+    if (kind=="instructions" || kind=="skills" || kind=="job" || kind=="mcp" ||
+        kind=="terminal") {
         webnote(s, scratch, text, 0);
     }
     webnoteurls(s, urls);
@@ -8416,30 +10430,39 @@ static void webnotetool(Session *s, Arena scratch, Str name, Str status, Str tex
     b32 counts = t==TOOL_READ   || t==TOOL_GREP  || t==TOOL_GLOB  ||
                  t==TOOL_SHELL  || t==TOOL_JOBOUT || t==TOOL_SKILL ||
                  t==TOOL_DESKTOP || t==TOOL_WEBSEARCH || t==TOOL_WEBFETCH ||
-                 startswith(name, "mcp__");
+                 t==TOOL_READTERM || startswith(name, "mcp__") ||
+                 cmdtoolof(s, name);
     if (counts) {
         webnote(s, scratch, text, 0);
     }
 }
 
 // The URLs in text that s was shown, for s to vouch for to another
-// session: none without s.
-static Slice<Str> webvouch(Session *s, Arena *a, Str text)
+// session: none without s. In a, with what finding them took, and
+// perhaps in text.
+static Slice<Str> webvouched(Session *s, Arena *a, Str text)
 {
-    Slice<Str> r = {};
-    if (!s) {
-        return r;
-    }
-    Arena      tmp  = *a;
-    Slice<Str> urls = weburls(&tmp, text, 0);
     Slice<Str> keep = {};
+    if (!s) {
+        return keep;
+    }
+    Slice<Str> urls = weburls(a, text, 0);
     for (iz i = 0; i < urls.len; i++) {
         if (upsert(&s->webseen, urls[i], (Arena *)0)) {
-            keep = push(&tmp, keep, urls[i]);
+            keep = push(a, keep, urls[i]);
         }
     }
+    return keep;
+}
+
+// The same, found in scratch, then copied into a, apart from it and
+// from text, for a result that outlives both.
+static Slice<Str> webvouch(Session *s, Arena *a, Arena scratch, Str text)
+{
+    Slice<Str> keep = webvouched(s, &scratch, text);
+    Slice<Str> r    = {};
     for (iz i = 0; i < keep.len; i++) {
-        r = push(a, r, clone(a, keep[i]));  // a's own copies, past tmp's
+        r = push(a, r, clone(a, keep[i]));
     }
     return r;
 }
@@ -8529,17 +10552,47 @@ static void webcallend(Session *s, Arena scratch, Str status, Str text,
 }
 
 static void relaysearched(Engine *, Arena, RelayServe *, Str status, Str text,
-                          i32 searches);
+                          i32 searches, Usage *u = 0, i64 microusd = -1);
 
 // A search ended: its result, with text in scratch, to the session or
 // the thin engine whose call it served.
+// What an Anthropic search's replies cost: the search model's tokens at
+// its price, and the searches themselves. -1 for no price.
+static i64 webcost(Engine *e, WebRun *w, Arena scratch, Usage *u)
+{
+    WebHits *h = &w->acc;
+    u->in      = h->tin;
+    u->out     = h->tout;
+    u->cached  = h->tcached;
+    u->written = h->twritten;
+    ModelConf mc = {};
+    modelconf(e, &scratch, w->ep.name, w->model, &mc);
+    Price pr = pricefor(scratch, &mc.price, w->ep.kind, {}, w->model);
+    return costof(&pr, u, h->searches);
+}
+
 static void webend(Engine *e, WebRun *w, Arena scratch, Str status, Str text)
 {
+    Usage u   = {};
+    i64   usd = -1;
+    b32   has = w->service==WEBS_ANTHROPIC && w->acc.billed;
+    if (has) {
+        usd = webcost(e, w, scratch, &u);
+    }
     if (w->s) {
-        treeroot(w->s)->websearches += w->more;  // one counted at the start
-        webcallend(w->s, scratch, status, text);
+        Session *s = w->s;
+        treeroot(s)->websearches += w->more;  // one counted at the start
+        if (has) {
+            flushowed(s, scratch);
+            s->owed = {1, REQ_SEARCH, u, usd};  // for the tool.end
+        } else if (w->relayuse.has) {
+            flushowed(s, scratch);
+            s->owed = w->relayuse;  // as the computer searching priced it
+        }
+        webcallend(s, scratch, status, text);
     } else {
-        relaysearched(e, scratch, w->v, status, text, 1 + w->more);
+        relaysearched(e, scratch, w->v, status, text, 1 + w->more,
+                      has ? &u : 0, usd);
     }
 }
 
@@ -8572,19 +10625,36 @@ static void webputquerystr(Buf *b, Str s)
     }
 }
 
-// Send the web call's next request. Null if it went, else why not.
-static Str websend(Engine *e, WebRun *w, Arena scratch)
+// A page's GET's headers, here or for a thin engine (relayfetch).
+static char const webfetchheaders[] =
+    "Accept: text/markdown, text/html;q=0.9, text/plain;q=0.8, */*;q=0.1\r\n"
+    "Accept-Encoding: identity\r\n"
+    "User-Agent: prospero/" PROSPERO_VERSION "\r\n";
+
+// Send the web call's next request. Null if it went, else why not, in
+// the scratch, which then advances past it.
+static Str websend(Engine *e, WebRun *w, Arena *sa)
 {
+    Arena   scratch = *sa;
     Buf     h(&scratch, 1024);
     HttpReq r = {};
     i64     max = WEB_REPLYMAX;
-    if (w->tool == TOOL_WEBFETCH) {
+    if (w->tool==TOOL_WEBFETCH && w->service==WEBS_RELAY) {
+        // The computer's GET comes back as this one's would
+        Buf     q(&scratch, 64 + 2*w->url.len);
+        JsonOut j = {&q};
+        putobject(&j);
+        putstrkey(&j, "url", w->url);
+        putend(&j);
+        r.method = "POST";
+        r.url    = "relay://fetch";
+        r.body   = finish(&q);
+        print(&h, webfetchheaders);  // its Accept, as relayed (relaystart)
+        max      = WEB_PDFMAX;
+    } else if (w->tool == TOOL_WEBFETCH) {
         r.method = "GET";
         r.url    = webtesturl(e, &scratch, w->url);
-        print(&h, "Accept: text/markdown, text/html;q=0.9, text/plain;q=0.8, "
-                  "*/*;q=0.1\r\n"
-                  "Accept-Encoding: identity\r\n"
-                  "User-Agent: prospero/" PROSPERO_VERSION "\r\n");
+        print(&h, webfetchheaders);
         max = WEB_PDFMAX;  // a page's body is cut sooner (webbodymax)
     } else if (w->service == WEBS_SEARXNG) {
         Str base = trim(cfgget(e->cfg, "web", "", "url", 0));
@@ -8640,7 +10710,8 @@ static Str websend(Engine *e, WebRun *w, Arena scratch)
         r.url    = apiurl(&scratch, w->ep.url, "messages");
         r.body   = webanthropicbody(&scratch, w->model, w->query,
                                     webtoday(e, &scratch), w->acc.blocks);
-        print(&h, authheaders(&scratch, &w->ep, "application/json"));
+        print(&h, authheaders(&scratch, &w->ep, "application/json", {},
+                              w->s ? w->s->sid : relaysession(w)));
     }
     r.headers   = finish(&h);
     r.connectms = 15000;
@@ -8658,6 +10729,7 @@ static Str websend(Engine *e, WebRun *w, Arena scratch)
     if (!w->http) {
         w->hid = 0;
         Str why = os_lasterr(e->os, &scratch);
+        *sa = scratch;
         return why.len ? why : Str("the request could not be made");
     }
     return {};
@@ -8688,13 +10760,14 @@ static b32 webrun(Session *s, Arena scratch, i32 tool, Args *args)
             why = webanthropicep(e, &w->arena, &w->ep, &w->model);
         }
     } else {
-        w->asked  = weburl(&w->arena, args->url);
-        w->url    = w->asked;
-        w->offset = args->offset;
+        w->asked   = weburl(&w->arena, args->url);
+        w->url     = w->asked;
+        w->offset  = args->offset;
+        w->service = webfetchrelayed(e) ? WEBS_RELAY : WEBS_NONE;
     }
     s->web = w;
     if (!why.len) {
-        why = websend(e, w, scratch);
+        why = websend(e, w, &scratch);
     }
     if (why.len) {
         Str text = concat(&scratch, concat(&scratch, "Not done: ", why), Str("."));
@@ -8875,7 +10948,7 @@ static void webtimeout(Session *s, Arena scratch)
     print(&b, w->tool==TOOL_WEBFETCH ? Str("the site")
                                      : webservices[w->service]);
     print(&b, " did not answer in time.");
-    webcallend(s, scratch, "timeout", finish(&b));
+    webend(s->e, w, scratch, "timeout", finish(&b));  // its usage, if any
 }
 
 // Why a request failed, for the agent: never its URL, which may hold a
@@ -8889,6 +10962,9 @@ static Str webfailure(Arena *a, WebRun *w, i32 err, Str why)
     case HTTP_ECONNECT: print(&b, " could not be reached");        break;
     case HTTP_ETRUST:   print(&b, "'s certificate was refused");   break;
     default:            print(&b, "'s response broke off");
+    }
+    if (w->tool==TOOL_WEBFETCH && w->service==WEBS_RELAY) {
+        print(&b, ", read through a connected computer");
     }
     if (why.len && w->service!=WEBS_EXA) {
         print(&b, ": ");
@@ -8914,7 +10990,7 @@ static void webpage(Session *s, Arena scratch)
             w->hops++;
             w->url     = d.url;
             w->retried = 0;
-            Str why = websend(e, w, scratch);
+            Str why = websend(e, w, &scratch);
             if (why.len) {
                 Str text = webfailure(&scratch, w, HTTP_ECONNECT, why);  // before scratch is passed on
                 webcallend(s, scratch, "error", text);
@@ -9233,6 +11309,18 @@ static void websearched(Engine *e, WebRun *w, Arena scratch)
             text   = "Not done: the connected computer's search result was unsound.";
         }
         w->more = n>1 && n<=100 ? (i32)n-1 : 0;
+        Json *u = jsonget(d.root, "usage");
+        if (u->type == JSON_OBJECT) {
+            // Priced there, where its model is configured
+            Json *usd = jsonget(u, "microusd");
+            w->relayuse.has      = 1;
+            w->relayuse.purpose  = REQ_SEARCH;
+            w->relayuse.u.in      = jsonint(jsonget(u, "in"), 0);
+            w->relayuse.u.out     = jsonint(jsonget(u, "out"), 0);
+            w->relayuse.u.cached  = jsonint(jsonget(u, "cached"), 0);
+            w->relayuse.u.written = jsonint(jsonget(u, "written"), 0);
+            w->relayuse.microusd = usd->type==JSON_NUMBER ? jsonint(usd, 0) : -1;
+        }
         webend(e, w, scratch, status, text);
         return;
     }
@@ -9243,12 +11331,20 @@ static void websearched(Engine *e, WebRun *w, Arena scratch)
     case WEBS_KEENABLE: h = webkeenable(&scratch, body, max);  break;
     default:            h = webanthropic(&scratch, body, max); break;
     }
+    if (h.err.len && w->service==WEBS_ANTHROPIC) {
+        // Refused, but billed: its usage still counts (webend)
+        WebHits use = {};
+        use.tin = h.tin; use.tout = h.tout; use.tcached = h.tcached;
+        use.twritten = h.twritten; use.billed = h.billed;
+        use.searches = h.searches;
+        webmerge(&w->arena, &w->acc, use, max);
+    }
     if (!h.err.len && w->service==WEBS_ANTHROPIC) {
         webmerge(&w->arena, &w->acc, webhitsclone(&w->arena, h), max);
         if (h.pause && w->conts<2) {
             w->conts++;
             w->retried = 0;
-            Str why = websend(e, w, scratch);
+            Str why = websend(e, w, &scratch);
             if (why.len) {
                 Str text = webfailure(&scratch, w, HTTP_ECONNECT, why);  // before scratch is passed on
                 webend(e, w, scratch, "error", text);
@@ -9288,7 +11384,7 @@ static void webdone(Engine *e, WebRun *w, Arena scratch, i32 err, Str why)
         return;
     } else if (!w->retried && (again || st==408 || st==429 || st>=500)) {
         w->retried = 1;
-        Str bad = websend(e, w, scratch);
+        Str bad = websend(e, w, &scratch);
         if (bad.len) {
             Str text = webfailure(&scratch, w, HTTP_ECONNECT, bad);  // before scratch is passed on
             webend(e, w, scratch, "error", text);
@@ -9431,12 +11527,30 @@ static b32 skillnamed(Arena scratch, Str list, Str name)
     return 0;
 }
 
+// Skills less those [skills] disabled names, every one of the name, so
+// that none further away takes its place, and those [skills] hidden
+// names marked the user's alone, as with disable-model-invocation.
+static Slice<Skill> skillfilter(Config *c, Arena *a, Slice<Skill> list)
+{
+    Str off  = cfgget(c, "skills", "", "disabled", 0);
+    Str hide = cfgget(c, "skills", "", "hidden", 0);
+    if (trim(off).len || trim(hide).len) {
+        iz n = 0;
+        for (iz i = 0; i < list.len; i++) {
+            Skill k = list[i];
+            if (!skillnamed(*a, off, k.name)) {
+                k.hidden |= skillnamed(*a, hide, k.name);
+                list[n++] = k;
+            }
+        }
+        list.len = n;
+    }
+    return list;
+}
+
 // A session's skills as they are now: none while [skills] is off. The
 // built-in one too, unless one of the user's own has its name, or the
-// session follows only its project's instructions. Those [skills]
-// disabled names are left out, every one of the name, so that none
-// further away takes its place; those [skills] hidden names are the
-// user's alone, as with disable-model-invocation.
+// session follows only its project's instructions. Then skillfilter.
 static Skills sessskills(Session *s, Arena *a)
 {
     if (skilldeny(s->e)) {
@@ -9447,20 +11561,86 @@ static Skills sessskills(Session *s, Arena *a)
         r.list = push(a, r.list, helpskill(a));
         sort(r.list.data, r.list.len, skillless, *a);
     }
-    Str off  = cfgget(s->e->cfg, "skills", "", "disabled", 0);
-    Str hide = cfgget(s->e->cfg, "skills", "", "hidden", 0);
-    if (trim(off).len || trim(hide).len) {
-        iz n = 0;
-        for (iz i = 0; i < r.list.len; i++) {
-            Skill k = r.list[i];
-            if (!skillnamed(*a, off, k.name)) {
-                k.hidden |= skillnamed(*a, hide, k.name);
-                r.list[n++] = k;
+    if (s->e->cfg->thin && !s->projinstr) {
+        // Below its own, those the computer it relays to shares
+        Slice<Skill> far = relayskills(s->e, s, a);
+        for (iz i = 0; i<far.len && r.list.len<SKILL_MAX; i++) {
+            if (!skillbyname(r.list, far[i].name)) {
+                r.list = push(a, r.list, far[i]);
             }
         }
-        r.list.len = n;
+        sort(r.list.data, r.list.len, skillless, *a);
+    }
+    r.list = skillfilter(s->e->cfg, a, r.list);
+    return r;
+}
+
+// The directories of the user's own skills, by precedence, as this
+// computer shares them with thin engines (ownskills): [skills] paths
+// only as the user's own file gives them, and only absolute ones, as an
+// include must not choose what leaves the machine and a relative one is
+// a project's; --skillsdir; the configuration's; the same four under ~.
+static Slice<SkillDir> ownskilldirs(Config *c, Arena *a, Str home, Slice<Str> skillsdirs,
+                                    Str skilldir, b32 win)
+{
+    Slice<SkillDir> r  = {};
+    IniEntry       *en = inilookup(c->ini, "skills", "", "paths");
+    Str             v  = en && c->user && en->file==c->user ? en->value : Str{};
+    Slice<Str>      ps = splitpaths(a, v, home);
+    for (iz i = 0; i < ps.len; i++) {
+        if (iniroot(ps[i])) {
+            SkillDir x = {normpath(a, ps[i], ".", win), {}};
+            r = push(a, r, x);
+        }
+    }
+    for (iz i = 0; i < skillsdirs.len; i++) {
+        SkillDir x = {skillsdirs[i], {}};
+        r = push(a, r, x);
+    }
+    if (skilldir.len) {
+        SkillDir x = {skilldir, {}};
+        r = push(a, r, x);
+    }
+    for (iz i = 0; i<countof(skillhomes) && home.len; i++) {
+        SkillDir x = {normpath(a, home, skillhomes[i], win), {}};
+        r = push(a, r, x);
     }
     return r;
+}
+
+// Of the user's own skills, filtered (skillfilter), those this computer
+// shares: as [skills] share says (yes, no, or names), never one named
+// prospero, which a thin engine has of its own, and for a hostlink's
+// subagents (link) none of the user's alone, which only /NAME invokes.
+static Slice<Skill> skillshared(Config *c, Arena *a, Slice<Skill> list, b32 link)
+{
+    Str share = trim(cfgget(c, "skills", "", "share", 0));
+    i32 all   = share.len ? cfgbool(share) : 1;
+    iz  n     = 0;
+    for (iz i = 0; all && i < list.len; i++) {
+        Skill k = list[i];
+        b32   named = all==1 || skillnamed(*a, share, k.name);
+        if (named && !(k.name==skillbuiltin) && !(link && k.hidden)) {
+            list[n++] = k;
+        }
+    }
+    list.len = all ? n : 0;
+    return list;
+}
+
+// The user's own skills that thin engines may fetch through this
+// computer, as it offers them (relay.offer) and serves them
+// (relayserve), or a hostlink's (link): none while [skills] is off, nor
+// from a thin engine, as relays do not chain, else skillshared.
+static Slice<Skill> ownskills(Engine *e, Arena *a, b32 link)
+{
+    if (skilldeny(e) || e->cfg->thin) {
+        return {};
+    }
+    Slice<SkillDir> dirs = ownskilldirs(e->cfg, a, e->home, e->skillsdirs, e->skilldir,
+                                        HOST_WINDOWS);
+    Skills          sk   = skillfind(e->os, a, dirs, HOST_WINDOWS);
+    return skillshared(e->cfg, a, skillfilter(e->cfg, a, sk.list), link);
 }
 
 // The built-in skill's instructions, as this engine fills them.
@@ -9668,9 +11848,14 @@ static void skillgrant(Session *s, Arena scratch, Str dir)
     }
 }
 
+static SkillFetch *skillfetchstart(Session *, Arena *, Skill *, i64 cmd, Str args, Str *why);
+static SkillCopy  *skillcopyof(Session *, Str name);
+static Str         skillcopynote(Arena *, SkillCopy *);
+static void        reply(Engine *, Arena, i64 id, b32 ok, Str err, Str sid);
+
 // The skill tool: a skill's instructions, by name, never one of the
-// user's alone.
-static void toolskill(Session *s, Arena scratch, Args *args)
+// user's alone. A relayed skill is fetched first: 0 while it is.
+static b32 toolskill(Session *s, Arena scratch, Args *args)
 {
     Skills sk = sessskills(s, &scratch);
     Skill *k  = skillbyname(sk.list, args->name);
@@ -9690,22 +11875,34 @@ static void toolskill(Session *s, Arena scratch, Args *args)
         Str text = finish(&b);
         s->callfail = "skill";
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
-        return;
+        return 1;
     } else if (k->builtin) {
         Str text = builtintext(s->e, &scratch, args->args);
         toolend(s, scratch, "ok", text, 0, 0, {}, 0);
-        return;
+        return 1;
+    } else if (k->peer) {
+        Str why = {};
+        s->skillcall = skillfetchstart(s, &scratch, k, 0, args->args, &why);
+        if (!s->skillcall) {
+            Str text = concat(&scratch, concat(&scratch, "Not loaded: ", why), Str("."));
+            s->callfail = "skill";
+            toolend(s, scratch, "error", text, 0, 0, {}, 0);
+            return 1;
+        }
+        setstate(s, S_TOOL);
+        return 0;
     }
     SkillMeta m = skillload(s->e->os, &scratch, k);
     if (m.err.data) {
         Str text = concat(&scratch, "The skill cannot be used: ", m.err);
         s->callfail = "skill";
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
-        return;
+        return 1;
     }
     skillgrant(s, scratch, k->dir);
     Str text = skilltext(&scratch, k, m.body, args->args);
     toolend(s, scratch, "ok", text, 0, 0, {}, 0);
+    return 1;
 }
 
 // The text of a prompt invoking a skill (prompt {skill}): its
@@ -9728,14 +11925,385 @@ static SkillUse skillinvoke(Session *s, Arena *a, Str name, Str args)
         r.text = skillprompt(a, k, builtinbody(s->e, a), args);
         return r;
     }
+    SkillCopy *c = k->peer ? skillcopyof(s, k->name) : 0;
+    if (k->peer && !c) {
+        r.err = concat(a, concat(a, "fetch the skill first: ", k->name),
+                       " is a copy from another computer (skill.fetch)");
+        return r;
+    } else if (c) {
+        k->dir  = c->dir;
+        k->path = join(a, c->dir, "SKILL.md");
+    }
     SkillMeta m = skillload(s->e->os, a, k);
     if (m.err.data) {
         r.err = concat(a, "the skill cannot be used: ", m.err);
         return r;
     }
     skillgrant(s, *a, k->dir);
-    r.text = skillprompt(a, k, m.body, args);
+    Str body = c ? concat(a, concat(a, trim(m.body), "\n\n"), skillcopynote(a, c)) : m.body;
+    r.text = skillprompt(a, k, body, args);
     return r;
+}
+
+// Skills relayed (relay.cpp)
+//
+// On a thin engine a session lists, below its own, the skills that the
+// computer it relays to shares (relayskills). Each use fetches one's
+// package (relay://skill/NAME, relayskill there) and copies it into the
+// session's directory, skills/NAME/HASH16 (skillhash), one folder per
+// version, never changed once made, since a script may still run from
+// it; the two newest are kept. The skill tool waits for its fetch. A
+// prompt invoking one (/NAME) goes after the frontend's skill.fetch, and
+// uses the copy it made, so that the reply to the prompt is never late.
+
+enum {
+    SKILL_FETCHMAX = SKILL_PACK + (1<<20),  // a package's body, at most
+    SKILL_FETCHMEM = 32 << 20,              // a fetch's reservation
+};
+
+static SkillCopy *skillcopyof(Session *s, Str name)
+{
+    for (iz i = 0; i < s->skillcopies.len; i++) {
+        if (s->skillcopies[i].name == name) {
+            return &s->skillcopies[i];
+        }
+    }
+    return 0;
+}
+
+// Send the fetch's request: 1 if it went.
+static b32 skillfetchsend(Engine *e, SkillFetch *f, Arena scratch)
+{
+    HttpReq r = {};
+    r.method    = "GET";
+    r.url       = concat(&scratch, "relay://skill/", f->name);
+    r.headers   = "Accept: application/json\r\n";
+    r.connectms = 15000;
+    r.maxbytes  = SKILL_FETCHMAX;
+    r.mbox      = e->in;
+    r.id        = f->hid = ++e->nextid;
+    f->status   = 0;
+    f->over     = 0;
+    f->body     = Buf(&f->arena, 1<<14);
+    f->http     = ehttp(e, 0, &r, f->s, 0, scratch, f->peer);
+    return !!f->http;
+}
+
+// Start fetching skill k for session s, for a skill.fetch (cmd) or the
+// skill tool (args). Null if it could not start, with why, made in the
+// scratch, which advances past it.
+static SkillFetch *skillfetchstart(Session *s, Arena *scratch, Skill *k, i64 cmd,
+                                   Str args, Str *why)
+{
+    Engine *e   = s->e;
+    Region *mem = os_reserve(e->os, SKILL_FETCHMEM);
+    if (!mem) {
+        *why = "out of memory";
+        return 0;
+    }
+    Arena       a = newarena(mem);
+    SkillFetch *f = alloc<SkillFetch>(&a);
+    f->mem   = mem;
+    f->s     = s;
+    f->name  = clone(&a, k->name);
+    f->from  = clone(&a, k->from);
+    f->peer  = k->peer;
+    f->cmd   = cmd;
+    f->args  = clone(&a, args);
+    f->by    = os_ticks(e->os) + 2*e->minute;
+    f->arena = a;
+    if (!skillfetchsend(e, f, *scratch)) {
+        *why = os_lasterr(e->os, scratch);
+        *why = why->len ? *why : Str("the fetch could not be made");
+        os_release(e->os, mem);
+        return 0;
+    }
+    f->next = e->skillfetches;
+    e->skillfetches = f;
+    return f;
+}
+
+static void skillfetchfree(Engine *e, SkillFetch *f)
+{
+    for (SkillFetch **p = &e->skillfetches; *p; p = &(*p)->next) {
+        if (*p == f) {
+            *p = f->next;
+            break;
+        }
+    }
+    if (f->http) {
+        ehttpcancel(e, f->http);
+        ehttpfree(e, f->http);
+    }
+    if (f->s && f->s->skillcall==f) {
+        f->s->skillcall = 0;
+    }
+    os_release(e->os, f->mem);
+}
+
+// All but the two newest copies of a skill, removed, best-effort: never
+// the one just made (keep), and never one being made (a dot-name).
+static void skillprune(Os *os, Arena scratch, Str top, Str keep)
+{
+    Dirent *newest = 0;
+    for (Dirent *d = os_list(os, &scratch, top); d; d = d->next) {
+        b32 other = d->isdir && d->name.len && d->name[0]!='.' && !(d->name==keep);
+        if (other && (!newest || d->mtime>newest->mtime)) {
+            newest = d;
+        }
+    }
+    for (Dirent *d = os_list(os, &scratch, top); d; d = d->next) {
+        b32 other = d->isdir && d->name.len && d->name[0]!='.' && !(d->name==keep);
+        if (other && !(newest && d->name==newest->name)) {
+            Str path = join(&scratch, top, d->name);
+            os_removetree(os, scratch, path);
+        }
+    }
+}
+
+// A folder of files, made whole in top under a temporary name, then
+// renamed to dir. Returns 0, leaving nothing, if it could not be.
+static b32 dirwhole(Os *os, Arena t, Str top, Str dir, Slice<SkillFile> files)
+{
+    Buf b(&t, 64);
+    print(&b, ".tmp-");
+    printhex(&b, os_random(os), 16);
+    Str tmp = join(&t, top, finish(&b));
+    b32 ok  = os_mkdirs(os, t, tmp);
+    for (iz i = 0; ok && i < files.len; i++) {
+        Str data = files[i].data;
+        Str path = join(&t, tmp, files[i].path);
+        b32 exec = startswith(data, "#!") || startswith(data, "\x7f" "ELF");
+        ok = os_mkdirs(os, t, parentdir(path)) &&
+             os_writemode(os, t, path, data, exec ? 0700 : 0600);
+    }
+    ok = ok && os_rename(os, t, tmp, dir);
+    if (!ok) {
+        os_removetree(os, t, tmp);
+    }
+    return ok;
+}
+
+// Copy a package into the session's directory, its folder for this
+// version made whole under a temporary name and then renamed, or kept if
+// it is there. Its folder, else null, with why.
+static Str skillcopy(Session *s, Arena *a, Str name, SkillPack *p, Str *why)
+{
+    Os  *os   = s->e->os;
+    Str  top  = join(a, join(a, s->dir, "skills"), name);
+    Str  hash = skillhash(a, p->files);
+    Str  dir  = join(a, top, hash);
+    Arena t   = *a;
+    Str   md  = join(&t, dir, "SKILL.md");
+    if (os_stat(os, t, md).type == STAT_FILE) {
+        return dir;
+    }
+    if (!dirwhole(os, t, top, dir, p->files)) {
+        *why = "its copy could not be written here";
+        return {};
+    }
+    skillprune(os, t, top, hash);
+    return dir;
+}
+
+// What the agent is told of a copy, after the skill's instructions.
+static Str skillcopynote(Arena *a, SkillCopy *c)
+{
+    Str r = concat(a, concat(a, "This skill is a copy of one from ", c->from), Str("."));
+    if (c->cut) {
+        r = concat(a, r, " Only its SKILL.md was copied: its other files were too large.");
+    }
+    return r;
+}
+
+// The fetch ended, with err and text as its HTTP_DONE says: the copy
+// made, then the tool's result or the command's reply. Frees it.
+static void skillfetchend(Engine *e, SkillFetch *f, Arena scratch, i32 err, Str text)
+{
+    Session *s   = f->s;
+    Str      why = {};
+    Str      dir = {};
+    b32      cut = 0;
+    if (err != HTTP_OK) {
+        why = text.len ? text : Str("the computer did not send it");
+    } else if (f->over) {
+        why = "it is too large";
+    } else if (f->status != 200) {
+        why = "the computer did not send it";
+    } else {
+        JsonDoc   d = jsonparse(&scratch, finish(&f->body));
+        SkillPack p = {};
+        if (!d.ok || !(jsonstr(jsonget(d.root, "name"))==f->name)) {
+            why = "the computer sent something else";
+        } else if ((p = skillunpack(&scratch, d.root, HOST_WINDOWS)).err.data) {
+            why = concat(&scratch, "the computer sent an unsound copy: ", p.err);
+        } else {
+            dir = skillcopy(s, &scratch, f->name, &p, &why);
+            cut = p.cut;
+        }
+    }
+    if (dir.len) {
+        SkillCopy *c = skillcopyof(s, f->name);
+        if (!c) {
+            SkillCopy n = {};
+            n.name = clone(&s->perm, f->name);
+            s->skillcopies = push(&s->perm, s->skillcopies, n);
+            c = &s->skillcopies[s->skillcopies.len-1];
+        }
+        c->dir  = clone(&s->perm, dir);
+        c->from = clone(&s->perm, f->from);
+        c->cut  = cut;
+    }
+    why = why.len ? concat(&scratch, concat(&scratch, concat(&scratch, "fetching ", f->name),
+                                            concat(&scratch, " from ", f->from)),
+                           concat(&scratch, " failed: ", why)) : Str{};
+
+    if (f->cmd) {
+        i64 id = f->cmd;
+        skillfetchfree(e, f);
+        reply(e, scratch, id, !why.len, why, s->sid);
+        return;
+    }
+    Str args = clone(&scratch, f->args);
+    Str name = clone(&scratch, f->name);
+    skillfetchfree(e, f);
+    setstate(s, S_IDLE);
+    if (why.len) {
+        Str t = concat(&scratch, concat(&scratch, "Not loaded: ", why), Str("."));
+        s->callfail = "skill";
+        toolend(s, scratch, "error", t, 0, 0, {}, 0);
+        nexttool(s, scratch);
+        return;
+    }
+    SkillCopy *c = skillcopyof(s, name);
+    Skill      k = {};
+    k.name = c->name;
+    k.dir  = c->dir;
+    k.path = join(&scratch, c->dir, "SKILL.md");
+    SkillMeta m = skillload(e->os, &scratch, &k);
+    if (m.err.data) {
+        Str t = concat(&scratch, "The skill cannot be used: ", m.err);
+        s->callfail = "skill";
+        toolend(s, scratch, "error", t, 0, 0, {}, 0);
+    } else {
+        Str t = skilltext(&scratch, &k, m.body, args);
+        t = concat(&scratch, concat(&scratch, t, "\n\n"), skillcopynote(&scratch, c));
+        toolend(s, scratch, "ok", t, 0, 0, {}, 0);
+    }
+    nexttool(s, scratch);
+}
+
+static SkillFetch *skillfetchbyhttp(Engine *e, u64 id)
+{
+    for (SkillFetch *f = e->skillfetches; id && f; f = f->next) {
+        if (f->hid == id) {
+            return f;
+        }
+    }
+    return 0;
+}
+
+static void skillfetchrecord(Engine *e, SkillFetch *f, Arena scratch, Record r)
+{
+    switch (r.type) {
+    case HTTP_HEAD:
+        f->status = get32(r.data);
+        return;
+    case HTTP_BODY:
+        if (f->over) {
+            return;
+        } else if (f->body.len+r.data.len > SKILL_FETCHMAX) {
+            f->over = 1;
+            ehttpcancel(e, f->http);  // ends with HTTP_ECANCEL
+            return;
+        }
+        print(&f->body, r.data);
+        return;
+    case HTTP_DONE: {
+        i32 err = get32(r.data);
+        ehttpfree(e, f->http);
+        f->http = 0;
+        if (err==HTTP_ELOST && !f->retried) {
+            // Once more, to the same computer, which may be back
+            f->retried = 1;
+            if (skillfetchsend(e, f, scratch)) {
+                return;
+            }
+        }
+        skillfetchend(e, f, scratch, f->over ? HTTP_OK : err, cuthead(r.data, 4));
+    } return;
+    }
+}
+
+// The next fetch's deadline, else I64MAX.
+static i64 skillfetchnext(Engine *e)
+{
+    i64 next = I64MAX;
+    for (SkillFetch *f = e->skillfetches; f; f = f->next) {
+        next = f->by<next ? f->by : next;
+    }
+    return next;
+}
+
+// Fetches out of time, ended.
+static void skillfetchtimeout(Engine *e, Arena scratch, i64 now)
+{
+    for (SkillFetch *f = e->skillfetches; f;) {
+        if (f->by <= now) {
+            skillfetchend(e, f, scratch, HTTP_ECONNECT, "it did not come within 2 minutes");
+            f = e->skillfetches;  // the list changed
+        } else {
+            f = f->next;
+        }
+    }
+}
+
+// Whether a fetch for s runs.
+static b32 skillfetching(Session *s)
+{
+    for (SkillFetch *f = s->e->skillfetches; f; f = f->next) {
+        if (f->s == s) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The fetches for s, which goes: a frontend's told so, from the fetch's
+// own memory, the tool's not.
+static void skillfetchdrop(Engine *e, Session *s)
+{
+    for (SkillFetch *f = e->skillfetches; f;) {
+        if (f->s == s) {
+            if (f->cmd) {
+                reply(e, f->arena, f->cmd, 0, "the session closed", s->sid);
+            }
+            skillfetchfree(e, f);
+            f = e->skillfetches;
+        } else {
+            f = f->next;
+        }
+    }
+}
+
+// skill.fetch {sid, name}: the session's copy of a relayed skill made
+// current, for a prompt that invokes it next. A reply at once for a
+// skill of the engine's own, else when the fetch ends (late).
+static void cmdskillfetch(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
+{
+    Str    name = jsonstr(jsonget(j, "name"));
+    Skills sk   = sessskills(s, &scratch);
+    Skill *k    = skillbyname(sk.list, name);
+    Str    why  = {};
+    if (!k) {
+        why = concat(&scratch, "no such skill: ", utf8head(name, SKILL_NAME));
+        reply(e, scratch, id, 0, why, s->sid);
+    } else if (!k->peer) {
+        reply(e, scratch, id, 1, {}, s->sid);
+    } else if (!skillfetchstart(s, &scratch, k, id, {}, &why)) {
+        why = concat(&scratch, "fetching the skill failed: ", why);
+        reply(e, scratch, id, 0, why, s->sid);
+    }
 }
 
 
@@ -9868,6 +12436,7 @@ static b32 askusercall(Session *s, Arena scratch, Slice<AskQuestion> qs)
 
 enum : i64 {
     MCP_SOFT   = 2*SEC,    // standard input closed, then asked to stop
+    MCP_GRACE  = 5*SEC,    // an open waits past the server's startup_timeout
     MCP_HARD   = 5*SEC,    // then killed
     MCP_REGION = (i64)1 << (sizeof(void *)==8 ? 28 : 26),
 };
@@ -9935,11 +12504,11 @@ static Slice<Str> mcpnames(Engine *e, Arena *a)
 }
 
 // Whether a session's filter could offer any tool of a server: every
-// tool, its whole server, or one of its tools.
-static b32 mcpanyallowed(Str filter, Str server)
+// tool ("*", unless only named), its whole server, or one of its tools.
+static b32 mcpfilters(Str filter, Str server, b32 named)
 {
     if (!filter.data) {
-        return 1;
+        return !named;
     }
     for (Str rest = filter; rest.len;) {
         iz i = 0;
@@ -9949,7 +12518,10 @@ static b32 mcpanyallowed(Str filter, Str server)
         Str w = takehead(rest, i);
         rest  = cuthead(rest, i);
         if (w == "*") {
-            return 1;
+            if (!named) {
+                return 1;
+            }
+            continue;
         } else if (!startswith(w, "mcp__")) {
             continue;
         }
@@ -9966,6 +12538,99 @@ static b32 mcpanyallowed(Str filter, Str server)
         }
     }
     return 0;
+}
+
+static b32 mcpanyallowed(Str filter, Str server)
+{
+    return mcpfilters(filter, server, 0);
+}
+
+// Whether a session's filter names a server: the whole of it, or one of
+// its tools, as a role that wants it from the start does.
+static b32 mcpnamed(Str filter, Str server)
+{
+    return mcpfilters(filter, server, 1);
+}
+
+// Lazy servers start only once the agent opens one (open_mcp_server),
+// from a list in the system prompt, so that a session with many pays
+// for the tools of only those it uses. Opening only adds: an opened
+// server's tools join as any late server's do (mcpjoin), and stay. A
+// role that names a server has it from the start, as does a subagent
+// one its parent opened.
+
+// Whether the configuration has a server lazy: its section's lazy, else
+// [tools] mcp_lazy.
+static b32 mcplazy(Engine *e, Str name)
+{
+    Str v = trim(cfgget(e->cfg, "mcp", name, "lazy", 0));
+    v = v.len ? v : trim(cfgget(e->cfg, "tools", "", "mcp_lazy", 0));
+    return cfgbool(v) == 1;
+}
+
+static b32 mcpisopen(Session *s, Str name)
+{
+    for (iz i = 0; i < s->mcpopen.len; i++) {
+        if (s->mcpopen[i] == name) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether a server is lazy for a session: it can open servers, and its
+// filter does not name this one. Open or not.
+static b32 mcplazyfor(Session *s, Str name)
+{
+    return tooloffered(&s->te, TOOL_MCPOPEN) && mcplazy(s->e, name) &&
+           !mcpnamed(s->mcpfilter, name);
+}
+
+// Whether a session leaves a server stopped, as lazy and not opened.
+static b32 mcpclosed(Session *s, Str name)
+{
+    return mcplazyfor(s, name) && !mcpisopen(s, name);
+}
+
+// The lazy server a session has not opened that an MCP tool's name is
+// of, mcp__SERVER__TOOL, else null.
+static Str mcpclosedof(Session *s, Arena *a, Str fname)
+{
+    if (!startswith(fname, "mcp__")) {
+        return {};
+    }
+    Str srv = cuthead(fname, 5);
+    iz  at  = find(srv, "__");
+    srv = at<0 ? srv : takehead(srv, at);
+    Slice<Str> names = mcpnames(s->e, a);
+    for (iz i = 0; i < s->mcpdefs.len; i++) {
+        names = push(a, names, s->mcpdefs[i].name);
+    }
+    for (iz i = 0; i < names.len; i++) {
+        if (mcpident(a, names[i])==srv && mcpanyallowed(s->mcpfilter, names[i]) &&
+                mcpclosed(s, names[i])) {
+            return names[i];
+        }
+    }
+    return {};
+}
+
+// The open tool's bit denied to a new session of a filter: unless some
+// server may be lazy for it, a project's by [tools] mcp_lazy.
+static u32 lazydeny(Engine *e, Str filter)
+{
+    Str all = trim(cfgget(e->cfg, "tools", "", "mcp_lazy", 0));
+    if (cfgbool(all) == 1) {
+        return 0;
+    }
+    for (IniSection *t = inifirst(e->ini, "mcp"); t; t = ininext(t)) {
+        Str name = t->name;
+        if (name.len && cfgbool(trim(cfgget(e->cfg, "mcp", name, "enabled", 0)))!=0 &&
+                mcplazy(e, name) && mcpanyallowed(filter, name) && !mcpnamed(filter, name)) {
+            return 0;
+        }
+    }
+    return TOOL_MCPMASK;
 }
 
 // The tail of a server's standard error, for messages, or null.
@@ -10077,16 +12742,23 @@ static b32  mcphttppost(Engine *, Arena, McpServer *, i64 rpc, Str body,
                         Str method = "POST", b32 retried = 0);
 
 // Stop a server: its input closed, so that it ends by itself, and the
-// kills to follow (mcptick). The calls waiting on it fail with why.
-static void mcpstop(Engine *e, Arena scratch, McpServer *m, Str why)
+// kills to follow (mcptick). The calls that waited on it are returned,
+// copied into the scratch, which advances past them, for mcpcallsfail
+// once the server's state is final: failing one runs its session's next
+// call, which must find the server as it is to be (stopped, failed, or
+// started again), and which may start it again, resetting its arena.
+static Slice<McpPending> mcphalt(Engine *e, Arena *scratch, McpServer *m)
 {
-    Slice<McpPending> pend = m->pending;
-    m->pending = {};
-    for (iz i = 0; i < pend.len; i++) {
-        if (pend[i].kind == MCPREQ_CALL) {
-            mcpcallfail(e, scratch, &pend[i], why);
+    Slice<McpPending> pend = {};
+    for (iz i = 0; i < m->pending.len; i++) {
+        McpPending p = m->pending[i];
+        if (p.kind == MCPREQ_CALL) {
+            p.sid  = clone(scratch, p.sid);
+            p.call = clone(scratch, p.call);
+            pend   = push(scratch, pend, p);
         }
     }
+    m->pending = {};
     if (m->proc && !m->stopping) {
         os_procwrite(e->os, m->proc, {});
         m->stopping  = 1;
@@ -10099,12 +12771,28 @@ static void mcpstop(Engine *e, Arena scratch, McpServer *m, Str why)
         }
     }
     if (m->session.len) {
-        mcphttppost(e, scratch, m, 0, {}, "DELETE");  // as the server asks
+        mcphttppost(e, *scratch, m, 0, {}, "DELETE");  // as the server asks
         m->session = {};
     }
     if (m->state != MCP_FAILED) {
         m->state = MCP_STOPPED;
     }
+    return pend;
+}
+
+// Fail the calls a stopped server had waiting (mcphalt) with why.
+static void mcpcallsfail(Engine *e, Arena scratch, Slice<McpPending> pend, Str why)
+{
+    for (iz i = 0; i < pend.len; i++) {
+        mcpcallfail(e, scratch, &pend[i], why);
+    }
+}
+
+// Stop a server, and fail the calls waiting on it with why.
+static void mcpstop(Engine *e, Arena scratch, McpServer *m, Str why)
+{
+    Slice<McpPending> pend = mcphalt(e, &scratch, m);
+    mcpcallsfail(e, scratch, pend, why);
 }
 
 // Let a stopped server's process go.
@@ -10416,11 +13104,12 @@ static void mcpneedapprove(Engine *e, Arena scratch, McpServer *m)
     Str why  = mcpapprovemsg(&scratch, m->name);
     Str told = concat(&scratch, concat(&scratch, "The MCP server ", m->name),
                       concat(&scratch, " failed: ", why));
-    mcpstop(e, scratch, m, told);
+    Slice<McpPending> pend = mcphalt(e, &scratch, m);
     m->state    = MCP_FAILED;
     m->approve  = 1;
     m->err      = clone(&e->perm, why);
     m->retryat  = I64MAX;  // not until approved
+    mcpcallsfail(e, scratch, pend, told);
     mcpwake(e, scratch, m);
 }
 
@@ -10504,7 +13193,8 @@ static void mcpstart(Engine *e, Arena scratch, McpServer *m, Session *s)
     }
     if (m->url.len) {
         Str init = mcpinitparams(&scratch);
-        if (!mcprequest(e, scratch, m, MCPREQ_INIT, "initialize", init)) {
+        m->initrpc = mcprequest(e, scratch, m, MCPREQ_INIT, "initialize", init);
+        if (!m->initrpc) {
             Str why = concat(&scratch, "its url could not be requested: ",
                              os_lasterr(e->os, &scratch));
             mcpfail(e, scratch, m, why);
@@ -10518,7 +13208,12 @@ static void mcpstart(Engine *e, Arena scratch, McpServer *m, Session *s)
     if (m->project.len) {
         w.words = m->argv;
     } else {
-        w = mcpwords(&m->arena, trim(cfgget(c, "mcp", m->name, "command", 0)));
+        Str cmd = trim(cfgget(c, "mcp", m->name, "command", 0));
+        w = mcpwords(&m->arena, cmd);
+        if (w.words.len && cfgtilde(w.words[0]) && cmd[0]=='~' && e->home.len) {
+            // Its program in the home directory, unless the ~ was quoted
+            w.words[0] = concat(&m->arena, e->home, cuthead(w.words[0], 1));
+        }
     }
     if (w.err.len) {
         m->state   = MCP_FAILED;
@@ -10656,15 +13351,21 @@ static McpServer *mcpserver(Session *s, Arena scratch, Str name)
     Str def    = d ? concat(&scratch, concat(&scratch, origin, "\n"), d->raw)
                    : concat(&scratch, concat(&scratch, url, "\n"), cmd);
     if (m->def.data && m->def!=def) {
-        if (m->state != MCP_STOPPED) {
-            Str why = concat(&scratch, concat(&scratch, "The MCP server ", name),
-                             Str(" started again, as its definition changed."));
-            mcpstop(e, scratch, m, why);
-            m->state = MCP_STOPPED;
-        }
+        // All of it before the stop, whose failed calls run their
+        // sessions' next ones, which may start it again, as defined now
+        b32 running = m->state != MCP_STOPPED;
         m->approve  = 0;
         m->needauth = 0;
         m->tools    = {};
+        m->def      = clone(&e->perm, def);
+        m->origin   = clone(&e->perm, origin);
+        if (running) {
+            Str why = concat(&scratch, concat(&scratch, "The MCP server ", name),
+                             Str(" started again, as its definition changed."));
+            Slice<McpPending> pend = mcphalt(e, &scratch, m);
+            m->state = MCP_STOPPED;  // even if failed: it starts afresh
+            mcpcallsfail(e, scratch, pend, why);
+        }
     }
     if (m->def != def) {
         m->def    = clone(&e->perm, def);
@@ -10721,8 +13422,8 @@ static void mcpoffer(Session *s, Arena scratch)
         for (iz k = 0; k < i; k++) {
             seen |= names[k] == names[i];
         }
-        if (seen || !mcpanyallowed(s->mcpfilter, names[i])) {
-            continue;
+        if (seen || !mcpanyallowed(s->mcpfilter, names[i]) || mcpclosed(s, names[i])) {
+            continue;  // not its, or not opened
         }
         McpServer *m = mcpserver(s, scratch, names[i]);
         b32        have = !m;
@@ -11278,10 +13979,6 @@ static void apprwake(Engine *e, Arena scratch, Session *except)
 
 static void logprefix(Session *, Arena);
 
-// Before a request: the session's servers started, and while its tools
-// are not fixed, waited for (S_MCP) until each is ready or failed. Then
-// the tools of those ready that it lacks join its prefix, logged anew.
-// Returns 0 while it waits: mcpwake goes on, through prepare.
 // Whether the configuration keeps a server's tool, by the server's name
 // for it, as it says now: the server's section enabled, and its tools
 // key (mcponly) offering it. A session's tool turned off since is not
@@ -11294,6 +13991,280 @@ static b32 mcpkept(Engine *e, Str server, Str tool)
            mcponly(trim(cfgget(c, "mcp", server, "tools", 0)), tool);
 }
 
+// The tools of a session's server that it lacks and may have, pushed on
+// add, in the scratch: those its filter allows and the configuration
+// keeps, whose names no other tool has. A failed server is warned of,
+// once.
+static void mcpnewtools(Session *s, Arena *scratch, McpServer *m, Slice<McpTool> *add)
+{
+    if (m->state == MCP_FAILED) {
+        b32 told = 0;
+        for (iz k = 0; k < s->mcpwarned.len; k++) {
+            told |= s->mcpwarned[k] == m->name;
+        }
+        if (!told) {
+            s->mcpwarned = push(&s->perm, s->mcpwarned, clone(&s->perm, m->name));
+            Str msg = concat(scratch, concat(scratch, "MCP server ", m->name),
+                             concat(scratch, " failed: ", m->err));
+            note(s, *scratch, "warn", msg);
+        }
+        return;
+    } else if (m->state!=MCP_READY || mcpclosed(s, m->name)) {
+        return;
+    }
+    for (iz k = 0; k < m->tools.len; k++) {
+        McpTool *t = &m->tools[k];
+        if (!mcpallowed(s->mcpfilter, m->name, t->name) ||
+                !mcpkept(s->e, m->name, t->tool) || mcptoolof(s, t->name)) {
+            continue;
+        }
+        b32 clash = toolfind(t->name) != TOOL_NONE;
+        for (iz j = 0; j < add->len; j++) {
+            clash |= (*add)[j].name == t->name;
+        }
+        if (clash) {
+            Str msg = concat(scratch, "an MCP tool's name is taken already, so "
+                             "it is left out: ", t->name);
+            note(s, *scratch, "warn", msg);
+            continue;
+        }
+        McpTool c = *t;
+        c.name   = clone(&s->perm, t->name);
+        c.server = clone(&s->perm, t->server);
+        c.tool   = clone(&s->perm, t->tool);
+        c.desc   = clone(&s->perm, t->desc);
+        c.schema = clone(&s->perm, t->schema);
+        c.origin = clone(&s->perm, m->origin);
+        *add     = push(scratch, *add, c);
+    }
+}
+
+// The servers of tools about to join a session whose instructions it
+// has not had, as it had none of their tools: those that give some.
+static Slice<Str> mcpintro(Session *s, Arena *a, Slice<McpTool> add)
+{
+    Slice<Str> r = {};
+    for (iz i = 0; i < add.len; i++) {
+        McpServer *m   = mcpsrvof(s, add[i].server);
+        b32        had = !m || !m->instr.len;
+        for (iz k = 0; !had && k < s->mcptools.len; k++) {
+            had = s->mcptools[k].server == add[i].server;
+        }
+        for (iz k = 0; !had && k < r.len; k++) {
+            had = r[k] == add[i].server;
+        }
+        if (!had) {
+            r = push(a, r, add[i].server);
+        }
+    }
+    return r;
+}
+
+// The lazy servers a session may open, as its system prompt lists them:
+// a line each, "- NAME: DESCRIPTION", the description's first line, cut
+// short. In the order the servers are offered (mcpoffer).
+static Str mcplazylist(Session *s, Arena *a)
+{
+    Engine    *e     = s->e;
+    Slice<Str> names = mcpnames(e, a);
+    for (iz i = 0; i < s->mcpdefs.len; i++) {
+        if (mcpdefof(s, *a, s->mcpdefs[i].name) == &s->mcpdefs[i]) {
+            names = push(a, names, s->mcpdefs[i].name);
+        }
+    }
+    Buf b(a, 1024);
+    for (iz i = 0; i < names.len; i++) {
+        b32 seen = 0;
+        for (iz k = 0; k < i; k++) {
+            seen |= names[k] == names[i];
+        }
+        if (seen || !mcpanyallowed(s->mcpfilter, names[i]) || !mcpclosed(s, names[i])) {
+            continue;
+        }
+        Str desc = trim(cfgget(e->cfg, "mcp", names[i], "description", 0));
+        desc = trim(utf8head(cut(desc, '\n').head, 300));
+        print(&b, "\n- ");
+        print(&b, names[i]);
+        if (desc.len) {
+            print(&b, ": ");
+            print(&b, desc);
+        }
+    }
+    return finish(&b);
+}
+
+// The list of servers to open into a prefix's system prompt, once, as
+// its tools join it (mcpbase). Whether it went in.
+static b32 mcplazyshow(Session *s, Arena scratch)
+{
+    if (find(s->system, "\n# MCP servers to open\n") >= 0) {
+        return 0;
+    }
+    Str list = mcplazylist(s, &scratch);
+    s->mcplazyon = clone(&s->perm, list);
+    if (!list.len) {
+        return 0;
+    }
+    s->system = concat(&s->perm, s->system,
+                       "\n\n# MCP servers to open\n\nThese MCP servers have tools "
+                       "you do not have yet. When a task needs one, call "
+                       "open_mcp_server with its name, and its tools join yours. "
+                       "The servers:");
+    s->system = concat(&s->perm, s->system, list);
+    return 1;
+}
+
+// The name of each line of a list of servers to open (mcplazylist).
+static Str mcplazyname(Str line)
+{
+    iz i = find(line, ": ");
+    return i < 0 ? line : takehead(line, i);
+}
+
+// Whether a list of servers to open has a line naming name, and which.
+static Str mcplazyline(Str list, Str name)
+{
+    for (Cut c = cut(list, '\n'); ; c = cut(c.tail, '\n')) {
+        if (startswith(c.head, "- ") && mcplazyname(cuthead(c.head, 2)) == name) {
+            return c.head;
+        }
+        if (!c.ok) {
+            break;
+        }
+    }
+    return {};
+}
+
+// Servers to open added, changed or gone since the agent was told of
+// them, once its prefix has been used: a notice for its next request,
+// as skillcheck's, since the system prompt stays as it was. A server it
+// opened is neither: it left the list by its doing.
+static void mcplazycheck(Session *s, Arena scratch)
+{
+    if (!s->mcpfixed || !tooloffered(&s->te, TOOL_MCPOPEN)) {
+        return;
+    }
+    Str now = mcplazylist(s, &scratch);
+    Buf b(&scratch, 1024);
+    for (Cut c = cut(now, '\n'); ; c = cut(c.tail, '\n')) {
+        if (startswith(c.head, "- ")) {
+            Str was = mcplazyline(s->mcplazyon, mcplazyname(cuthead(c.head, 2)));
+            if (!(was == c.head)) {
+                print(&b, "\n");
+                print(&b, c.head);
+                print(&b, was.len ? Str(" (changed)") : Str(" (new)"));
+            }
+        }
+        if (!c.ok) {
+            break;
+        }
+    }
+    for (Cut c = cut(s->mcplazyon, '\n'); ; c = cut(c.tail, '\n')) {
+        if (startswith(c.head, "- ")) {
+            Str name = mcplazyname(cuthead(c.head, 2));
+            if (!mcplazyline(now, name).len && !mcpisopen(s, name)) {
+                print(&b, "\n- ");
+                print(&b, name);
+                print(&b, " (removed)");
+            }
+        }
+        if (!c.ok) {
+            break;
+        }
+    }
+    if (!b.len) {
+        return;
+    }
+    Str list = finish(&b);
+    Buf t(&scratch, 256 + list.len);
+    print(&t, "The MCP servers you may open changed since your instructions "
+              "listed them. When a task needs one, call open_mcp_server with "
+              "its name, and its tools join yours:");
+    print(&t, list);
+    s->mcplazyon = clone(&s->perm, now);
+    notify(s, "mcp.lazy", finish(&t), 0);
+    s->notices[s->notices.len-1].lazy = 1;
+}
+
+// Tools that join a session's prefix before its first request: into
+// its tools, with the instructions of their servers new to it into its
+// system prompt, then the servers it may open. Its record is for the
+// caller to log. Whether the prefix changed.
+static b32 mcpbase(Session *s, Arena scratch, Slice<McpTool> add)
+{
+    if (!add.len) {
+        return mcplazyshow(s, scratch);
+    }
+    Slice<Str> intro = mcpintro(s, &scratch, add);
+    for (iz i = 0; i < add.len; i++) {
+        s->mcptools = push(&s->perm, s->mcptools, add[i]);
+    }
+    s->tools = clone(&s->perm, mcpaddtools(&scratch, s->tools, add));
+    for (iz i = 0; i < intro.len; i++) {
+        McpServer *m     = mcpsrvof(s, intro[i]);
+        b32        first = find(s->system, "\n# MCP server instructions\n") < 0;
+        s->system = concat(&s->perm, s->system,
+                           mcpinstructions(&scratch, m->name, m->instr, first));
+    }
+    mcplazyshow(s, scratch);
+    return 1;
+}
+
+static void putmcprows(JsonOut *, Slice<McpTool>);
+
+// Tools that join a session, add: before its prefix's first request,
+// into the prefix, logged anew (mcpbase); after it, apart from the
+// prefix, which stays as it was, in a record of their own (EV_TOOLS),
+// which says which server it opened, if open names one. Returns the
+// instructions of their servers new to the session, for the agent, in
+// the scratch: a prefix's go into its system prompt instead.
+static Str mcpjoin(Session *s, Arena *scratch, Slice<McpTool> add, Str open)
+{
+    if (!s->mcpfixed) {
+        if (mcpbase(s, *scratch, add)) {
+            logprefix(s, *scratch);
+        }
+        return {};
+    }
+    Slice<Str> intro = mcpintro(s, scratch, add);
+    Str        more  = mcpaddtools(scratch, "[]", add);
+    {
+        Arena a = *scratch;
+        Buf   b(&a, 256 + 2*more.len + 256*add.len);
+        EvOut w = sbegin(s, &b, EV_TOOLS);
+        putstrkey(&w.json, "tools", more);
+        putmcprows(&w.json, add);
+        if (open.len) {
+            putstrkey(&w.json, "open", open);
+        }
+        ssend(s, &w);
+    }
+    if (open.len && !mcpisopen(s, open)) {
+        s->mcpopen = push(&s->perm, s->mcpopen, clone(&s->perm, open));
+    }
+    s->tools = clone(&s->perm, mcpjointools(scratch, s->tools, more));
+    for (iz i = 0; i < add.len; i++) {
+        s->mcptools = push(&s->perm, s->mcptools, add[i]);
+    }
+    if (add.len) {
+        ToolAdd x = {s->log.seq, clone(&s->perm, more)};
+        s->tooladds = push(&s->perm, s->tooladds, x);
+    }
+    Str instr = {};
+    for (iz i = 0; i < intro.len; i++) {
+        McpServer *m = mcpsrvof(s, intro[i]);
+        instr = concat(scratch, instr, mcpinstructions(scratch, m->name, m->instr, !i));
+    }
+    return instr;
+}
+
+// Before a request: the session's servers started, and while its tools
+// are not fixed, waited for (S_MCP) until each is ready or failed. Then
+// the tools of those ready that it lacks join it (mcpjoin): its prefix,
+// before the prefix's first request, else apart from it, told to the
+// agent, but not right after a response that paused its turn, as no
+// tools may join there. Returns 0 while it waits: mcpwake goes on,
+// through prepare.
 static b32 mcpgate(Session *s, Arena scratch)
 {
     if (s->readonly) {
@@ -11314,90 +14285,40 @@ static b32 mcpgate(Session *s, Arena scratch)
     if (s->state == S_MCP) {
         setstate(s, S_IDLE);
     }
-
-    Slice<McpTool> add   = {};
-    Slice<Str>     intro = {};  // servers with instructions, new to it
-    b32            had   = s->mcptools.len > 0;
-    for (iz i = 0; i < s->mcpsrvs.len; i++) {
-        McpServer *m = s->mcpsrvs[i];
-        if (m->state == MCP_FAILED) {
-            b32 told = 0;
-            for (iz k = 0; k < s->mcpwarned.len; k++) {
-                told |= s->mcpwarned[k] == m->name;
-            }
-            if (!told) {
-                s->mcpwarned = push(&s->perm, s->mcpwarned, clone(&s->perm, m->name));
-                Str msg = concat(&scratch, concat(&scratch, "MCP server ", m->name),
-                                 concat(&scratch, " failed: ", m->err));
-                note(s, scratch, "warn", msg);
-            }
-            continue;
-        } else if (m->state != MCP_READY) {
-            continue;
-        }
-        b32 any = 0;
-        for (iz k = 0; k < m->tools.len; k++) {
-            McpTool *t = &m->tools[k];
-            if (!mcpallowed(s->mcpfilter, m->name, t->name) ||
-                    !mcpkept(s->e, m->name, t->tool) || mcptoolof(s, t->name)) {
-                continue;
-            }
-            b32 clash = toolfind(t->name) != TOOL_NONE;
-            for (iz j = 0; j < add.len; j++) {
-                clash |= add[j].name == t->name;
-            }
-            if (clash) {
-                Str msg = concat(&scratch, "an MCP tool's name is taken already, so "
-                                 "it is left out: ", t->name);
-                note(s, scratch, "warn", msg);
-                continue;
-            }
-            McpTool c = *t;
-            c.name   = clone(&s->perm, t->name);
-            c.server = clone(&s->perm, t->server);
-            c.tool   = clone(&s->perm, t->tool);
-            c.desc   = clone(&s->perm, t->desc);
-            c.schema = clone(&s->perm, t->schema);
-            c.origin = clone(&s->perm, m->origin);
-            add      = push(&scratch, add, c);
-            any      = 1;
-        }
-        if (any && m->instr.len) {
-            intro = push(&scratch, intro, m->name);
-        }
+    iz n = s->history.len;
+    if (s->mcpfixed && n && s->history[n-1].role==ROLE_ASSISTANT) {
+        return 1;  // a paused turn's: they join at its next step
     }
-    b32 fixed = s->mcpfixed;
-    s->mcpfixed = 1;  // logged with the tools, if any: else the session
-    if (!add.len) {   // opened again waits for its servers once more
+
+    Slice<McpTool> add = {};
+    for (iz i = 0; i < s->mcpsrvs.len; i++) {
+        mcpnewtools(s, &scratch, s->mcpsrvs[i], &add);
+    }
+    if (!s->mcpfixed) {
+        mcpjoin(s, &scratch, add, {});  // with the servers to open
+        return 1;
+    } else if (!add.len) {
         return 1;
     }
+    // Mid-session: the agent is told what it has now, after its record,
+    // so that a cut that takes the tools away takes the notice too
+    Str instr = mcpjoin(s, &scratch, add, {});
+    Buf b(&scratch, 256 + instr.len);
+    print(&b, "New tools from MCP servers are available now:");
     for (iz i = 0; i < add.len; i++) {
-        s->mcptools = push(&s->perm, s->mcptools, add[i]);
+        print(&b, i ? Str(", ") : Str(" "));
+        print(&b, add[i].name);
     }
-    s->tools = clone(&s->perm, mcpaddtools(&scratch, s->tools, add));
-    for (iz i = 0; i < intro.len; i++) {
-        McpServer *m = mcpsrvof(s, intro[i]);
-        b32 first = find(s->system, "\n# MCP server instructions\n") < 0;
-        s->system = concat(&s->perm, s->system, mcpinstructions(&scratch, m->name, m->instr, first));
-    }
-    if (fixed || had || s->turn>1) {
-        // Mid-session: the agent is told what it has now
-        Buf b(&scratch, 256);
-        print(&b, "New tools from MCP servers are available now:");
-        for (iz i = 0; i < add.len; i++) {
-            print(&b, i ? Str(", ") : Str(" "));
-            print(&b, add[i].name);
-        }
-        putbyte(&b, '.');
-        notify(s, "mcp", finish(&b), 0);
-    }
-    logprefix(s, scratch);
+    putbyte(&b, '.');
+    print(&b, instr);
+    notify(s, "mcp", finish(&b), 0);
     return 1;
 }
 
 // A server became ready, or failed: the sessions waiting for it go on,
 // and a call waiting for it is sent, or fails.
-static void mcpcallsend(Session *s, Arena scratch);
+static void mcpcallsend(Session *s, Arena scratch, b32 inrun = 0);
+static void mcpopened(Session *s, Arena scratch, b32 inrun = 0);
 
 static void mcpwake(Engine *e, Arena scratch, McpServer *m)
 {
@@ -11411,6 +14332,8 @@ static void mcpwake(Engine *e, Arena scratch, McpServer *m)
             if (mine) {
                 prepare(s, a);
             }
+        } else if (s->state==S_TOOL && s->mcpsrv==m && s->mcpcall<0 && s->mcpopening) {
+            mcpopened(s, a);
         } else if (s->state==S_TOOL && s->mcpsrv==m && s->mcpcall<0) {
             mcpcallsend(s, a);
         }
@@ -11420,15 +14343,19 @@ static void mcpwake(Engine *e, Arena scratch, McpServer *m)
 
 // Calls
 
-// End the current call of a session, and go on to its next.
-static void mcpend(Session *s, Arena scratch, Str status, Str text)
+// End the current call of a session, and go on to its next, unless
+// inrun: from mcprun, inside nexttool's loop, which goes on itself.
+static void mcpend(Session *s, Arena scratch, Str status, Str text, b32 inrun = 0)
 {
     disarm(s, T_TOOL);
-    s->mcpsrv  = 0;
-    s->mcpcall = 0;
+    s->mcpsrv     = 0;
+    s->mcpcall    = 0;
+    s->mcpopening = 0;
     setstate(s, S_IDLE);
     toolend(s, scratch, status, text, 0, 0, {}, 0);
-    nexttool(s, scratch);
+    if (!inrun) {
+        nexttool(s, scratch);
+    }
 }
 
 // A call that cannot be answered: its session, if still waiting, hears
@@ -11442,9 +14369,9 @@ static void mcpcallfail(Engine *e, Arena scratch, McpPending *p, Str why)
     }
 }
 
-// Send the current call to its server, ready by now: 0 if it could not
-// go, and the call is ended.
-static void mcpcallsend(Session *s, Arena scratch)
+// Send the current call to its server, ready by now, else end it (as
+// mcpend, inrun as there).
+static void mcpcallsend(Session *s, Arena scratch, b32 inrun)
 {
     Engine    *e = s->e;
     McpServer *m = s->mcpsrv;
@@ -11456,7 +14383,7 @@ static void mcpcallsend(Session *s, Arena scratch)
                          concat(&scratch, " failed, so the call was not made: ", m->err))
                 : concat(&scratch, concat(&scratch, "The MCP server ", m->name),
                          Str(" is not running, so the call was not made."));
-        mcpend(s, scratch, "error", why);
+        mcpend(s, scratch, "error", why, inrun);
         return;
     }
     Repair  r = repairargs(&scratch, c->args);
@@ -11474,8 +14401,14 @@ static void mcpcallsend(Session *s, Arena scratch)
     putend(&w);
     i64 id = mcprequest(e, scratch, m, MCPREQ_CALL, "tools/call", finish(&b), s->sid, c->id);
     if (!id) {
+        // Apart from the server first, so that its failure does not wake
+        // this session into ending the call too, nested
+        s->mcpsrv = 0;
         mcpfail(e, scratch, m, "it stopped taking messages");
-        return;  // which ended the call, as no request waits for it
+        Str why = concat(&scratch, concat(&scratch, "The MCP server ", m->name),
+                         concat(&scratch, " failed, so the call was not made: ", m->err));
+        mcpend(s, scratch, "error", why, inrun);
+        return;
     }
     s->mcpcall = id;
     arm(s, T_TOOL, m->callms*MS);
@@ -11518,10 +14451,145 @@ static b32 mcprun(Session *s, Arena scratch, McpTool *t)
     s->mcpcall = -1;
     setstate(s, S_TOOL);
     if (m->state == MCP_READY) {
-        mcpcallsend(s, scratch);
+        mcpcallsend(s, scratch, 1);
     } else {
         i64 left = m->readyby - os_ticks(e->os);
         arm(s, T_TOOL, (left>0 ? left : 0) + m->callms*MS);
+    }
+    return s->state != S_TOOL;
+}
+
+// A lazy server opened, ready or failed: its tools joined, told in the
+// call's result with the server's instructions, else why not (as
+// mcpend, inrun as there).
+static void mcpopened(Session *s, Arena scratch, b32 inrun)
+{
+    McpServer *m = s->mcpsrv;
+    if (m->state != MCP_READY) {
+        Buf b(&scratch, 256 + m->err.len);
+        print(&b, "The MCP server ");
+        print(&b, m->name);
+        if (m->needauth) {
+            print(&b, " needs the user to sign in to it first (in Settings, or "
+                      "prospero mcp auth), so it was not opened.");
+        } else if (m->state == MCP_FAILED) {
+            print(&b, " failed to start, so it was not opened: ");
+            print(&b, m->err);
+        } else {
+            print(&b, " is not running, so it was not opened.");
+        }
+        mcpend(s, scratch, "error", finish(&b), inrun);
+        return;
+    }
+    if (!mcpisopen(s, m->name)) {
+        s->mcpopen = push(&s->perm, s->mcpopen, clone(&s->perm, m->name));
+    }
+    Slice<McpTool> add = {};
+    mcpnewtools(s, &scratch, m, &add);
+    Str instr = mcpjoin(s, &scratch, add, m->name);
+    Buf b(&scratch, 512 + instr.len + 64*add.len);
+    print(&b, "Opened the MCP server ");
+    print(&b, m->name);
+    if (!add.len) {
+        print(&b, ", but none of its tools are for this session.");
+    } else {
+        print(&b, ". Its tools are yours now:");
+        for (iz i = 0; i < add.len; i++) {
+            print(&b, i ? Str(", ") : Str(" "));
+            print(&b, add[i].name);
+        }
+        putbyte(&b, '.');
+    }
+    print(&b, instr);
+    mcpend(s, scratch, "ok", finish(&b), inrun);
+}
+
+// open_mcp_server: a lazy server started, its tools joined once it is
+// ready (mcpopened), waited for meanwhile as a call's server is. Named
+// as listed, else as an MCP tool's name has it. Returns 1 if it ended
+// already, 0 if it waits.
+static b32 toolmcpopen(Session *s, Arena scratch, Args *args)
+{
+    Engine    *e     = s->e;
+    Str        want  = args->name;
+    Slice<Str> names = mcpnames(e, &scratch);
+    for (iz i = 0; i < s->mcpdefs.len; i++) {
+        if (mcpdefof(s, scratch, s->mcpdefs[i].name) == &s->mcpdefs[i]) {
+            names = push(&scratch, names, s->mcpdefs[i].name);
+        }
+    }
+    Str name = {};
+    for (iz i = 0; !name.len && i < names.len; i++) {
+        name = names[i]==want && mcpanyallowed(s->mcpfilter, names[i]) ? names[i] : name;
+    }
+    Str ident = mcpident(&scratch, startswith(want, "mcp__") ? cuthead(want, 5) : want);
+    for (iz i = 0; !name.len && i < names.len; i++) {
+        b32 same = mcpident(&scratch, names[i]) == ident;
+        name = same && mcpanyallowed(s->mcpfilter, names[i]) ? names[i] : name;
+    }
+
+    if (!name.len || !mcplazyfor(s, name) || mcpisopen(s, name)) {
+        Buf b(&scratch, 1024);
+        if (!name.len) {
+            print(&b, "No MCP server is named \"");
+            print(&b, utf8head(want, 200));
+            print(&b, "\", so nothing was opened.");
+        } else {
+            print(&b, "The MCP server ");
+            print(&b, name);
+            print(&b, mcpisopen(s, name) ? Str(" is open already")
+                                         : Str(" is not one to open, as it starts "
+                                               "with the session"));
+            i32 n = 0;
+            for (iz i = 0; i < s->mcptools.len; i++) {
+                if (s->mcptools[i].server == name) {
+                    print(&b, n++ ? Str(", ") : Str(": its tools are "));
+                    print(&b, s->mcptools[i].name);
+                }
+            }
+            putbyte(&b, '.');
+        }
+        i32 n = 0;
+        for (iz i = 0; i < names.len; i++) {
+            if (mcpanyallowed(s->mcpfilter, names[i]) && mcpclosed(s, names[i])) {
+                print(&b, n++ ? Str(", ") : Str(" The servers to open: "));
+                print(&b, names[i]);
+            }
+        }
+        print(&b, n ? Str(".") : Str(" There are no others to open."));
+        if (!name.len) {
+            s->callfail = "mcp";
+        }
+        toolend(s, scratch, name.len ? Str("ok") : Str("error"), finish(&b), 0, 0, {}, 0);
+        return 1;
+    }
+
+    McpServer *m = mcpserver(s, scratch, name);
+    if (!m) {
+        Str why = concat(&scratch, concat(&scratch, "The MCP server ", name),
+                         Str(" is no longer in the configuration, so it was not opened."));
+        toolend(s, scratch, "error", why, 0, 0, {}, 0);
+        return 1;
+    }
+    b32 have = 0;
+    for (iz i = 0; i < s->mcpsrvs.len; i++) {
+        if (s->mcpsrvs[i]!=m && s->mcpsrvs[i]->name==m->name) {
+            s->mcpsrvs[i] = m;
+        }
+        have |= s->mcpsrvs[i] == m;
+    }
+    if (!have) {
+        s->mcpsrvs = push(&s->perm, s->mcpsrvs, m);
+    }
+    s->mcpsrv     = m;
+    s->mcpcall    = -1;
+    s->mcpopening = 1;
+    setstate(s, S_TOOL);
+    if (m->state==MCP_READY || m->state==MCP_FAILED || m->state==MCP_STOPPED) {
+        mcpopened(s, scratch, 1);  // stopped: it could not be started
+    } else {
+        i64 left = m->readyby - os_ticks(e->os);
+        arm(s, T_TOOL, (left>0 ? left : 0) + MCP_GRACE);
     }
     return s->state != S_TOOL;
 }
@@ -11559,7 +14627,12 @@ static void mcptimeout(Session *s, Arena scratch)
 {
     McpServer *m = s->mcpsrv;
     Buf b(&scratch, 256);
-    if (s->mcpcall < 0) {
+    if (s->mcpopening) {
+        print(&b, "The MCP server ");
+        print(&b, m->name);
+        print(&b, " did not start in time, so it was not opened. Try again "
+                  "later, or do without it.");
+    } else if (s->mcpcall < 0) {
         print(&b, "The MCP server ");
         print(&b, m->name);
         print(&b, " did not start in time, so the call was not made.");
@@ -12156,7 +15229,11 @@ static void mcphttprecord(Engine *e, Arena scratch, McpServer *m, McpHttp *q, Re
         if (q->status == 401) {
             q->challenge = clone(&q->arena, headervalue(head, "WWW-Authenticate"));
         }
-        if (sid.len && q->status/100==2 && !m->session.len) {
+        // Only initialize's answer names the session: a late answer to
+        // a request of the incarnation before (or its DELETE) would name
+        // one the server already forgot
+        if (sid.len && q->status/100==2 && !m->session.len && q->rpc &&
+                q->rpc==m->initrpc) {
             m->session = clone(&m->arena, sid);
         }
     } return;
@@ -12344,11 +15421,12 @@ static void mcpneedauth(Engine *e, Arena scratch, McpServer *m)
     Str why  = mcpsigninmsg(&scratch, m->name);
     Str told = concat(&scratch, concat(&scratch, "The MCP server ", m->name),
                       concat(&scratch, " failed: ", why));
-    mcpstop(e, scratch, m, told);
+    Slice<McpPending> pend = mcphalt(e, &scratch, m);
     m->state    = MCP_FAILED;
     m->needauth = 1;
     m->err      = clone(&e->perm, why);
     m->retryat  = I64MAX;  // not until signed in
+    mcpcallsfail(e, scratch, pend, told);
     mcpwake(e, scratch, m);
 }
 
@@ -12374,10 +15452,11 @@ static void mcprestartall(Engine *e, Arena scratch, Str name, Str url)
         if (m->name==name && m->url==url) {
             Str why = concat(&scratch, concat(&scratch, "The MCP server ", name),
                              Str(" started again."));
-            mcpstop(e, scratch, m, why);
+            Slice<McpPending> pend = mcphalt(e, &scratch, m);
             m->state    = MCP_STOPPED;
             m->needauth = 0;
             mcpstart(e, scratch, m, 0);
+            mcpcallsfail(e, scratch, pend, why);
         }
     }
 }
@@ -12845,9 +15924,10 @@ static void mcpunauthorized(Engine *e, Arena scratch, McpServer *m, McpHttp *q)
     }
     Str why     = concat(&scratch, concat(&scratch, "The MCP server ", m->name),
                          Str(" signs in again; try the call again."));
-    mcpstop(e, scratch, m, why);
+    Slice<McpPending> pend = mcphalt(e, &scratch, m);
     m->state   = MCP_STARTING;  // until it is started again
     m->readyby = os_ticks(e->os) + m->startms*MS;
+    mcpcallsfail(e, scratch, pend, why);
     if (!mcpauthhttp(e, scratch, x, "POST", x->tokenurl,
                      "application/x-www-form-urlencoded", form)) {
         mcpauthfail(e, scratch, x, "the token request could not be made");
@@ -13526,12 +16606,13 @@ static void cmdmcprestart(Engine *e, Arena scratch, i64 id, Json *j)
         any = 1;
         Str why = concat(&scratch, concat(&scratch, "The MCP server ", name),
                          Str(" started again."));
-        mcpstop(e, scratch, m, why);
+        Slice<McpPending> pend = mcphalt(e, &scratch, m);
         m->state    = MCP_STOPPED;
         m->needauth = 0;
         if (m->url.len) {
             mcpstart(e, scratch, m, 0);
         }
+        mcpcallsfail(e, scratch, pend, why);
     }
     if (!any && !inisection(e->ini, "mcp", name)) {
         Str why = concat(&scratch, "no MCP server is named ", name.len ? name : Str("\"\""));
@@ -13586,6 +16667,9 @@ static void putmcpserver(Engine *e, Arena scratch, JsonOut *w, Str name, McpServ
         }
     }
     putstrkey(w, "state", mcpstatename(m));
+    if (mcplazy(e, name)) {
+        putintkey(w, "lazy", 1);  // started once an agent opens it
+    }
     i32 kept = 0;
     for (iz i = 0; m && i < m->tools.len; i++) {
         kept += mcpkept(e, m->name, m->tools[i].tool);
@@ -13661,9 +16745,14 @@ static b32 mcpfilterable(Str tool)
 }
 
 // A tool's parameters, briefly, for a person: "name: type, name?: type"
-// from its schema, cut.
+// from its schema, cut. None for a schema whose parse may not fit in a,
+// which may be a carve.
 static Str mcpparams(Arena *a, Str schema)
 {
+    iz need = schema.len + (schema.len/2 + 64)*(iz)sizeof(Json) + 4096;
+    if (!fits(a, need)) {
+        return {};
+    }
     Json *root  = jsonparse(a, schema).root;
     Json *props = jsonget(root, "properties");
     Json *req   = jsonget(root, "required");
@@ -13805,7 +16894,7 @@ static void cmdmcp(Engine *e, Arena scratch, i64 id, Json *j)
     }
     // What each server's entry needs for a while, apart from the reply,
     // which grows at the end of scratch
-    Arena tmp = carve(&scratch, 1<<20);
+    Arena tmp = carve(&scratch, 1<<24);  // a tool's schema parsed, up to about 400 KB
     Buf   b(&scratch, 1<<14);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
     putintkey(&w.json, "id", id);
@@ -13826,6 +16915,9 @@ static void cmdmcp(Engine *e, Arena scratch, i64 id, Json *j)
             putstrkey(&w.json, "source", "overlay");
             if (cfgbool(trim(cfgget(e->cfg, "mcp", s->name, "enabled", 0))) == 0) {
                 putintkey(&w.json, "enabled", 0);
+            }
+            if (mcplazy(e, s->name)) {
+                putintkey(&w.json, "lazy", 1);
             }
             putend(&w.json);
             continue;
@@ -13849,6 +16941,567 @@ static void cmdmcp(Engine *e, Arena scratch, i64 id, Json *j)
 }
 
 
+// Commands
+//
+// A [command NAME] section of the user's own file makes a program a
+// tool of its own, which the agent gives one args array (command.cpp
+// has the matcher). A session's prefix offers the commands its role
+// allows, whose forms parse and whose programs are found (cmdoffer).
+// Each call takes its command up again (cmdkept), since the user may
+// have changed it and the guard's roots change mid-session; matches the
+// words against its forms as the session began; puts every path value
+// through the guard; and runs the program with the words the matcher
+// gave, no shell between. It runs as the shell's commands do, in a
+// ShellRun of the shell's: its output in a spill file, its timeout,
+// Stop and Background, a job only where the agent can follow one.
+
+// A [command]'s setting in the user's own file, decoded but raw, as its
+// last line there sets it: null if none does. The whole kind is the
+// user's own (cfgownonly), as an include's usage would widen what runs.
+static Str cmdown(Config *c, Str name, Str key)
+{
+    Str      v = {};
+    IniFile *f = c->user;
+    for (iz i = 0; f && i < f->lines.len; i++) {
+        IniLine *l = &f->lines[i];
+        if (l->type==INI_KEY && l->section && l->section->kind=="command" &&
+                l->section->name==name && l->key==key) {
+            v = l->value;
+        }
+    }
+    return v;
+}
+
+// A [command]'s forms, from the user's own file in its order
+// (cfgcmdforms, which the configuration's warnings share).
+static Slice<Str> cmdforms(Arena *a, Config *c, Str name)
+{
+    return cfgcmdforms(a, c->user, name);
+}
+
+// The name a command's usage lines may begin with besides its own: its
+// program's base name.
+static Str cmdbase(CmdTool *ct)
+{
+    Str v = trim(ct->value);
+    return v.len && cfgprogram(v) ? basename(v) : ct->name;
+}
+
+static Str cmdprogram(Session *, Arena *, Arena, Str, Str *, b32 *gone = 0);
+static Str cmdpath(Session *, Arena *);
+
+// Whether a session is a built-in model's with no role or tool list of
+// its own, offered the small model's tools alone as it began, and no
+// commands.
+static b32 cmdsmall(Session *s)
+{
+    u32 small = tooldeny(TOOLS_SMALL);
+    return !s->mcpfilter.data && (s->te.deny & small)==small;
+}
+
+// Why the session is not offered a command, for its warn note: a line
+// in cmdwarn, which compaction tells again, and in shellwarn, which a
+// session's start tells.
+static void cmdaddwarn(Session *s, Arena scratch, Str line)
+{
+    s->cmdwarn   = s->cmdwarn.len ? concat(&s->perm, concat(&scratch, s->cmdwarn, "\n"), line)
+                                  : clone(&s->perm, line);
+    s->shellwarn = s->shellwarn.len ? concat(&s->perm, concat(&scratch, s->shellwarn, "\n"), line)
+                                    : clone(&s->perm, line);
+}
+
+static void cmdnotoffered(Session *s, Arena scratch, Str name, Str why)
+{
+    Buf b(&scratch, 128 + name.len + why.len);
+    print(&b, "[command ");
+    print(&b, name);
+    print(&b, "]: ");
+    print(&b, why);
+    print(&b, ", so the agent is not offered it");
+    cmdaddwarn(s, scratch, finish(&b));
+}
+
+// The commands the session offers, as its prefix is built: s->cmds, and
+// their tools' JSON array in a, or null for none. Those of the user's
+// own [command] sections that its role allows (a built-in model's
+// session with no role or tools gets none), whose forms all parse, and
+// whose programs are found, CMD_TOOLS at most; each other is warned of.
+static Str cmdoffer(Session *s, Arena *a)
+{
+    Engine *e   = s->e;
+    Config *c   = e->cfg;
+    b32     win = s->te.windows;
+    s->cmds    = {};
+    s->te.cmds = 0;
+    s->cmdwarn = {};
+    Slice<Str> names = cfgcommands(a, c->user);
+    if (!names.len) {
+        return {};
+    }
+
+    Str        filter = cmdsmall(s) ? Str("") : s->mcpfilter;
+    Arena      tmp    = carve(a, 1<<20);
+    Slice<Str> tools  = {};
+    for (iz i = 0; i < names.len; i++) {
+        Str        name  = names[i];
+        Slice<Str> forms = cmdallowed(filter, name) ? cmdforms(a, c, name) : Slice<Str>{};
+        if (!forms.len) {
+            continue;  // the configuration warns of a section with none
+        } else if (s->cmds.len == CMD_TOOLS) {
+            cmdnotoffered(s, *a, name, "a session has 64 commands at most");
+            continue;
+        }
+        CmdTool ct = {};
+        ct.name  = name;
+        ct.value = trim(cmdown(c, name, "program"));
+        Command cmd = cmdcompile(a, name, cmdbase(&ct), forms, win);
+        if (cmd.err.data) {
+            Buf b(a, 128 + cmd.err.len);
+            print(&b, "a usage line does not parse (");
+            print(&b, cmd.err);
+            print(&b, ", at column ");
+            print(&b, (i64)cmd.col);
+            putbyte(&b, ')');
+            cmdnotoffered(s, *a, name, finish(&b));
+            continue;
+        }
+        Str why  = {};
+        Str prog = cmdprogram(s, a, tmp, ct.value.len ? ct.value : name, &why);
+        if (!prog.len) {
+            cmdnotoffered(s, *a, name, why);
+            continue;
+        }
+        Float secs = parsesecs(trim(cmdown(c, name, "timeout")));
+        ct.name    = clone(&s->perm, name);
+        ct.prog    = clone(&s->perm, prog);
+        ct.value   = clone(&s->perm, ct.value);
+        ct.desc    = clone(&s->perm, trim(cmdown(c, name, "description")));
+        ct.timeout = !secs.ok || secs.val<=0 ? SHELL_DEFAULT :
+                     secs.val<1 ? 1 : (i64)secs.val;
+        ct.writes   = cmd.writes;
+        ct.readonly = cfgbool(trim(cmdown(c, name, "readonly")));
+        if (ct.readonly==1 && ct.writes) {
+            cmdnotoffered(s, *a, name, "readonly = yes, but a usage line has a write "
+                                       "placeholder");
+            continue;
+        }
+        for (iz k = 0; k < forms.len; k++) {
+            ct.forms = push(&s->perm, ct.forms, clone(&s->perm, forms[k]));
+        }
+        s->cmds = push(&s->perm, s->cmds, ct);
+        tools   = push(a, tools, cmdtooljson(a, ct.name, ct.desc, ct.forms));
+    }
+    s->te.cmds = s->cmds.len > 0;
+    if (!tools.len) {
+        return {};
+    }
+    Buf b(a, 1024);
+    putbyte(&b, '[');
+    for (iz i = 0; i < tools.len; i++) {
+        print(&b, i ? Str(",") : Str(""));
+        print(&b, tools[i]);
+    }
+    putbyte(&b, ']');
+    return finish(&b);
+}
+
+// Why a call to a command the session offers is refused now, in a, or
+// null if it may run: its role no longer allows it, its definition
+// (forms or program setting) changed in the user's file since the
+// prefix, its program is gone or now one the agent may write, or its
+// name now finds another program (a PATH changed). The program is
+// resolved again from the user's file as it is now, so the one the
+// prefix logged, an edited log's too, is never trusted alone.
+static Str cmdkept(Session *s, Arena *a, CmdTool *ct)
+{
+    Config    *c     = s->e->cfg;
+    Buf        b(a, 256);
+    if (!cmdallowed(cmdsmall(s) ? Str("") : s->mcpfilter, ct->name)) {
+        print(&b, "Not run: this session's tools do not include ");
+        print(&b, ct->name);
+        print(&b, ".");
+        return finish(&b);
+    }
+    b32        own   = cfgownsection(c, "command", ct->name);
+    Slice<Str> forms = own ? cmdforms(a, c, ct->name) : Slice<Str>{};
+    Str        value = own ? trim(cmdown(c, ct->name, "program")) : Str{};
+    i32        ro    = own ? cfgbool(trim(cmdown(c, ct->name, "readonly"))) : -1;
+    b32        same  = forms.len && forms.len==ct->forms.len && value==ct->value &&
+                       ro==ct->readonly;
+    for (iz i = 0; same && i < forms.len; i++) {
+        same = forms[i] == ct->forms[i];
+    }
+    if (!same) {
+        print(&b, "Not run: [command ");
+        print(&b, ct->name);
+        print(&b, "] changed in the settings since this session began; a new "
+                  "session has the new one.");
+        return finish(&b);
+    }
+    Arena tmp  = carve(a, 1<<20);
+    Str   why  = {};
+    b32   gone = 0;
+    Str   prog = cmdprogram(s, a, tmp, value.len ? value : ct->name, &why, &gone);
+    if (prog == ct->prog) {
+        return {};
+    }
+    print(&b, "Not run: ");
+    print(&b, ct->name);
+    if (!prog.len) {
+        print(&b, "'s program, ");
+        print(&b, ct->prog);
+        print(&b, gone ? Str(", is gone.")
+                       : Str(", is now in a directory the agent may write to."));
+    } else {
+        print(&b, "'s program is now ");
+        print(&b, prog);
+        print(&b, ", not ");
+        print(&b, ct->prog);
+        print(&b, " as when this session began; a new session has the new one.");
+    }
+    return finish(&b);
+}
+
+// How the guard's texts name a command's use of a path.
+static Str cmdwho(Arena *a, CmdTool *ct, b32 read)
+{
+    return concat(a, ct->name, read ? Str("'s read") : Str("'s write"));
+}
+
+// Whether a path of a call needs no ask, as one allowed before covers
+// it: its own slot, or another naming the same path where that one is
+// a write or this one a read.
+static b32 cmdcovered(Session *s, Slice<CmdPath> paths, Slice<GuardPath> gps, iz i)
+{
+    for (iz j = 0; j < paths.len && j < 64; j++) {
+        if ((s->cmdok>>j & 1) && (j==i || (gps[j].path==gps[i].path &&
+                                           (paths[j].write || !paths[i].write)))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Run a command's program, argv[0], for the current call, as a
+// foreground command of the shell's: its PATH without the entries the
+// agent may write to, in the guard's working directory (relative path
+// words are made against it), its input closed. On Windows line is its
+// command line (winline), which the child is given verbatim. Returns 0
+// if it could not start, os_lasterr saying why.
+static b32 startcmd(Session *s, Arena scratch, CmdTool *ct, Slice<Str> argv,
+                    Str line, Slice<Str> writes, b32 any)
+{
+    Engine  *e   = s->e;
+    Block   *c   = &s->calls[s->callidx];
+    b32      win = s->te.windows;
+    ShellRun sh  = {};
+    sh.tool    = TOOL_SHELL;
+    sh.cmd     = 1;
+    sh.any     = any;
+    sh.timeout = ct->timeout>0 ? ct->timeout : SHELL_DEFAULT;
+    sh.start   = os_ticks(e->os);
+    sh.command = clone(&s->perm, cmdshowline(&scratch, argv));
+    sh.desc    = clone(&s->perm, ct->name);
+    sh.spill   = spillfile(s, scratch, c->id, &sh.rel);
+    for (iz i = 0; i < writes.len; i++) {
+        sh.writes = push(&s->perm, sh.writes, clone(&s->perm, writes[i]));
+    }
+    s->sh = sh;
+
+    Str        path = cmdpath(s, &scratch);
+    Slice<Str> env  = engineenv(e, &scratch, win);
+    env = envsetpath(&scratch, env, path, win);
+    if (win) {
+        // Its own launches by bare name (git's of ssh or sh) skip the
+        // working directory, which the agent may write
+        env = envset(&scratch, env, "NoDefaultCurrentDirectoryInExePath", "1", 1);
+    }
+    s->proc = spawncall(s, scratch, argv, line, 0, env, s->guard.cwd, s->sh.spill,
+                        SHELL_OUTMAX, &s->procid);
+    if (!s->proc) {
+        return 0;
+    }
+    arm(s, T_TOOL, s->sh.timeout*SEC);
+    setstate(s, S_TOOL);
+    return 1;
+}
+
+// The result of a call whose arguments the length limit cut off.
+static Str lengthcuttext(Arena *a, Block *c)
+{
+    // Cut off, not malformed: say that first, as nothing else in the
+    // arguments is worth reading back
+    Buf b(a, 256);
+    print(&b, "Your response hit the length limit while writing the "
+              "arguments for tool \"");
+    print(&b, c->name);
+    print(&b, "\", so they were cut off after ");
+    print(&b, c->args.len);
+    print(&b, " bytes and the tool was not run. Write less at once, "
+              "for example a file in several smaller writes or "
+              "edits.");
+    return finish(&b);
+}
+
+// A call to a command the session offers (runtool). Returns 1 when the
+// call has ended, 0 while it asks or its program runs. In turn: the
+// command taken up again (cmdkept); the words matched against its forms;
+// each path value judged by the guard, refusals first; each path word
+// made as cmdpathword says, so that the program gets what the guard
+// judged; the user asked about what needs it; and the program started.
+static b32 cmdcall(Session *s, Arena scratch, CmdTool *ct)
+{
+    Engine *e   = s->e;
+    Os     *os  = e->os;
+    Block  *c   = &s->calls[s->callidx];
+    b32     win = s->te.windows;
+    Str     why = cmdkept(s, &scratch, ct);
+    if (why.data) {
+        toolstart(s, scratch);
+        toolend(s, scratch, "denied", why, 0, 0, {}, 0);
+        return 1;
+    }
+
+    Command    cmd    = cmdcompile(&scratch, ct->name, cmdbase(ct), ct->forms, win);
+    CmdArgs    ca     = cmdargs(&scratch, c->args, &cmd, win);
+    CmdMatch   m      = cmdmatch(&scratch, &cmd, &ca, win);
+    Slice<Str> issues = ca.issues;
+    if (m.ok && m.paths.len>CMD_PATHS) {
+        m.ok   = 0;
+        issues = push(&scratch, issues, Str("args: too many paths: at most 64"));
+    } else if (!m.ok && !issues.len) {
+        issues = push(&scratch, issues, m.issue);
+    }
+    if (!m.ok) {
+        toolstart(s, scratch);
+        s->callfail = "args";
+        Str text = s->lengthcut && s->callidx==s->calls.len-1
+                   ? lengthcuttext(&scratch, c)
+                   : cmderror(&scratch, ct->name, c->args, ct->forms, issues);
+        toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return 1;
+    }
+    if (planning(s) && (ct->readonly==0 || (m.any && ct->readonly!=1))) {
+        // Its words go as given, so nothing says what it may change,
+        // unless the user said: readonly = yes, or no for every form
+        Buf b(&scratch, 256 + 2*ct->name.len);
+        print(&b, "Not run: ");
+        if (ct->readonly == 0) {
+            print(&b, "[command ");
+            print(&b, ct->name);
+            print(&b, "] sets readonly = no");
+        } else {
+            print(&b, "the usage it matched gives ");
+            print(&b, ct->name);
+            print(&b, " its words as given (an any placeholder), so nothing says "
+                      "what it would change");
+        }
+        print(&b, ", and plan mode changes nothing outside the plan.");
+        if (ct->readonly != 0) {
+            print(&b, " If it changes nothing, the user may set readonly = yes in "
+                      "[command ");
+            print(&b, ct->name);
+            print(&b, "].");
+        }
+        toolstart(s, scratch);
+        toolend(s, scratch, "denied", finish(&b), 0, 0, {}, 0);
+        return 1;
+    }
+
+    // Refusals, before anything is asked: a deny under a path, or other
+    // sessions' worktrees while one exists, which the program would be
+    // given all of; in
+    // Bypass a deny itself, and a write value under or holding the state
+    // directory; in plan mode a write value that plan mode does not allow
+    b32              bypass = bypassing(s);
+    Slice<GuardPath> gps    = {};
+    for (iz i = 0; i < m.paths.len; i++) {
+        CmdPath  *p    = &m.paths[i];
+        b32       read = !p->write;
+        GuardPath g    = guardpath(os, &scratch, &s->guard, p->value, read);
+        Str       real = g.real.data ? g.real : realpathof(os, &scratch, g.path, win);
+        Str       deny = guarddenyunder(&s->guard, g.path, real);
+        Str       hole = deny.data ? Str{} : guarddenyunder(&s->guard, g.path, real, 1);
+        hole = hole.data && os_list(os, &scratch, hole) ? hole : Str{};  // one there now
+        Str       who  = cmdwho(&scratch, ct, read);
+        Str       text = {};
+        b32       far  = win && (devicepath(g.path, 1) || netpath(g.path, 1) ||
+                                 (real.data && (devicepath(real, 1) || netpath(real, 1))));
+        if (far) {
+            // As the matcher refuses one given so, one it leads to
+            Buf b(&scratch, 128 + g.path.len + ct->name.len);
+            print(&b, "Not run: ");
+            print(&b, showpath(s->guard.cwd, g.path));
+            print(&b, " (");
+            cmdputwhere(&b, ca.line, p->arg);
+            print(&b, ") is a device, a stream or a network path, which ");
+            print(&b, ct->name);
+            print(&b, " is not given.");
+            text = finish(&b);
+        } else if (hole.data) {
+            Buf b(&scratch, 256 + g.path.len + 2*hole.len);
+            print(&b, "Not run: ");
+            print(&b, showpath(s->guard.cwd, g.path));
+            print(&b, " (");
+            cmdputwhere(&b, ca.line, p->arg);
+            print(&b, ") holds ");
+            print(&b, hole);
+            print(&b, ", other sessions' worktrees, and ");
+            print(&b, ct->name);
+            print(&b, " would be given all of it. Give paths that leave ");
+            print(&b, hole);
+            print(&b, " out.");
+            text = finish(&b);
+        } else if (deny.data) {
+            Buf b(&scratch, 256 + g.path.len + 2*deny.len);
+            print(&b, "Not run: ");
+            print(&b, showpath(s->guard.cwd, g.path));
+            print(&b, " (");
+            cmdputwhere(&b, ca.line, p->arg);
+            print(&b, ") holds ");
+            print(&b, deny);
+            print(&b, ", which the user denied, and ");
+            print(&b, ct->name);
+            print(&b, " would be given all of it. Give paths that leave ");
+            print(&b, deny);
+            print(&b, " out.");
+            text = finish(&b);
+        } else if (bypass && g.deny.data) {
+            text = guarddenyrefusal(&scratch, who, g.path, g.deny);
+        } else if (bypass && !read && bypassrefuses(s, scratch, g.path, 1)) {
+            Str dir = normpath(&scratch, s->guard.cwd, e->statedir, win);
+            text = guardstatedenial(&scratch, who, g.path, e->statedir, s->guard.cwd,
+                                    !within(dir, g.path, win));
+        } else if (planning(s) && !read && !planallows(s, scratch, g.path)) {
+            text = planrefusal(s, &scratch, g.path);
+        }
+        if (text.data) {
+            toolstart(s, scratch);
+            toolend(s, scratch, "denied", text, 0, 0, {}, 0);
+            return 1;
+        }
+        gps = push(&scratch, gps, g);
+    }
+
+    // The words as the program gets them: each path what the guard judged
+    for (iz i = 0; i < m.paths.len; i++) {
+        CmdPath *p = &m.paths[i];
+        Str      w = cmdpathword(&scratch, s->guard.cwd, gps[i].path, p->write, win);
+        m.argv[p->word] = concat(&scratch, p->glue, w);
+        p->value = gps[i].path;  // for the record
+    }
+    Slice<Str> argv = {};
+    argv = push(&scratch, argv, ct->prog);
+    for (iz i = 0; i < m.argv.len; i++) {
+        argv = push(&scratch, argv, m.argv[i]);
+    }
+
+    // On Windows the line the program gets, which CommandLineToArgvW
+    // reads back as argv, or refused before anything is asked
+    Str line = {};
+    if (win) {
+        Str bad = {};
+        line = winline(&scratch, ct->prog, m.argv, &bad);
+        if (!line.len) {
+            toolstart(s, scratch);
+            s->callfail = "args";
+            Slice<Str> one  = push(&scratch, Slice<Str>{}, bad);
+            Str        text = cmderror(&scratch, ct->name, c->args, ct->forms, one);
+            toolend(s, scratch, "error", text, 0, 0, {}, 0);
+            return 1;
+        }
+    }
+
+    // On Windows none where a DLL is in the working directory, which the
+    // program may load in place of its own (cmddllname): the first by
+    // name. os_listall, unlike os_list, keeps links, which the loader
+    // follows, typed by what they name.
+    if (win) {
+        Str     dll = {};
+        Listing l   = os_listall(os, &scratch, s->guard.cwd, 0, (iz)1<<30, 0, 0);
+        for (Dirent *d = l.head; d; d = d->next) {
+            if (!d->isdir && cmddllname(d->name) && (!dll.data || compare(d->name, dll)<0)) {
+                dll = d->name;
+            }
+        }
+        if (dll.data) {
+            Buf b(&scratch, 256 + dll.len + 2*ct->name.len);
+            print(&b, "Not run: the working directory holds ");
+            print(&b, dll);
+            print(&b, ", which ");
+            print(&b, ct->name);
+            print(&b, " could load in place of a library of its own; on Windows a "
+                      "command runs only where its working directory holds no DLL.");
+            toolstart(s, scratch);
+            toolend(s, scratch, "denied", finish(&b), 0, 0, {}, 0);
+            return 1;
+        }
+    }
+
+    // What needs the user, as runtool's path guard judges it: a path
+    // outside the roots, or a write value holding the configuration's
+    // files, asked about every time. Bypass asks about none of them. One
+    // ask at a time, each saying what would run: an allowed one sets its
+    // bit in cmdok, and the call runs again (resolve), asking about the
+    // next path not covered, under the next request id, ID/ask.2 and on.
+    Slice<Str> writes = {};
+    for (iz i = 0; i < m.paths.len; i++) {
+        GuardPath *g      = &gps[i];
+        b32        read   = !m.paths[i].write;
+        b32        mine   = isplanfile(s, g->path) ||  // the harness's own file
+                            (read && !g->deny.data && ancestorplan(s, scratch, g->path));
+        b32        planok = planning(s) && !read;  // the rest refused above
+        Slice<Str> held   = read ? Slice<Str>{} : cfgheld(s, &scratch, g->path);
+        b32        config = 0;
+        for (iz k = 0; k < held.len; k++) {
+            config |= !cfggranted(s, scratch, held[k]);
+        }
+        if (!read) {
+            writes = push(&scratch, writes, g->path);
+            for (iz k = 0; k < held.len; k++) {
+                writes = push(&scratch, writes, held[k]);
+            }
+        }
+        g->config = config && !mine && !planok && !bypass;
+        b32 ask   = (!g->inside || g->config) && !mine && !planok && !bypass &&
+                    !cmdcovered(s, m.paths, gps, i);
+        if (ask) {
+            i32 n = __builtin_popcountll(s->cmdok);
+            Buf r(&scratch, 64 + c->id.len);
+            print(&r, c->id);
+            print(&r, "/ask");
+            if (n) {
+                putbyte(&r, '.');
+                print(&r, (i64)n + 1);
+            }
+            Str req   = finish(&r);
+            b32 isdir = read && os_stat(os, scratch, g->path).type==STAT_DIR;
+            Str who   = cmdwho(&scratch, ct, read);
+            Str shown = cmdshowline(&scratch, argv);
+            return askpath(s, scratch, TOOL_NONE, who, read, !read, isdir, g, req,
+                           shown, ct->name, (i32)i);
+        }
+    }
+
+    Str fix = m.fix;
+    Str how = repairargs(&scratch, c->args).how;
+    if (how.len && startswith(fix, how)) {
+        fix = cuthead(fix, how.len);  // callrepair says it too
+        fix = startswith(fix, "; ") ? cuthead(fix, 2) : fix;
+    }
+    s->callfix = fix.len ? clone(&s->perm, fix) : Str{};
+
+    toolstartat(s, scratch, s->callidx, argv, m.paths);
+    if (!startcmd(s, scratch, ct, argv, line, writes, m.any)) {
+        Str err  = os_lasterr(os, &scratch);
+        Str text = concat(&scratch, "The command could not be started: ", err);
+        toolend(s, scratch, "error", text, 0, 0, {}, 0);
+        return 1;
+    }
+    return 0;
+}
+
+
 static b32 runtool(Session *s, Arena scratch)
 {
     Engine *e    = s->e;
@@ -13858,6 +17511,10 @@ static b32 runtool(Session *s, Arena scratch)
     McpTool *mt  = s->blocked ? 0 : mcptoolof(s, c->name);
     if (mt) {
         return mcpcall(s, scratch, mt);  // asks before it starts
+    }
+    CmdTool *ct  = s->blocked ? 0 : cmdtoolof(s, c->name);
+    if (ct) {
+        return cmdcall(s, scratch, ct);
     }
     if (!tooloffered(&s->te, tool)) {
         tool = TOOL_NONE;  // one the role leaves out is unknown
@@ -13892,10 +17549,12 @@ static b32 runtool(Session *s, Arena scratch)
     if (!s->blocked && tool!=TOOL_NONE && toolhaspath(tool) && !args.issues.len) {
         Str       want = args.path.data ? args.path : Str(".");
         GuardPath g    = guardpath(e->os, &scratch, &s->guard, want, toolreads(tool));
-        b32       mine = isplanfile(s, g.path);  // the harness's own file
+        b32       mine = isplanfile(s, g.path) ||  // the harness's own file
+                         (toolreads(tool) && !g.deny.data &&
+                          ancestorplan(s, scratch, g.path));
         b32       plan = planning(s) && !toolreads(tool);  // refused
         g.config = !toolreads(tool) && !mine && !plan && !bypass &&
-                   cfgfile(s, scratch, g.path);
+                   cfgfile(s, scratch, g.path) && !cfggranted(s, scratch, g.path);
         if ((!g.inside || g.config) && !mine && !plan && !bypass) {
             return askcall(s, scratch, tool, &g);
         }
@@ -13941,19 +17600,33 @@ static b32 runtool(Session *s, Arena scratch)
     }
 
     if (tool == TOOL_NONE) {
-        Str text = unknowntool(&scratch, c->name, s->te.deny);
+        Slice<Str> cmds = {};
+        for (iz i = 0; i < s->cmds.len; i++) {
+            cmds = push(&scratch, cmds, s->cmds[i].name);
+        }
+        b32 cmdout = !cmdnamebad(c->name).data && cfgownsection(e->cfg, "command", c->name);
+        Str text   = unknowntool(&scratch, c->name, s->te.deny, cmds, cmdout);
+        Str shut = mcpclosedof(s, &scratch, c->name);
+        if (shut.len) {
+            // A lazy server's, not opened: its tools are not the agent's yet
+            Buf b(&scratch, 256);
+            print(&b, "The MCP server ");
+            print(&b, shut);
+            print(&b, " is not open, so nothing was run. Open it first with "
+                      "open_mcp_server, and its tools join yours.");
+            text = finish(&b);
+        }
         s->callfail = "unknown";
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return 1;
     }
     if (args.issues.len) {
         s->callfail = "args";
-        Str text = argserror(&scratch, c->name, c->args, &args);
+        Str text = {};
         if (s->lengthcut && s->callidx==s->calls.len-1) {
-            text = concat(&scratch, text, " Your response hit the length "
-                          "limit while writing these arguments: write less "
-                          "at once, for example a file in several smaller "
-                          "edits.");
+            text = lengthcuttext(&scratch, c);
+        } else {
+            text = argserror(&scratch, c->name, c->args, &args);
         }
         toolend(s, scratch, "error", text, 0, 0, {}, 0);
         return 1;
@@ -13964,10 +17637,12 @@ static b32 runtool(Session *s, Arena scratch)
     case TOOL_JOBS:    tooljobs(s, scratch);           return 1;
     case TOOL_JOBOUT:  tooljobout(s, scratch, &args);  return 1;
     case TOOL_JOBKILL: tooljobkill(s, scratch, &args); return 1;
-    case TOOL_SKILL:   toolskill(s, scratch, &args);   return 1;
+    case TOOL_SKILL:   return toolskill(s, scratch, &args);
     case TOOL_SESSIONS: toolsessions(s, scratch);      return 1;
     case TOOL_MESSAGE: toolmessage(s, scratch, &args); return 1;
     case TOOL_MEMORY:  toolmemory(s, scratch, &args);  return 1;
+    case TOOL_READTERM: toolreadterm(s, scratch, &args); return 1;
+    case TOOL_MCPOPEN: return toolmcpopen(s, scratch, &args);
     case TOOL_WEBSEARCH:
     case TOOL_WEBFETCH:  assert(0);  // webcall
     case TOOL_TASK:      assert(0);  // starttasks has these
@@ -13992,10 +17667,14 @@ static b32 runtool(Session *s, Arena scratch)
     return 0;
 }
 
+static void clearforplan(Session *, Arena);
 static void toolsdone(Session *s, Arena scratch)
 {
     s->calls = {};
     setstate(s, S_IDLE);
+    if (s->planclear) {
+        clearforplan(s, scratch);  // the plan approved with a clean context
+    }
     if (s->cancelled) {
         endturn(s, scratch, "cancel", {});
         return;
@@ -14174,15 +17853,27 @@ static b32 prune(Session *s, Arena scratch, i32 why)
     return 1;
 }
 
-// The compactor: [model] compactor, MODEL at the session's endpoint or
-// ENDPOINT/MODEL, else the session's own model.
+// The compactor, first set: [model] compactor, then its [endpoint]
+// compactor, each MODEL at the session's endpoint or ENDPOINT/MODEL;
+// then the general compactor, a bare MODEL at the default endpoint, as
+// for a new session's (issue #120). Else, or at "own", the session's
+// own model.
 static void compactor(Session *s, Arena scratch, Compact *cp)
 {
     Engine *e     = s->e;
     Str     own   = s->ep.name.len ? s->ep.name : s->ep.url;
     Str     mine  = epmodel(e, &scratch, own, s->model);
+    Str     at    = own;
     Str     spec  = trim(cfgget(e->cfg, "model", mine, "compactor", 0));
-    Target  t     = spec.len ? targetof(e, spec, own) : Target{own, s->model};
+    if (!spec.len && s->ep.name.len) {
+        spec = trim(cfgget(e->cfg, "endpoint", s->ep.name, "compactor", 0));
+    }
+    if (!spec.len) {
+        spec = trim(cfgget(e->cfg, "", "", "compactor", 0));
+        at   = cfgdefaults(e->cfg).endpoint;
+    }
+    spec = spec=="own" ? Str{} : spec;
+    Target  t     = spec.len ? targetof(e, spec, at) : Target{own, s->model};
     Str     which = t.which;
     Str     model = t.model;
     if (!endpointconf(e, &s->perm, which, &cp->ep)) {
@@ -14192,6 +17883,7 @@ static void compactor(Session *s, Arena scratch, Compact *cp)
     cp->model = clone(&s->perm, model);
     if (cp->model==s->model && cp->ep.url==s->ep.url) {
         cp->mc = s->mc;  // with what discovery learned
+        effortapply(&s->perm, &cp->mc, s->ep.wire, s->effort);  // as cached
         return;
     }
     modelconf(e, &s->perm, cp->ep.name, cp->model, &cp->mc);
@@ -14275,7 +17967,7 @@ static void sendcompact(Session *s, Arena scratch)
                     rssummary(&s->attempt, scratch, &cp->mc, prev, convo, words,
                               cp->focus, over, cp->ep.kind==EP_CHATGPT) :
                     encodesummary(&s->attempt, scratch, &cp->mc, prev, convo, words,
-                                  cp->focus, over);
+                                  cp->focus, over, cp->ep.kind!=EP_BUILTIN);
     Str url   = callurl(&scratch, &cp->ep);
     cp->inbytes = convo.len;
     if (!startreq(s, scratch, &cp->ep, "POST", url, body, "text/event-stream", 0)) {
@@ -14287,6 +17979,57 @@ static void sendcompact(Session *s, Arena scratch)
     }
     arm(s, T_FIRSTBYTE, cp->ep.firstbyte);
     setstate(s, S_HEAD);
+}
+
+// What a summary's rebuilt prefix has new (reprefix)
+enum {
+    PREFIX_REBUILT = 1<<0,
+    PREFIX_INSTR   = 1<<1,
+    PREFIX_MEMORY  = 1<<2,
+    PREFIX_SKILLS  = 1<<3,
+    PREFIX_TOOLS   = 1<<4,
+};
+
+static i32 reprefix(Session *, Arena);
+
+// A compaction's record: the system prompt rebuilt (reprefix), and what
+// it has new, for its card.
+static void putrebuilt(JsonOut *w, i32 pre)
+{
+    if (!pre) {
+        return;
+    }
+    struct { i32 bit; Str name; } parts[] = {
+        {PREFIX_INSTR,  "instructions"},
+        {PREFIX_MEMORY, "memory"},
+        {PREFIX_SKILLS, "skills"},
+        {PREFIX_TOOLS,  "tools"},
+    };
+    putintkey(w, "rebuilt", 1);
+    putkey(w, "changed");
+    putarray(w);
+    for (iz i = 0; i < countof(parts); i++) {
+        if (pre & parts[i].bit) {
+            putstr(w, parts[i].name);
+        }
+    }
+    putend(w);
+}
+
+// After a checkpoint replaced the history: what it may have left out,
+// told again before the request that follows.
+static void reheed(Session *s, Arena scratch)
+{
+    s->modeheard = MODE_BUILD;  // plan mode
+    planheed(s, scratch);
+    s->shellheard = s->shellpre;  // and a shell other than the tool's
+    shellheed(s, scratch);
+    shcarryheed(s, scratch);  // and where bash (builtin) carried its cd
+    grantforget(s);  // and the Permissions pane's grants, as they hold
+    grantheed(s, scratch);
+    wtheed(s, scratch);  // and a side chat in a worktree, where it works
+    moveheed(s, scratch);  // and a fork into another folder, where it moved
+    compactheed(s, scratch);  // and what it was told of its instructions
 }
 
 // The summary arrived: rebuild the history around it, log it, and carry
@@ -14372,15 +18115,18 @@ static void compacted(Session *s, Arena scratch, Partial *p)
         failcompact(s, scratch, CLASS_DETERMINISTIC, 0, why, -1);
         return;
     }
+    i32   pre = reprefix(s, scratch);
     Files f = summaryfiles(&scratch, s->summary);
     f = addfiles(&scratch, f, s->history, cp.start, cp.cut);
     Str summary = withfiles(&s->perm, text, f);
     i64 cutseq  = cp.cut<s->history.len ? s->history[cp.cut].seq : s->log.seq+1;
     summarize(s, summary, cutseq, s->log.seq+1);
 
+    s->tsumms++;
     Buf   b(&scratch, 512 + summary.len*2);
     EvOut w = sbegin(s, &b, EV_COMPACT);
     compactevent(s, &w, "summary", cp.why, cp.before);
+    takeowed(s, &w.json, 0);  // the summary request's
     putintkey(&w.json, "cutseq", cutseq);
     putstrkey(&w.json, "summary", summary);
     putstrkey(&w.json, "endpoint", cp.ep.url);
@@ -14389,20 +18135,18 @@ static void compacted(Session *s, Arena scratch, Partial *p)
     if (cp.focus.len) {
         putstrkey(&w.json, "focus", cp.focus);
     }
+    putrebuilt(&w.json, pre);
     ssend(s, &w);
     s->thinkfrom = s->log.seq;
     s->purpose   = REQ_CHAT;
     s->cp        = {};
     setstate(s, S_IDLE);
-    // The summary may have left out plan mode: told again, before the
-    // request that follows
-    s->modeheard = MODE_BUILD;
-    planheed(s, scratch);
-    s->shellheard = s->shellpre;  // and a shell other than the tool's
-    shellheed(s, scratch);
-    wtheed(s, scratch);  // and a side chat in a worktree, where it works
-    moveheed(s, scratch);  // and a fork into another folder, where it moved
-    compactheed(s, scratch);  // and what it was told of its instructions
+    reheed(s, scratch);
+    // Last, so the newest message: a step the instructions ask for after
+    // a compaction is taken only when the agent is told of it here, not
+    // from the checkpoint or the system prompt alone (#57, tried on a
+    // model 0 times in 10 without it, 10 in 10 with it)
+    notifycompacted(s);
     // Right after the summary, in every mode: the step that follows is
     // made from these, never left to learn them a step late. A manual
     // compaction's wait for the next turn's prompt
@@ -14431,6 +18175,48 @@ static void compacted(Session *s, Arena scratch, Partial *p)
     proceed(s, scratch);
 }
 
+// The plan approved with a clean context (issue #109): the whole history
+// gives way to a checkpoint the harness writes (planclearsummary), with
+// no model, logged as a summary of why "plan" so that a replay rebuilds
+// it alike. Run once the approving step's calls end (toolsdone), so no
+// call is left without its result, a cancelled turn's too.
+static void clearforplan(Session *s, Arena scratch)
+{
+    s->planclear = 0;
+    i64       before = estimate(s);
+    PlanClear pc     = {};
+    pc.prev     = summarytext(s->summary);
+    pc.plan     = s->planctext;
+    pc.planfile = s->planfile;
+    pc.todo     = tooloffered(&s->te, TOOL_TODO);
+    s->planctext = {};
+    Str text = planclearsummary(&scratch, s->history, &pc);
+
+    i32   pre = reprefix(s, scratch);
+    Files f   = summaryfiles(&scratch, s->summary);
+    f = addfiles(&scratch, f, s->history, 0, s->history.len);
+    Str summary = withfiles(&s->perm, text, f);
+    i64 cutseq  = s->log.seq + 1;  // nothing kept
+    summarize(s, summary, cutseq, s->log.seq+1);
+
+    Buf   b(&scratch, 512 + summary.len*2);
+    EvOut w = sbegin(s, &b, EV_COMPACT);
+    compactevent(s, &w, "summary", CW_PLAN, before);
+    putintkey(&w.json, "cutseq", cutseq);
+    putstrkey(&w.json, "summary", summary);
+    putrebuilt(&w.json, pre);
+    ssend(s, &w);
+    s->thinkfrom = s->log.seq;
+    reheed(s, scratch);
+    notify(s, "cleared", "Your conversation was just cleared for the plan the "
+           "user approved: the checkpoint has the plan, and the user's own "
+           "words. If your instructions say what to do after a compaction, do "
+           "it now, before you carry on.", 0);
+    if (!s->cancelled) {
+        deliver(s, scratch);
+    }
+}
+
 
 // Steps and turns
 
@@ -14444,7 +18230,380 @@ static i64 stephard(Session *s)
     return s->stepmax && (!h || s->stepmax<h) ? s->stepmax : h;
 }
 
+static Str  cleantitle(Arena *, Str, iz);
+static i64  parkafter(Engine *);
+static void settitle(Session *, Arena, Str, Str);
+static void cool(Session *);
+static b32  endpointconf(Engine *, Arena *, Str, Endpoint *);
+
+enum : i32 {
+    TITLE_WORDS  = 6,   // a first prompt this short is title enough
+    TITLE_TRIES  = 2,   // requests for a session's title, at most, a run
+    TITLE_TURNS  = 3,   // user messages after which none is asked for
+    TITLE_TOKENS = 64,  // the built-in model's reply, at most: 6 words and more
+    TITLE_YIELDS = 2,   // times stopped for others, then asked after the next turn
+};
+
+// The fork's request: the conversation as it stands, then this.
+static Str const titleask =
+    "Name this session for the user's list of sessions: reply with a "
+    "title of at most 6 words saying what the session is about, as plain "
+    "text with no quotes, markdown or closing period, and nothing else. "
+    "Do not call a tool.";
+
+// The titler's own request: a system prompt, and the user's first
+// message and the agent's latest reply.
+static Str const titlesystem =
+    "You name coding sessions for the user's list of sessions. Reply with "
+    "a title of at most 6 words saying what the session below is about, "
+    "as plain text with no quotes, markdown or closing period, and "
+    "nothing else.";
+
+// Stop the idle-time request, a title's or a warm's, if one is under
+// way, the session idle as it was. The prompt's title stays.
+static void asideend(Session *s, Arena scratch)
+{
+    if (!s->aside) {
+        return;
+    }
+    if (s->purpose==REQ_TITLE && s->part) {
+        attemptcost(s, scratch, s->part);  // killed, but billed so far
+        flushowed(s, scratch);
+    }
+    stopreq(s);
+    release(s, 0);
+    cool(s);
+    disarm(s, T_BACKOFF);
+    disarm(s, T_ADMIT);
+    disarm(s, T_RELAY);
+    s->part    = 0;
+    s->purpose = REQ_CHAT;
+    s->tt      = {};
+    s->state   = S_IDLE;  // never shown otherwise (setstate)
+    s->aside   = 0;
+}
+
+// Stop the title's request for another's that waits for its place, and
+// put it back in line, behind; after TITLE_YIELDS, give it up, to be
+// asked again after the session's next turn.
+static void titleyield(Session *s, Arena scratch)
+{
+    release(s, 0);  // no linger: the waiter goes now, whatever its model
+    if (++s->tt.yields > TITLE_YIELDS) {
+        asideend(s, scratch);
+        s->titletries--;
+        return;
+    }
+    if (s->part) {
+        attemptcost(s, scratch, s->part);  // killed, but billed so far
+        flushowed(s, scratch);
+    }
+    stopreq(s);
+    s->part = 0;
+    request(s, scratch);
+}
+
+// Each idle-time request holding a place at p gives it up: a warm
+// stops, and with titles, where requests go one at a time, a title
+// yields (titleyield).
+static void asideyieldat(Engine *e, AdmPoint *p, Arena scratch, b32 titles)
+{
+    for (Session *s = e->sessions; s; s = s->next) {
+        if (!s->aside || s->point!=p || s->slot!=SLOT_HELD) {
+            continue;
+        } else if (s->purpose == REQ_WARM) {
+            asideend(s, scratch);
+            s->warmseq = -1;  // cut short: the next pause tries again
+        } else if (s->purpose==REQ_TITLE && titles) {
+            titleyield(s, scratch);
+        }
+    }
+}
+
+// The text before its first line break with something in it.
+static Str firstline(Str t)
+{
+    for (Str rest = t; rest.len;) {
+        Cut c    = cut(rest, '\n');
+        Str line = trim(c.head);
+        if (line.len) {
+            return line;
+        }
+        rest = c.tail;
+    }
+    return {};
+}
+
+// A model's title, as models write them: its first line, without a
+// "Title:" label, quotes, markdown emphasis or a closing period.
+static Str titletext(Arena *a, Str t)
+{
+    Str line = firstline(t);
+    for (b32 again = 1; again && line.len;) {
+        again = 0;
+        if (line.len>=6 && (takehead(line, 6)=="Title:" || takehead(line, 6)=="title:")) {
+            line  = trim(cuthead(line, 6));
+            again = 1;
+        }
+        static char const marks[] = "\"'`*_#";
+        for (char const *m = marks; *m && line.len; m++) {  // a mark may empty it
+            if (line[0]==(u8)*m || line[line.len-1]==(u8)*m) {
+                line  = trim(line[0]==(u8)*m ? cuthead(line, 1) : line);
+                line  = line.len && line[line.len-1]==(u8)*m
+                      ? trim(takehead(line, line.len-1)) : line;
+                again = 1;
+            }
+        }
+        if (line.len && line[line.len-1]=='.') {
+            line  = trim(takehead(line, line.len-1));
+            again = 1;
+        }
+    }
+    return cleantitle(a, line, TITLE_MAX);
+}
+
+// Whether the turn just ended should be followed by a request for the
+// session's title: its first turns, a top-level session titled by its
+// prompt, at more words than a title.
+static b32 titlewant(Session *s)
+{
+    if (s->titled || s->usertitle || s->titletries>=TITLE_TRIES ||
+            s->depth>0 || s->readonly || s->e->quitting || !s->title.len) {
+        return 0;
+    }
+    iz users = 0;
+    for (iz i = 0; i < s->history.len; i++) {
+        users += s->history[i].role == ROLE_USER;
+    }
+    if (!users || users>TITLE_TURNS) {
+        return 0;
+    }
+    i32 words = 0;
+    for (Str rest = s->title; rest.len;) {
+        Cut c = cut(rest, ' ');
+        words += c.head.len > 0;
+        rest   = c.tail;
+    }
+    b32 cutshort = endswith(s->title, "\xe2\x80\xa6");  // cleantitle's
+    if (words<=TITLE_WORDS && !cutshort) {
+        s->titled = 1;  // as good as a title already
+        return 0;
+    }
+    return 1;
+}
+
+// After a turn ends, idle: ask for the session's title, from [model]
+// titler (MODEL or ENDPOINT/MODEL), else from the session's own model on
+// its conversation, or not at all with titler = none.
+static void titlestart(Session *s, Arena scratch)
+{
+    if (!titlewant(s)) {
+        return;
+    }
+    Engine *e    = s->e;
+    Str     own  = s->ep.name.len ? s->ep.name : s->ep.url;
+    Str     mine = epmodel(e, &scratch, own, s->model);
+    Str     spec = trim(cfgget(e->cfg, "model", mine, "titler", 0));
+    if (spec == "none") {
+        s->titled = 1;
+        return;
+    }
+    // The built-in model titles as a titler would, on a request of its
+    // own: thinking on, as its template says it in the system turn, it
+    // reasons even past a thought already ended; and thinking off, its
+    // prompt shares no cached prefix with the conversation's anyway
+    Titler tt = {};
+    tt.fork = !spec.len && s->ep.kind!=EP_BUILTIN;
+    if (!spec.len) {
+        tt.ep    = s->ep;
+        tt.model = s->model;
+        tt.mc    = s->mc;
+        effortapply(&s->perm, &tt.mc, s->ep.wire, s->effort);  // as the turn's went
+    } else {
+        Target t = targetof(e, spec, own);
+        if (t.which==own || t.which==s->ep.url) {
+            tt.ep = s->ep;  // as discovery left it
+        } else if (!endpointconf(e, &s->perm, t.which, &tt.ep)) {
+            return;
+        }
+        tt.model = clone(&s->perm, t.model);
+        if (tt.model==s->model && tt.ep.url==s->ep.url) {
+            tt.mc = s->mc;
+            effortapply(&s->perm, &tt.mc, s->ep.wire, s->effort);  // as cached
+        } else {
+            modelconf(e, &s->perm, tt.ep.name, tt.model, &tt.mc);
+            i64 *k = upsert(&e->kinds, kindkey(&scratch, tt.ep.url, tt.mc.name), (Arena *)0);
+            tt.mc.llamacpp = k && (*k&1);
+        }
+    }
+    if (!tt.fork && tt.ep.kind==EP_BUILTIN) {
+        // A title at once: thinking off, whatever its settings say, where
+        // its 64 tokens would otherwise go to a thought
+        tt.mc.effkey  = "reasoning_effort";
+        tt.mc.effjson = "\"none\"";
+        tt.mc.chatkw  = "{\"enable_thinking\":false}";
+    }
+    // Nothing is waited for: no relay, no sign-in
+    Str why = {};
+    if (tt.ep.relay.len ? !relaychoose(s, &tt.ep) :
+            epsigned(tt.ep.kind) && epauth(e, &scratch, &tt.ep, 0, &why)!=EPAUTH_OK) {
+        return;
+    }
+    tt.began      = os_ticks(e->os);
+    s->tt         = tt;
+    s->titletries++;
+    s->aside      = 1;
+    s->purpose    = REQ_TITLE;
+    s->retries    = 0;
+    request(s, scratch);
+}
+
+// The user paused in typing draft into the idle session's box: on this
+// computer's own window's built-in model, prefill the next turn's
+// prompt, as far as it is known, into the session's cached sequence
+// (REQ_WARM). At most once for each state of the history, and only on
+// a quiet endpoint (admit), so that it never delays another's request.
+// It shows nothing, costs nothing, and stops for any request.
+static void warmstart(Session *s, Arena scratch, Str draft)
+{
+    if (s->aside && s->purpose==REQ_WARM && s->warmseq!=s->log.seq) {
+        asideend(s, scratch);  // a history since rewound, say
+    }
+    Engine *e   = s->e;
+    i64     ctx = s->mc.ctx ? s->mc.ctx : s->ctxhint;
+    if (!draft.len || draft[0]=='/' || s->warmseq==s->log.seq ||
+            busy(s) || s->aside || s->http || s->slot!=SLOT_NONE ||
+            s->readonly || s->paused || s->closed || s->depth || s->target ||
+            s->queued.len || s->steers.len || e->quitting ||
+            !s->mcpfixed || !s->history.len) {
+        return;
+    } else if (!epwindow(e, &s->ep) || !relaychoose(s, &s->ep) ||
+               !relaywarm(s, &s->ep)) {
+        return;  // not this window's own model, or one that can't warm
+    } else if (s->compactnext || !ctx || estimate(s)>=compactat(ctx)) {
+        return;  // the turn compacts first
+    }
+    i64 was = s->warmseq;
+    s->warmseq = s->log.seq;  // tried: not again for this history
+    s->aside   = 1;
+    s->purpose = REQ_WARM;
+    s->retries = 0;
+    request(s, scratch);
+    if (!s->aside) {
+        s->warmseq = was;  // never went, the endpoint busy: the next pause tries
+    }
+}
+
+// The text of a message's text blocks, or a user message's text.
+static Str msgtext(Arena *a, Msg *m)
+{
+    if (m->role != ROLE_ASSISTANT) {
+        return m->text;
+    }
+    Buf b(a, 256);
+    for (iz i = 0; i < m->blocks.len; i++) {
+        if (m->blocks[i].type == BLOCK_TEXT) {
+            print(&b, m->blocks[i].text);
+            putbyte(&b, '\n');
+        }
+    }
+    return finish(&b);
+}
+
+static void sendtitle(Session *s, Arena scratch)
+{
+    Titler *tt = &s->tt;
+    newattempt(s);
+
+    ChatReq req = {};
+    Msg     m   = {};
+    req.mc      = &tt->mc;
+    if (tt->fork) {
+        // As the turn's requests went, so that their cached prefix serves
+        Msg ask = {};
+        ask.role      = ROLE_USER;
+        ask.text      = titleask;
+        req.system    = s->system;
+        req.tools     = s->tools;
+        req.history   = push(&scratch, deskimages(s, &scratch), ask);
+        req.thinkfrom = s->thinkfrom;
+        req.cachekey  = s->sid;
+        req.base      = s->toolsbase;
+        req.adds      = s->tooladds;
+        req.inlineok  = inlineok(s, &tt->ep, &tt->mc);
+    } else {
+        Str first = {}, last = {};
+        for (iz i = 0; i < s->history.len; i++) {
+            Msg *m = &s->history[i];
+            if (m->role==ROLE_USER && !first.len) {
+                first = m->text;
+            } else if (m->role == ROLE_ASSISTANT) {
+                Str t = trim(msgtext(&scratch, m));
+                last  = t.len ? t : last;
+            }
+        }
+        Buf b(&scratch, 4096 + 2048);
+        print(&b, "The user's first message:\n\n");
+        print(&b, utf8head(first, 4000));
+        if (last.len) {
+            print(&b, "\n\nThe agent's latest reply:\n\n");
+            print(&b, utf8head(last, 2000));
+        }
+        m.role      = ROLE_USER;
+        m.text      = finish(&b);
+        req.system  = titlesystem;
+        req.history = {&m, 1, 1};
+        // A prompt of its own, held by nothing after: the built-in model
+        // keeps no sequence for it, nor replaces the session's
+        b32 builtin   = tt->ep.kind == EP_BUILTIN;
+        req.oneoff    = builtin;
+        req.maxtokens = builtin ? (i64)TITLE_TOKENS : 0;
+    }
+    i32 wire = tt->ep.wire;
+    Str body = wire==EP_ANTHROPIC ? anencode(&s->attempt, scratch, &req) :
+               epresponses(wire)  ? rsencode(&s->attempt, scratch, &req,
+                                             tt->ep.kind==EP_CHATGPT)
+                                  : encodechat(&s->attempt, scratch, &req);
+    Str url  = callurl(&scratch, &tt->ep);
+    Str beta = req.inlined ? anbeta : Str{};
+    s->inlined = req.inlined ? clone(&s->attempt, tt->mc.name) : Str{};
+    if (!startreq(s, scratch, &tt->ep, "POST", url, body, "text/event-stream", 0, 0, beta)) {
+        asideend(s, scratch);
+        return;
+    }
+    arm(s, T_FIRSTBYTE, tt->ep.firstbyte);
+    setstate(s, S_HEAD);
+}
+
+// The title's response: the session titled by it, unless renamed
+// meanwhile, or by nothing that makes a title, the prompt's title kept.
+static void titled(Session *s, Arena scratch, Partial *p)
+{
+    Str   text = p->finish=="refusal" || p->calls.len ? Str{}
+               : titletext(&scratch, finish(&p->text));
+    attemptcost(s, scratch, p);  // before asideend forgets the titler
+    asideend(s, scratch);
+    if (text.len && !s->usertitle) {
+        settitle(s, scratch, text, "model");
+    }
+    flushowed(s, scratch);  // no title applied: a record of its own
+    if (!busy(s)) {
+        arm(s, T_PARK, parkafter(s->e));
+    }
+}
+
+// A finished response, its usage priced (titles price their own, and a
+// warm is free) for the record it makes, else logged alone.
 static void finalize(Session *s, Arena scratch)
+{
+    if (s->purpose!=REQ_TITLE && s->purpose!=REQ_WARM) {
+        attemptcost(s, scratch, s->part);
+    }
+    finalstep(s, scratch);
+    flushowed(s, scratch);
+}
+
+static void finalstep(Session *s, Arena scratch)
 {
     Partial *p = s->part;
     stopreq(s);
@@ -14453,6 +18612,12 @@ static void finalize(Session *s, Arena scratch)
     s->slown    = 0;
     if (s->purpose == REQ_COMPACT) {
         compacted(s, scratch, p);
+        return;
+    } else if (s->purpose == REQ_TITLE) {
+        titled(s, scratch, p);
+        return;
+    } else if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // prefilled: nothing to show or keep
         return;
     }
     if (p->finish == "refusal") {
@@ -14492,7 +18657,9 @@ static void finalize(Session *s, Arena scratch)
         return;
     } else if (fr=="pause_turn" && !f.ncalls) {
         // The server paused a long turn: sent back as it is, with no
-        // message after it, the response goes on where it stopped
+        // message after it, the response goes on where it stopped,
+        // after a pause too (asis)
+        s->asis = 1;
         prepare(s, scratch);
         return;
     }
@@ -14519,6 +18686,12 @@ static void finalize(Session *s, Arena scratch)
                 return;
             }
             prepare(s, scratch);
+        } else if (s->paused && !s->intask) {
+            // The user paused it, and this response ends the turn: it
+            // ends, with no reminder to go on (#72, #125), and the pause
+            // stays, holding what would start it again. A subagent's
+            // reminders are kept, and held: its report is final.
+            endturn(s, scratch, "done", {});
         } else if (announces(finish(&p->text)) && !jobwaiting(s)) {
             // It said it would go on, but stopped: remind it, a few
             // times, and past that let the turn end as it chose. Not
@@ -14552,6 +18725,13 @@ static void finalize(Session *s, Arena scratch)
         // Looking again repeats only if the last look saw no change
         set ^= (s->seen + 1) * 0x9e3779b97f4a7c15u;
     }
+    for (iz i = 0; i < calls.len; i++) {
+        if (toolfind(calls[i].name) == TOOL_READTERM) {
+            // Likewise reading a terminal again, by what the last read showed
+            set ^= (s->termseen + 1) * 0xbf58476d1ce4e5b9u;
+            break;
+        }
+    }
     s->setrepeat = set==s->lastset ? s->setrepeat+1 : 1;
     s->lastset   = set;
     s->blocked   = s->setrepeat >= 5;
@@ -14565,15 +18745,11 @@ static void finalize(Session *s, Arena scratch)
 // Begin a step: one model response.
 static void prepare(Session *s, Arena scratch)
 {
-    for (iz i = 0; i < s->steers.len; i++) {
-        adduser(s, scratch, s->steers[i].text, "steer", s->steers[i].images,
-                s->steers[i].files, s->steers[i].sessions);
-        userinput(s);
+    if (!s->cancelled && pausehold(s)) {
+        return;  // continue goes on, or a steer
     }
-    if (s->steers.len) {
-        s->steers = {};
-        sendqueue(s, scratch);
-    }
+    s->asis = 0;
+    takesteers(s, scratch);
     if (s->cancelled) {
         endturn(s, scratch, "cancel", {});
         return;
@@ -14657,8 +18833,9 @@ static Str cleantitle(Arena *a, Str text, iz max)
 static Str sidecarput(Engine *, Arena, Str sid, Str name, Str data);
 static Str sidecarget(Engine *, Arena *, Str sid, Str name, iz max);
 
-// Title the session, by "auto" (its first prompt, or a subagent's task)
-// or by "user" (rename), which no automatic title replaces.
+// Title the session, by "auto" (its first prompt, or a subagent's task),
+// by "model" (titling, with what its request used) or by "user"
+// (rename), which no other title replaces.
 static void settitle(Session *s, Arena scratch, Str title, Str by)
 {
     if (!title.len) {
@@ -14666,10 +18843,14 @@ static void settitle(Session *s, Arena scratch, Str title, Str by)
     }
     s->title     = clone(&s->perm, title);
     s->usertitle = by == "user";
-    Buf   b(&scratch, 128 + title.len);
+    s->titled   |= s->usertitle || by=="model";
+    Buf   b(&scratch, 256 + title.len);
     EvOut w = sbegin(s, &b, EV_TITLE);
     putstrkey(&w.json, "text", title);
     putstrkey(&w.json, "by", by);
+    if (by == "model") {
+        takeowed(s, &w.json, 0);  // the title request's (titled)
+    }
     ssend(s, &w);
     sidecarput(s->e, scratch, s->sid, "title", s->title);
 }
@@ -14678,13 +18859,17 @@ static void settitle(Session *s, Arena scratch, Str title, Str by)
 // without input ("job": notices of background jobs; "message": a message
 // from another session, at hop; "task": the report of a subagent in the
 // background; "compact": the user asked for a compaction, the turn's
-// only work), else is null.
+// only work; "continue": the user asked it to go on, as after Stop),
+// else is null.
+static void contnote(Session *, Arena);
 static void beginturn(Session *s, Arena scratch, Str via)
 {
+    asideend(s, scratch);  // the turn has the slot
     s->apprno    = {};  // refused for that turn: asked again
     s->cancelled = 0;
     s->authretried = 0;
     s->msgsent   = 0;
+    s->turncompact = via=="compact";
     s->turn++;
     {
         Arena a = scratch;
@@ -14708,6 +18893,9 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->discovered = s->info.learned || (s->info.found && !s->info.llamacpp);
     s->sentest    = estimate(s);  // the gauge until the request (live)
     resetnudges(s, 1);
+    if (via == "continue") {
+        contnote(s, scratch);
+    }
     turnready(s, scratch);
 }
 
@@ -14721,6 +18909,7 @@ static void turnready(Session *s, Arena scratch)
     }
     instrcheck(s, scratch);
     skillcheck(s, scratch);
+    mcplazycheck(s, scratch);
     memcheck(s, scratch);
     prepare(s, scratch);
 }
@@ -14762,12 +18951,16 @@ static void cool(Session *s)
 
 static void endturn(Session *s, Arena scratch, Str why, Str err)
 {
+    if (why=="cancel" && s->paused) {
+        why = "paused";  // a quit's: the pause outlives it (cancelturn)
+    }
+    flushowed(s, scratch);  // a request's usage no record took
     release(s, 0);
     stopreq(s);
     deskstop(s);
     cool(s);  // no next step to keep it for
     for (i32 t = 0; t < T_COUNT; t++) {
-        if (t != T_JOBS) {
+        if (t!=T_JOBS && t!=T_TAIL) {
             disarm(s, t);  // jobs outlive turns
         }
     }
@@ -14776,6 +18969,8 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     s->cp          = {};
     s->compactnext = 0;
     s->cpfocus     = {};
+    s->planclear   = 0;  // done in toolsdone, which a cancel goes through
+    s->planctext   = {};
     s->slowing     = 0;
     s->slowfrom    = 0;
     s->slown       = 0;
@@ -14793,6 +18988,8 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         EvOut w = sbegin(s, &b, EV_TURNEND);
         putintkey(&w.json, "turn", s->turn);
         putstrkey(&w.json, "why", why);
+        // As the Transcript's Continue shows (view.cpp's contmsg)
+        s->endcut = why!="done" && why!="side" && !s->turncompact;
         if (err.len) {
             putstrkey(&w.json, "err", err);
         }
@@ -14805,14 +19002,15 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     }
     setstate(s, S_IDLE);
 
-    // Steering that came too late becomes the next prompt
+    // Steering that came too late becomes the next prompt. Not after a
+    // Stop, which starts nothing: they wait for the next turn's end
     b32 changed = s->steers.len > 0;
     for (iz i = 0; i < s->steers.len; i++) {
         s->queued = push(&s->perm, s->queued, s->steers[i]);
     }
     s->steers = {};
     Queued next = {};
-    if (s->queued.len && !s->e->quitting) {
+    if (s->queued.len && !s->e->quitting && why!="cancel") {
         next = s->queued[0];
         s->queued.data++;
         s->queued.len--;
@@ -14822,9 +19020,14 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     if (changed && !next.text.data) {
         sendqueue(s, scratch);
     }
+    if (s->paused && s->intask && why=="done") {
+        setpause(s, scratch, 0);  // a subagent's ends with its task
+    }
     if (next.text.data) {
         // Its message goes out ahead of the queue without it, so that a
-        // frontend never shows it in neither
+        // frontend never shows it in neither. The user's own message, so
+        // it ends a pause, as a prompt does while idle.
+        setpause(s, scratch, 0);
         startturn(s, scratch, next.text, "queue", next.images, next.files, next.sessions);
         sendqueue(s, scratch);
     } else if (mhop) {
@@ -14835,7 +19038,15 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
     } else if (s->closed) {
         stopjobs(s, scratch, 0);  // started after the session closed
     } else if (resume) {
-        autoresume(s, scratch);
+        // For a terminal's command when no job's end is among them
+        Str via = "terminal";
+        for (iz i = 0; i < s->notices.len; i++) {
+            via = s->notices[i].kind!="terminal" ? Str("job") : via;
+        }
+        autoresume(s, scratch, via);
+    }
+    if (!busy(s) && why=="done") {
+        titlestart(s, scratch);
     }
     if (!busy(s)) {
         arm(s, T_PARK, parkafter(s->e));
@@ -14846,27 +19057,43 @@ static void endturn(Session *s, Arena scratch, Str why, Str err)
         s->e->wtdue = push(&s->e->perm, s->e->wtdue, clone(&s->e->perm, s->sid));
     }
     taskcheck(s, scratch, why, err);
+    if (!busy(s) && ((wtkid(s) && !s->intask) || wtkidof(s->e, s->sid))) {
+        wtend(s->e, s->sid);  // a subagent's branch may be merged now
+    }
 }
 
 static b32 busy(Session *s)
 {
-    return s->state!=S_IDLE || s->calls.len;
+    return (s->state!=S_IDLE && !s->aside) || s->calls.len;
 }
 
 static void cancelturn(Session *s, Arena scratch)
 {
+    asideend(s, scratch);
     if (!busy(s)) {
         return;
     }
     s->cancelled = 1;
-    if (s->queued.len) {
-        s->queued = {};
-        sendqueue(s, scratch);
+    if (!s->e->quitting) {
+        setpause(s, scratch, 0);  // Stop ends it; a quit keeps it
     }
+    // What waits in the queue stays there, shown with its Withdraw, and
+    // goes after the next turn the user starts (endturn) (#76)
     switch (s->state) {
     case S_TOOL:
         if (s->web) {
-            webcallend(s, scratch, "cancelled", "Stopped: the user cancelled the turn.");
+            webend(s->e, s->web, scratch, "cancelled",  // its usage, if any
+                   "Stopped: the user cancelled the turn.");
+            return;
+        } else if (s->skillcall) {
+            skillfetchfree(s->e, s->skillcall);
+            setstate(s, S_IDLE);
+            toolend(s, scratch, "cancelled", "Stopped: the user cancelled the turn.", 0, 0, {}, 0);
+            nexttool(s, scratch);
+            return;
+        } else if (s->mcpsrv && s->mcpopening) {
+            mcpend(s, scratch, "cancelled", "Stopped: the user cancelled the turn "
+                   "before the MCP server started, so it was not opened.");
             return;
         } else if (s->mcpsrv) {
             mcpcancel(s, scratch, "cancelled", "Stopped: the user cancelled the "
@@ -14897,6 +19124,7 @@ static void cancelturn(Session *s, Arena scratch)
     case S_HEAD:
     case S_STREAM:
     case S_ERRBODY:
+        attemptcost(s, scratch, s->part);  // billed so far (endturn logs)
         if (s->purpose==REQ_CHAT && s->part && committed(s->part)) {
             s->part->calls = {};
             Slice<Str> used = usedids(s, &scratch);
@@ -14909,6 +19137,115 @@ static void cancelturn(Session *s, Arena scratch)
         break;
     }
     endturn(s, scratch, "cancel", {});
+}
+
+
+// Pause and continue
+
+// The pause as the log keeps it, which a restart keeps (logopen).
+static void setpause(Session *s, Arena scratch, b32 on)
+{
+    if (s->paused == on) {
+        return;
+    }
+    s->paused = on;
+    Buf   b(&scratch, 128);
+    EvOut w = sbegin(s, &b, EV_PAUSE);
+    putintkey(&w.json, "on", on);
+    ssend(s, &w);
+}
+
+// Whether the turn's next request waits for the pause to end (S_PAUSED).
+// A compaction or title under way goes on: the step after it waits.
+static b32 pausehold(Session *s)
+{
+    if (!s->paused || s->purpose!=REQ_CHAT) {
+        return 0;
+    }
+    setstate(s, S_PAUSED);
+    return 1;
+}
+
+// Before a request whose conversation ends with the agent's own message,
+// cut short (a pause, Stop, a harness stopped): told to go on, as a
+// nudge, since a request cannot end with its own message (Anthropic
+// takes no prefill with reasoning). Uncounted: the user asked for it.
+static void contnote(Session *s, Arena scratch)
+{
+    iz n = s->history.len;
+    if (!n || s->history[n-1].role!=ROLE_ASSISTANT || s->asis) {
+        return;
+    }
+    Str   text = "Your previous response was cut off before it finished. "
+                 "Continue from where you left off without repeating "
+                 "completed content.";
+    Buf   b(&scratch, 256 + text.len);
+    EvOut w = sbegin(s, &b, EV_NUDGE);
+    putstrkey(&w.json, "kind", "resume");
+    putstrkey(&w.json, "text", text);
+    ssend(s, &w);
+    Msg m = {};
+    m.role = ROLE_USER;
+    m.text = text;
+    addmsg(s, m);
+}
+
+// The step waits for the pause to end (S_PAUSED), after it began
+// (prepare): what it holds of its endpoint let go, its timers off, and
+// counted again as it goes on (resumenow's prepare).
+static void holdstep(Session *s, Arena scratch)
+{
+    attemptcost(s, scratch, s->part);  // billed so far, if any
+    flushowed(s, scratch);
+    stopreq(s);
+    release(s, 0);
+    cool(s);
+    disarm(s, T_BACKOFF);
+    disarm(s, T_ADMIT);
+    disarm(s, T_RELAY);
+    s->part  = 0;
+    s->steps = s->steps>0 ? s->steps-1 : 0;  // the step is made again
+    if (s->intask && s->treqs>0) {
+        s->treqs--;  // and counted again against the task's budget
+    }
+    setstate(s, S_PAUSED);
+}
+
+// Pause the session's turn, and its subagents' here. A model request
+// under way finishes, and the calls it makes run; the turn then waits
+// before its next request (prepare), where a steer would be read, and a
+// response that ends the turn ends it (finalstep). A request not yet
+// under way (waiting for its turn at the endpoint, a retry, a relay, a
+// sign-in) waits at once, as does a retry of one that fails (request).
+// Tools, asks, the subagents' calls and a compaction go on.
+static void pausenow(Session *s, Arena scratch)
+{
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        if (c->parent==s && busy(c) && !c->paused) {
+            pausenow(c, scratch);
+        }
+    }
+    setpause(s, scratch, 1);
+    i32 st      = s->state;
+    b32 waiting = st==S_BACKOFF || st==S_QUEUED || st==S_RELAY || st==S_AUTH;
+    if (waiting && s->purpose==REQ_CHAT && !s->aside) {
+        holdstep(s, scratch);
+    }
+}
+
+// End the pause, its subagents' here too: a step waiting for it goes on.
+static void resumenow(Session *s, Arena scratch)
+{
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        if (c->parent==s && c->paused) {
+            resumenow(c, scratch);
+        }
+    }
+    setpause(s, scratch, 0);
+    if (s->state == S_PAUSED) {
+        contnote(s, scratch);
+        prepare(s, scratch);
+    }
 }
 
 
@@ -14952,6 +19289,13 @@ static b32 endpointconf(Engine *e, Arena *perm, Str which, Endpoint *ep)
     if (!endpointurl(which)) {
         name = which;
         url  = trim(cfgget(cfg, "endpoint", which, "url", 0));
+        if (trim(cfgget(cfg, "endpoint", which, "kind", 0)) == "builtin") {
+            // The window runs it, as a computer that relays it: any url
+            // is unused (config.cpp notes so)
+            url = relayurlof(perm, EP_BUILTIN, which);
+        }
+    } else if (relayurl(which).kind == EP_BUILTIN) {
+        name = relayurl(which).name;  // its section, which has no url
     } else {
         for (IniSection *s = inifirst(e->ini, "endpoint"); s; s = ininext(s)) {
             if (trim(iniget(e->ini, "endpoint", s->name, "url")) == url) {
@@ -14962,16 +19306,18 @@ static b32 endpointconf(Engine *e, Arena *perm, Str which, Endpoint *ep)
     RelayUrl ru = relayurl(url);
     if (ru.ok) {
         // Relayed: the kind is the URL's, and with no section (none was
-        // offered since a restart) the settings are the defaults
+        // offered since a restart) the settings are the defaults. The
+        // built-in model's are a local endpoint's.
+        b32 local = ru.kind == EP_BUILTIN;
         *ep = {};
         ep->name      = clone(perm, name);
         ep->url       = clone(perm, url);
         ep->relay     = clone(perm, ru.name);
-        ep->firstbyte = cfgms(cfg, "endpoint", name, "first_byte_timeout", 0)*MS;
-        ep->idle      = cfgms(cfg, "endpoint", name, "idle_timeout", 0)*MS;
-        ep->progress  = cfgms(cfg, "endpoint", name, "progress_timeout", 0)*MS;
+        ep->firstbyte = cfgms(cfg, "endpoint", name, "first_byte_timeout", local)*MS;
+        ep->idle      = cfgms(cfg, "endpoint", name, "idle_timeout", local)*MS;
+        ep->progress  = cfgms(cfg, "endpoint", name, "progress_timeout", local)*MS;
         ep->kind      = ru.kind;
-        ep->wire      = ru.kind==EP_COPILOT ? EP_OPENAI : ru.kind;  // until discovered
+        ep->wire      = ru.kind==EP_COPILOT || local ? EP_OPENAI : ru.kind;  // until discovered
         return 1;
     }
     Url u = parseurl(url);
@@ -15075,7 +19421,9 @@ static void modelconf(Engine *e, Arena *perm, Str which, Str bare, ModelConf *mc
         }
     }
     Int ctx = parseint(trim(cfgget(cfg, "model", model, "context", 0)));
-    mc->ctx = ctx.ok && ctx.val>0 ? ctx.val : 0;
+    mc->ctx    = ctx.ok && ctx.val>0 ? ctx.val : 0;
+    mc->cfgctx = mc->ctx;
+    priceparse(cfgget(cfg, "model", model, "price", 0), &mc->price);
     Int rb  = parseint(trim(cfgget(cfg, "model", model, "reasoning_budget", 0)));
     mc->thinkmax = rb.ok && rb.val>0 ? rb.val : 0;
     mc->edit     = editformat(cfgget(cfg, "model", model, "edit_format", 0));
@@ -15091,14 +19439,15 @@ static void modelconf(Engine *e, Arena *perm, Str which, Str bare, ModelConf *mc
                     th=="between_tools" ? THINK_BETWEEN :
                     th=="default"       ? THINK_DEFAULT : THINK_ADAPTIVE;
     mc->hidethink = td == "omitted";
+    Str it = trim(cfgget(cfg, "model", model, "inline_tools", 0));
+    mc->inlinetools = it=="yes" ? INLINE_YES : it=="no" ? INLINE_NO : INLINE_AUTO;
     mc->effort    = ef.len ? clone(perm, ef) : Str{};
+    mc->effas     = clone(perm, trim(cfgget(cfg, "model", model, "effort_as", 0)));
+    mc->effmap    = clone(perm, trim(cfgget(cfg, "model", model, "effort_map", 0)));
 
     // For OpenAI chat: effort where effort_as says, as effort_map says
     {
-        CfgEffort ce = cfgeffort(perm, mc->effort,
-                                 trim(cfgget(cfg, "model", model, "effort_as", 0)),
-                                 trim(cfgget(cfg, "model", model, "effort_map", 0)),
-                                 mc->kwargs);
+        CfgEffort ce = cfgeffort(perm, mc->effort, mc->effas, mc->effmap, mc->kwargs);
         mc->effkey  = ce.key;
         mc->effjson = ce.json;
         mc->chatkw  = ce.kwargs;
@@ -15110,18 +19459,115 @@ static void modelconf(Engine *e, Arena *perm, Str which, Str bare, ModelConf *mc
     Int ip = parseint(trim(cfgget(cfg, "model", model, "image_pixels", 0)));
     mc->coords    = co=="norm1000" ? COORDS_NORM1000 : COORDS_PIXELS;
     mc->novision  = !cfgbool(cfgget(cfg, "model", model, "vision", 0));
+    if (!cfgfind(cfg, "model", model, "vision").e &&
+            (relayurl(which).kind==EP_BUILTIN ||
+             trim(cfgget(cfg, "endpoint", which, "kind", 0))=="builtin")) {
+        mc->novision = 1;  // the built-in model takes text alone
+    }
     mc->nopdf     = !cfgbool(cfgget(cfg, "model", model, "pdf", 0));
     mc->imgedge   = ie.ok && ie.val>=16 && ie.val<=16384 ? ie.val : 0;
     mc->imgpixels = ip.ok && ip.val>=256 && ip.val<=(i64)1<<28 ? ip.val : 0;
 }
 
+// Effort picked by the user for a session (effort), in place of its
+// model's [model] effort: one of the levels its requests can carry at
+// its endpoint's wire, by name. Index 0 is none picked: the model's own.
+static Str const effortnames[] = {
+    "", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+};
+
+static i32 effortindex(Str name)
+{
+    for (i32 i = 1; i < countof(effortnames); i++) {
+        if (name == effortnames[i]) {
+            return i;
+        }
+    }
+    return name.len ? -1 : 0;
+}
+
+// Whether a space-separated list of levels holds one.
+static b32 effortin(Str levels, Str level)
+{
+    for (Cut c = {{}, levels, 1}; c.ok;) {
+        c = cut(c.tail, ' ');
+        if (c.head.len && c.head==level) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The levels a model's requests carry at a wire, in effortnames' order
+// and space-separated, or none with *off saying why. Anthropic's and the
+// Responses API's are their own; on OpenAI chat, effort_map's words if
+// it has any, else the common ones, which effort_as puts in place. None
+// where effort_as is none, or a template argument set by hand already
+// says it (cfgeffort adds nothing): there a pick would change nothing.
+static Str effortlevels(Arena *a, ModelConf *mc, i32 wire, Str *off)
+{
+    *off = {};
+    if (wire == EP_ANTHROPIC) {
+        return "low medium high xhigh max";
+    } else if (epresponses(wire)) {
+        return "none minimal low medium high xhigh";
+    }
+    if (mc->effas == "none") {
+        *off = "effort_as is none: no effort is sent";
+        return {};
+    }
+    CfgEffort ce = cfgeffort(a, "high", mc->effas, mc->effmap, mc->kwargs);
+    if (!ce.key.len && ce.kwargs.data==mc->kwargs.data) {
+        *off = "a template argument set by hand says it";
+        return {};
+    }
+    if (!mc->effmap.len) {
+        return "none low medium high";
+    }
+    Buf b(a, 64);
+    for (i32 i = 1; i < countof(effortnames); i++) {
+        for (Cut c = {{}, mc->effmap, 1}; c.ok;) {
+            c = cut(c.tail, ' ');
+            if (cut(trim(c.head), ':').head == effortnames[i]) {
+                if (b.len) putbyte(&b, ' ');
+                print(&b, effortnames[i]);
+                break;
+            }
+        }
+    }
+    return finish(&b);
+}
+
+// A model's settings with the session's pick of effort (index), if its
+// requests at the wire can carry that level: else as configured. In a,
+// as the request is.
+static void effortapply(Arena *a, ModelConf *mc, i32 wire, i32 effort)
+{
+    Str off = {};
+    if (effort<=0 || effort>=countof(effortnames) ||
+            !effortin(effortlevels(a, mc, wire, &off), effortnames[effort])) {
+        return;
+    }
+    mc->effort   = effortnames[effort];
+    CfgEffort ce = cfgeffort(a, mc->effort, mc->effas, mc->effmap, mc->kwargs);
+    mc->effkey   = ce.key;
+    mc->effjson  = ce.json;
+    mc->chatkw   = ce.kwargs;
+}
+
 static Session *newsession(Engine *e, Arena scratch, Str sid)
 {
+    // In a 32-bit build, 64 MiB for its history and 32 for a request:
+    // XP's 2 GiB of address space, in pieces between its DLLs, then
+    // holds 11 sessions in --headless, fewer in run (its spare)
     Os     *os  = e->os;
     b32     big = sizeof(void *) == 8;
     Region *r1  = os_reserve(os, (iz)1<<(big ? 32 : 26));
-    Region *r2  = os_reserve(os, (iz)1<<(big ? 30 : 26));
-    if (!r1 || !r2) {
+    Region *r2  = r1 ? os_reserve(os, (iz)1<<(big ? 30 : 25)) : 0;
+    if (!r2) {
+        if (r1) {
+            os_release(os, r1);
+        }
         return 0;
     }
     Arena    perm = newarena(r1);
@@ -15149,6 +19595,9 @@ static void dropsession(Engine *e, Session *s)
             break;
         }
     }
+    for (Session *t = e->sessions; t; t = t->next) {
+        t->parent = t->parent==s ? 0 : t->parent;  // none points into it
+    }
     logclose(&s->log);
     if (s->lock >= 0) {
         os_unlockfile(e->os, s->lock);
@@ -15158,6 +19607,7 @@ static void dropsession(Engine *e, Session *s)
         os_release(e->os, s->desk.region);
     }
     webstop(s);
+    skillfetchdrop(e, s);
     Region *r1 = s->perm.region;
     os_release(e->os, s->aregion);
     os_release(e->os, r1);  // holds s itself
@@ -15168,36 +19618,70 @@ static Str lockpath(Arena *a, Session *s)
     return join(a, s->dir, "lock");
 }
 
+// A root of a session's workspace (wsroots), and where it comes from:
+// "cwd", "session" (its own extra roots), "config" ([guard] roots),
+// "scratch", "memory" or "temp".
+struct WsRoot {
+    Str path;
+    i32 flags;  // ROOT_*
+    Str why;
+};
+
 // The session's workspace: its working directory, its own extra roots,
 // and those of the configuration ("[guard] roots = A; B"). Then hidden
 // roots, which the system prompt leaves out: its scratch directory,
 // named in a section of its own, the system's temporary directories
-// unless "[guard] temp = ask", and the user's grants.
-static Guard sessionguard(Session *s, Arena *perm)
+// unless "[guard] temp = ask". Its guard (sessionguard) and the
+// Permissions pane (grants) both list them from here.
+static Slice<WsRoot> wsroots(Session *s, Arena *a)
 {
-    Engine    *e     = s->e;
-    Slice<Str> roots = {};
-    Slice<Str> conf  = cfgpaths(e->cfg, perm, "guard", "", "roots", e->home);
+    Engine        *e = s->e;
+    Slice<WsRoot>  r = {};
+    r = push(a, r, WsRoot{s->cwd, 0, "cwd"});
     for (iz i = 0; i < s->roots.len; i++) {
-        roots = push(perm, roots, s->roots[i]);
+        r = push(a, r, WsRoot{s->roots[i], 0, "session"});
     }
+    Slice<Str> conf = cfgpaths(e->cfg, a, "guard", "", "roots", e->home);
     for (iz i = 0; i < conf.len; i++) {
-        roots = push(perm, roots, conf[i]);
+        r = push(a, r, WsRoot{conf[i], 0, "config"});
     }
-    Guard g = newguard(e->os, perm, s->cwd, e->home, roots, s->dir, s->te.windows);
     if (s->scratch.len) {
-        guardadd(e->os, perm, &g, s->scratch, ROOT_HIDDEN|ROOT_MISSING);
+        r = push(a, r, WsRoot{s->scratch, ROOT_HIDDEN|ROOT_MISSING, "scratch"});
     }
     if (s->memdir.len) {
         // Read freely: the memory tool alone writes there
-        guardadd(e->os, perm, &g, s->memdir, ROOT_HIDDEN|ROOT_MISSING|ROOT_READ);
+        r = push(a, r, WsRoot{s->memdir, ROOT_HIDDEN|ROOT_MISSING|ROOT_READ, "memory"});
     }
     if (!s->tempask && trim(cfgget(e->cfg, "guard", "", "temp", 0))!="ask") {
         for (iz i = 0; i < e->tempdirs.len; i++) {
-            guardadd(e->os, perm, &g, e->tempdirs[i], ROOT_HIDDEN);
+            r = push(a, r, WsRoot{e->tempdirs[i], ROOT_HIDDEN, "temp"});
+        }
+    }
+    return r;
+}
+
+// The session's guard: its workspace (wsroots), the user's grants, then
+// the holes: the user's denies, and other sessions' worktrees.
+static Guard sessionguard(Session *s, Arena *perm)
+{
+    Engine       *e  = s->e;
+    Slice<WsRoot> ws = wsroots(s, perm);
+    Slice<Str>    roots = {};
+    for (iz i = 0; i < ws.len; i++) {
+        if (ws[i].why=="session" || ws[i].why=="config") {
+            roots = push(perm, roots, ws[i].path);
+        }
+    }
+    Guard g = newguard(e->os, perm, s->cwd, e->home, roots, s->dir, s->te.windows);
+    for (iz i = 0; i < ws.len; i++) {
+        if (ws[i].flags & ROOT_HIDDEN) {
+            guardadd(e->os, perm, &g, ws[i].path, ws[i].flags);
         }
     }
     guardgrants(s, perm, &g);
+    for (iz i = 0; i < s->denies.len; i++) {
+        guarddeny(e->os, perm, &g, s->denies[i]);
+    }
     if (!s->nofolder) {
         // The worktrees of its repository, other sessions' (worktree.cpp)
         Str root = instrroot(e->os, perm, s->cwd, s->te.windows);
@@ -15206,23 +19690,211 @@ static Guard sessionguard(Session *s, Arena *perm)
     return g;
 }
 
+// Whether the agent may write a path, lexically or where it leads: in
+// a root of its guard not only for reads, or in its memory directory,
+// which the memory tool writes. A command's program there, or found on
+// a PATH entry there, could be the agent's own (cmdprogram).
+static b32 cmdwritable(Session *s, Arena scratch, Str path)
+{
+    Os *os   = s->e->os;
+    b32 win  = s->guard.win;
+    Str p    = normpath(&scratch, s->guard.cwd, path, win);
+    Str real = realpathof(os, &scratch, p, win);
+    if (guardwritable(&s->guard, p, real)) {
+        return 1;
+    } else if (!s->memdir.len) {
+        return 0;
+    }
+    Str mem  = normpath(&scratch, s->guard.cwd, s->memdir, win);
+    Str mreal = realpathof(os, &scratch, mem, win);
+    return within(mem, p, win) || (real.data && within(mem, real, win)) ||
+           (mreal.data && (within(mreal, p, win) ||
+                           (real.data && within(mreal, real, win))));
+}
+
+// An executable on a PATH, by its file name with each of exts appended
+// in turn (an empty one for the name alone), entry by entry, or null.
+// Strict, for a line cmd.exe runs, passes over an entry that is not a
+// full path or is a network one (which may stall for seconds), and
+// takes one in double quotes as Windows does. With skip, also an entry
+// that session's agent may write to (cmdwritable).
+static Str findpathext(Os *os, Arena *perm, Arena scratch, Str path, Str name,
+                       Slice<Str> exts, b32 win, b32 strict, Session *skip = 0)
+{
+    for (Str rest = path; rest.len;) {
+        Cut c = cut(rest, win ? ';' : ':');
+        Str d = strict ? trim(c.head) : c.head;
+        rest = c.tail;
+        if (strict && d.len>=2 && d[0]=='"' && d[d.len-1]=='"') {
+            d = takehead(cuthead(d, 1), d.len-2);
+        }
+        if (!d.len || (strict && (!pathroot(d, win) || netpath(d, win))) ||
+                (skip && cmdwritable(skip, scratch, d))) {
+            continue;
+        }
+        for (iz i = 0; i < exts.len; i++) {
+            Arena a = scratch;
+            Str   p = join(&a, d, concat(&a, name, exts[i]));
+            if (os_stat(os, a, p).type == STAT_FILE) {
+                return clone(perm, p);
+            }
+        }
+    }
+    return {};
+}
+
 // An executable on a PATH, by its file name, or null.
 static Str findpath(Os *os, Arena *perm, Arena scratch, Str path, Str name,
                     b32 win)
 {
-    for (Str rest = path; rest.len;) {
-        Cut c = cut(rest, win ? ';' : ':');
-        rest = c.tail;
-        if (!c.head.len) {
-            continue;
+    Str        none[] = {{}};
+    Slice<Str> exts   = {none, 1, 1};
+    return findpathext(os, perm, scratch, path, name, exts, win, 0);
+}
+
+// Where a program that a command names, prog, is: with a separator (or
+// on Windows a drive) where it says, else on path (findpathext). On
+// Windows a name with no extension takes each of pathext's in turn
+// (.COM;.EXE;.BAT;.CMD without one), never none, as cmd.exe chooses,
+// and the answer is a full path for cmdabs: a relative program, and a
+// relative or network PATH entry, are not looked at. A program on a
+// network path counts as found, untouched. Null if nowhere.
+static Str findprog(Os *os, Arena *perm, Arena scratch, Str path, Str prog,
+                    Str pathext, b32 win)
+{
+    if (!prog.len) {
+        return {};
+    }
+    Slice<Str> exts = {};
+    if (!win || find(basename(prog), ".")>=0) {
+        exts = push(&scratch, exts, Str{});
+    } else {
+        pathext = trim(pathext);
+        for (Str rest = pathext.len ? pathext : Str(".COM;.EXE;.BAT;.CMD"); rest.len;) {
+            Cut c = cut(rest, ';');
+            rest = c.tail;
+            if (trim(c.head).len) {
+                exts = push(&scratch, exts, trim(c.head));
+            }
         }
+    }
+    b32 sep = find(prog, "/")>=0 || (win && (find(prog, "\\")>=0 || find(prog, ":")>=0));
+    if (!sep) {
+        return findpathext(os, perm, scratch, path, prog, exts, win, win);
+    } else if (win && !pathroot(prog, 1)) {
+        return {};
+    } else if (netpath(prog, win)) {
+        return clone(perm, prog);
+    }
+    for (iz i = 0; i < exts.len; i++) {
         Arena a = scratch;
-        Str   p = join(&a, c.head, name);
+        Str   p = concat(&a, prog, exts[i]);
         if (os_stat(os, a, p).type == STAT_FILE) {
             return clone(perm, p);
         }
     }
     return {};
+}
+
+// Where a command's program is ([command] program, else its name), in
+// perm, absolute and lexical, or null with why in perm and *gone set
+// when it is not found at all. A path is absolute (or under ~) and must
+// be a file. A name is looked for on the PATH programs are found by
+// (enginepath), past its entries that are relative or that the agent
+// may write to. Either is refused where the agent may write to it, or
+// to where it leads: it could be the agent's own program. With no
+// session (Settings' status, putcommands), only where it is: what a
+// session's agent may write is that session's. On Windows it is a .exe
+// or a .com, by its name and by where it leads (cmdexe): a name with no
+// extension takes .exe, else .com; and not on a network path.
+static Str cmdresolve(Engine *e, Session *s, Arena *perm, Arena scratch, Str value,
+                      Str *why, b32 *gone = 0)
+{
+    b32     win = s ? s->te.windows : HOST_WINDOWS;
+    Str     v   = trim(value);
+    b32     sep = 0;
+    for (iz i = 0; i < v.len; i++) {
+        sep |= issep(v[i], win);
+    }
+    i32 exe = win ? cmdexe(v) : CMDEXE_OK;
+    if (exe==CMDEXE_BAD || (sep && exe==CMDEXE_NONE)) {
+        *why = concat(perm, v, " is not a .exe or .com, which a command on Windows must be");
+        return {};
+    }
+    Str p = {};
+    if (sep && win && netpath(expandhome(&scratch, v, e->home, win), 1)) {
+        *why = concat(perm, v, " is on a network path");
+        return {};
+    } else if (sep) {
+        Str x = expandhome(&scratch, v, e->home, win);
+        if (pathroot(x, win)) {
+            x = normpath(&scratch, {}, x, win);
+            p = os_stat(e->os, scratch, x).type==STAT_FILE ? clone(perm, x) : Str{};
+        }
+        if (!p.len) {
+            *why = concat(perm, v, " is not a file");
+        }
+    } else {
+        Str        none[] = {{}};
+        Str        bare[] = {".exe", ".com"};
+        Slice<Str> exts   = exe==CMDEXE_NONE ? Slice<Str>{bare, 2, 2} : Slice<Str>{none, 1, 1};
+        Str        path   = enginepath(e, &scratch, win);
+        p = findpathext(e->os, perm, scratch, path, v, exts, win, 1, s);
+        p = p.len && win ? normpath(perm, {}, p, win) : p;  // C:\x/y.exe is C:/x/y.exe
+        if (!p.len) {
+            *why = s ? concat(perm, v, " is not found on PATH (directories the "
+                                       "agent may write to are skipped)")
+                     : concat(perm, v, " is not found on PATH");
+        }
+    }
+    if (!p.len) {
+        if (gone) *gone = 1;
+        return {};
+    }
+    Str real = win ? os_realpath(e->os, &scratch, p) : Str{};
+    if (real.data && (netpath(real, 1) || devicepath(real, 1))) {
+        *why = concat(perm, p, " leads to a network path");
+        return {};
+    } else if (real.data && cmdexe(real)!=CMDEXE_OK) {
+        Buf b(perm, 128 + p.len + real.len);
+        print(&b, p);
+        print(&b, " leads to ");
+        print(&b, real);
+        print(&b, ", not a .exe or .com, which a command on Windows must be");
+        *why = finish(&b);
+        return {};
+    } else if (s && cmdwritable(s, scratch, p)) {
+        *why = concat(perm, p, " is in a directory the agent may write to");
+        return {};
+    }
+    return p;
+}
+
+static Str cmdprogram(Session *s, Arena *perm, Arena scratch, Str value, Str *why,
+                      b32 *gone)
+{
+    return cmdresolve(s->e, s, perm, scratch, value, why, gone);
+}
+
+// The PATH a command's program runs with: enginepath's, without its
+// entries that are relative or that the agent may write to, as its
+// program was found.
+static Str cmdpath(Session *s, Arena *a)
+{
+    b32 win  = s->te.windows;
+    Str path = enginepath(s->e, a, win);
+    Buf b(a, path.len + 1);
+    for (Str rest = path; rest.len;) {
+        Cut c = cut(rest, win ? ';' : ':');
+        rest  = c.tail;
+        Str d = trim(c.head);
+        if (!d.len || !pathroot(d, win) || netpath(d, win) || cmdwritable(s, *a, d)) {
+            continue;
+        }
+        print(&b, b.len ? Str(win ? ";" : ":") : Str(""));
+        print(&b, d);
+    }
+    return finish(&b);
 }
 
 // ripgrep, if [tools] use_rg allows it, on the PATH programs are found
@@ -15321,7 +19993,8 @@ static Shell findshell(Os *os, Arena *perm, Arena scratch, Str exedir,
 {
     pref = trim(pref);
     b32 named = pref.len && pref!="auto" && pref!="sh" &&
-                pref!="powershell" && pref!="cmd" && (win || pref!="bash");
+                pref!="powershell" && pref!="cmd" && (win || pref!="bash") &&
+                !builtinkw(pref);  // never auto's, nor a program by that name
     if (named && os_stat(os, scratch, pref).type==STAT_FILE) {
         return shellat(os, scratch, clone(perm, pref), shellkindof(pref, win), win);
     } else if (named && basename(pref)==pref) {
@@ -15422,11 +20095,72 @@ static Str shellkeywordof(Shell *sh, b32 win)
 }
 
 // Whether a name is a keyword of [tools] shell's: auto, sh, powershell
-// or cmd, and elsewhere than Windows bash and zsh. Empty is auto.
+// or cmd, builtin, and elsewhere than Windows bash and zsh. Empty is auto.
 static b32 shellkw(Str name, b32 win)
 {
     return !name.len || name=="auto" || name=="sh" || name=="powershell" ||
-           name=="cmd" || (!win && (name=="bash" || name=="zsh"));
+           name=="cmd" || builtinkw(name) || (!win && (name=="bash" || name=="zsh"));
+}
+
+// bash (builtin), this executable's own bash 5.3 (bashstate.cpp), if
+// this build has it, else a shell without a path. On Windows it finds
+// Unix tools for it along path (decisions.md, 2026-11-24): ls.exe beside
+// this executable, as w64devkit's, or on path, else Git for Windows'
+// usr/bin from its git.exe. The library's root is their directory when
+// that is an install's, MSYS2's, Cygwin's or busybox's, so that / and ~
+// mean what they do to its tools.
+static Shell builtinshell(Engine *e, Arena *perm, Arena scratch, Str path, b32 win)
+{
+    Shell sh = {};
+    if (!e->te.bash.exe.len) {
+        return sh;
+    }
+    sh.name    = BUILTIN_NAME;
+    sh.path    = e->te.exe;
+    sh.kind    = SHELL_BUILTIN;
+    sh.exports = e->te.bash.exports;
+    sh.win     = win;
+    if (!win) {
+        return sh;
+    }
+
+    Str tools = {};
+    Str ls    = join(&scratch, e->exedir, "ls.exe");
+    if (os_stat(e->os, scratch, ls).type == STAT_FILE) {
+        tools = e->exedir;
+    }
+    if (!tools.len) {
+        Arena t = carve(&scratch, 1<<16);
+        ls    = findpath(e->os, &scratch, t, path, "ls.exe", win);
+        tools = ls.len ? parentdir(ls) : Str{};
+    }
+    if (!tools.len) {
+        Arena t   = carve(&scratch, 1<<16);
+        Str   git = findpath(e->os, &scratch, t, path, "git.exe", win);
+        Str   up  = git.len ? parentdir(parentdir(git)) : Str{};
+        for (i32 i = 0; up.len && i<2 && !tools.len; i++, up = parentdir(up)) {
+            Str bin = join(&scratch, up, "usr/bin");
+            Str dll = join(&scratch, bin, "msys-2.0.dll");
+            tools = os_stat(e->os, scratch, dll).type==STAT_FILE ? bin : Str{};
+        }
+    }
+    if (!tools.len) {
+        return sh;
+    }
+    sh.tools = clone(perm, tools);
+    struct { Str file; i32 flavor; } marks[] = {
+        {"msys-2.0.dll", FLAVOR_MSYS},
+        {"cygwin1.dll",  FLAVOR_CYGWIN},
+        {"busybox.exe",  FLAVOR_BUSYBOX},
+    };
+    for (iz i = 0; i<countof(marks) && !sh.root.len; i++) {
+        Str mark = join(&scratch, tools, marks[i].file);
+        if (os_stat(e->os, scratch, mark).type == STAT_FILE) {
+            sh.root   = sh.tools;
+            sh.flavor = marks[i].flavor;
+        }
+    }
+    return sh;
 }
 
 // A shell by name: a [shell NAME] section of the user's own file, whose
@@ -15450,10 +20184,19 @@ static Shell shellnamed(Engine *e, Arena *perm, Arena scratch, Str name,
         Str post = cfgget(e->cfg, "shell", name, "path_append", 0);
         path = searchpath(&scratch, pre, path, post, e->home, win);
     }
+    if (cfgtilde(want) && e->home.len) {
+        want = concat(&scratch, e->home, cuthead(want, 1));  // ~/bin/fish
+    }
 
     Shell sh = {};
     b32   kw = shellkw(want, win);
-    if (kw) {
+    if (builtinkw(want)) {
+        sh = builtinshell(e, perm, scratch, path, win);
+        if (!sh.path.len) {
+            *err = "bash (builtin) is not in this build";
+            return {};
+        }
+    } else if (kw) {
         sh = findshell(e->os, perm, scratch, e->exedir, path, win, want);
         Str got = shellkeywordof(&sh, win);
         if (want!="auto" && got!=want) {
@@ -15533,7 +20276,12 @@ static Slice<Shell> listshells(Engine *e, Arena *perm, Arena scratch, Shell firs
         }
         Str   err = {};
         Shell sh  = shellnamed(e, perm, scratch, name, 0, win, &err);
-        if (sh.path.len) {
+        for (iz i = 0; sh.path.len && i<r.len; i++) {
+            dup |= r[i].name == sh.name;  // builtin, as bash (builtin)
+        }
+        if (dup) {
+            continue;
+        } else if (sh.path.len) {
             r = push(perm, r, sh);
         } else {
             print(&miss, miss.len ? Str("; ") : Str("[tools] shells: "));
@@ -15572,6 +20320,24 @@ static Shell shellrec(Engine *e, Arena *perm, Arena scratch, Json *j, Str key,
     Str   kind = jsonstr(jsonget(j, kindkey));
     Str   name = jsonstr(jsonget(j, namekey));
     Shell sh   = {};
+    if (path.len && kind=="builtin") {
+        // Found again, as its section's PATH has it now; without this
+        // build's library, a shell named as it was, for useshell to miss
+        Str rname = name.len ? name : BUILTIN_NAME;
+        Str err   = {};
+        b32 own   = cfgownsection(e->cfg, "shell", rname) &&
+                    builtinkw(trim(cfgget(e->cfg, "shell", rname, "program", 0)));
+        Str epath = own ? Str{} : enginepath(e, &scratch, HOST_WINDOWS);
+        sh = own ? shellnamed(e, perm, scratch, rname, 0, HOST_WINDOWS, &err)
+                 : builtinshell(e, perm, scratch, epath, HOST_WINDOWS);
+        if (!sh.path.len) {
+            sh.kind = SHELL_BUILTIN;
+            sh.path = clone(perm, path);
+            sh.win  = HOST_WINDOWS;
+        }
+        sh.name = clone(perm, rname);
+        return sh;
+    }
     for (i32 k = 0; path.len && k<countof(shellkinds); k++) {
         if (kind == shellkinds[k]) {
             sh = shellat(e->os, scratch, clone(perm, path), k, HOST_WINDOWS);
@@ -15591,7 +20357,10 @@ static Shell shellrec(Engine *e, Arena *perm, Arena scratch, Json *j, Str key,
 // found now, [tools] shell's, and the agent is told why (shellheed).
 static void useshell(Session *s, Arena scratch, Shell sh)
 {
-    if (sh.path.len && os_stat(s->e->os, scratch, sh.path).type==STAT_FILE) {
+    b32 found = sh.kind==SHELL_BUILTIN
+              ? s->te.bash.exe.len>0
+              : os_stat(s->e->os, scratch, sh.path).type==STAT_FILE;
+    if (sh.path.len && found) {
         s->te.shell  = sh;
         s->shellmiss = {};
     } else if (sh.path.len) {
@@ -15613,7 +20382,7 @@ static void prefixshell(Session *s, Arena scratch, Json *j)
     s->te.shells  = {};
     for (Json *k = jsonget(j, "shells")->child; k; k = k->next) {
         Shell x = shellrec(s->e, &s->perm, scratch, k, "path", "kind", "name");
-        if (x.path.len) {
+        if (x.path.len && (x.kind!=SHELL_BUILTIN || s->te.bash.exe.len)) {
             s->te.shells = push(&s->perm, s->te.shells, x);
         }
     }
@@ -15631,7 +20400,7 @@ static void jobconf(Session *s)
     max = max<1 ? 1 : max;
     s->te.jobmax     = max;
     s->te.jobtimeout = dft<1 ? 1 : dft>max ? max : dft;
-    s->te.resume     = parseint(trim(cfgget(cfg, "tools", "", "auto_resume", 0))).val > 0;
+    s->te.resume     = parseint(trim(cfgget(cfg, "tools", "", "auto_resume", 0))).val != 0;
 }
 
 // Discover the session's instruction files, unless its log told which
@@ -15678,6 +20447,120 @@ static void instrlogstart(Session *s, Arena scratch)
 
 static void taskroles(Engine *, Arena *, Arena, ToolEnv *);
 
+// The skills a session loads, as it starts, in perm: [skills] load,
+// then its role's skills read left to right, NAME adding one and -NAME
+// taking one away; blank-separated. A session that follows only its
+// project's instructions takes none of [skills] load, the user's.
+static Str skillsload(Config *c, Arena *perm, Arena scratch, Str role, b32 projonly)
+{
+    Slice<Str> got = projonly ? Slice<Str>{}
+                              : instrnames(&scratch, cfgget(c, "skills", "", "load", 0));
+    Slice<Str> adj = instrnames(&scratch, role);
+    for (iz i = 0; i < adj.len; i++) {
+        b32 off  = adj[i].len>1 && adj[i][0]=='-';
+        Str name = off ? cuthead(adj[i], 1) : adj[i];
+        iz  n    = 0;
+        for (iz j = 0; j < got.len; j++) {
+            if (!(got[j] == name)) {
+                got[n++] = got[j];
+            }
+        }
+        got.len = n;
+        if (!off) {
+            got = push(&scratch, got, name);
+        }
+    }
+    Buf b(&scratch, 256);
+    for (iz i = 0; i < got.len; i++) {
+        print(&b, i ? Str(" ") : Str(""));
+        print(&b, got[i]);
+    }
+    return clone(perm, finish(&b));
+}
+
+// The skills a session loads (skillsload), in the scratch: each one's
+// instructions in a skill block, as /NAME sends them, for the system
+// prompt, their names pushed on loaded. One that cannot be loaded is
+// left out, with why in loadwarn; the loaded ones' directories wait in
+// loaddirs, to be granted once the session is recorded (loadheed). A
+// relayed skill would need a fetch, so it is left out too. At most
+// LOAD_SKILLMAX bytes in all.
+#define LOAD_SKILLMAX (256<<10)
+static Str loadskillblocks(Session *s, Arena *a, Slice<Str> *loaded)
+{
+    s->loadwarn = {};
+    s->loaddirs = {};
+    Slice<Str> names = instrnames(a, s->loadskills);
+    if (!names.len) {
+        return {};
+    }
+    Skills sk = sessskills(s, a);
+    Buf    b(a, 1024);
+    Buf    w(a, 256);
+    for (iz i = 0; i < names.len; i++) {
+        Str  name = names[i];
+        b32  dup  = 0;
+        for (iz j = 0; j < i; j++) {
+            dup |= names[j] == name;
+        }
+        if (dup) {
+            continue;
+        }
+        Skill *k   = skillbyname(sk.list, name);
+        Str    why = {};
+        Str    body = {};
+        if (skilldeny(s->e)) {
+            why = "skills are off ([skills] enabled)";
+        } else if (!k) {
+            why = "no skill has that name";
+        } else if (k->peer) {
+            why = "it is a copy from another computer, which a role cannot load";
+        } else if (k->builtin) {
+            body = builtinbody(s->e, a);
+        } else {
+            SkillMeta m = skillload(s->e->os, a, k);
+            why  = m.err;
+            body = m.err.data ? Str{} : m.body;
+        }
+        Str block = why.data ? Str{} : skillprompt(a, k, body, {});
+        if (!why.data && b.len+block.len+2 > LOAD_SKILLMAX) {
+            why = "the skills loaded would be over 256 KiB together";
+        }
+        if (why.data) {
+            if (!w.len) {
+                print(&w, "Skills not loaded: ");
+            } else {
+                print(&w, "; ");
+            }
+            print(&w, utf8head(name, SKILL_NAME));
+            print(&w, ", as ");
+            print(&w, why);
+            continue;
+        }
+        print(&b, b.len ? Str("\n\n") : Str(""));
+        print(&b, block);
+        *loaded = push(a, *loaded, k->name);
+        if (k->dir.len && !k->builtin) {
+            s->loaddirs = push(&s->perm, s->loaddirs, clone(&s->perm, k->dir));
+        }
+    }
+    s->loadwarn = w.len ? clone(&s->perm, finish(&w)) : Str{};
+    return finish(&b);
+}
+
+// What became of the skills to load as the prefix was built, once the
+// session is recorded: those left out warned of, and the loaded ones'
+// directories granted for reads, as the skill tool grants them.
+static void loadheed(Session *s, Arena scratch)
+{
+    if (s->loadwarn.len) {
+        note(s, scratch, "warn", s->loadwarn);
+    }
+    for (iz i = 0; i < s->loaddirs.len; i++) {
+        skillgrant(s, scratch, s->loaddirs[i]);
+    }
+}
+
 // What every request of the session begins with, the system prompt and
 // the tools, built from the session and the configuration as they are
 // now, and the job limits the tools describe.
@@ -15693,6 +20576,7 @@ static void buildprefix(Session *s, Arena scratch)
     s->te.shells    = listshells(e, &s->perm, scratch, s->te.shell, s->te.windows,
                                  &s->shellwarn);
     s->te.shellenum = shellsenum(&s->perm, scratch, s->te.shells);
+    Str cmdjson     = cmdoffer(s, &scratch);  // and te.cmds, for the prompt
     s->te.coords    = s->mc.coords;
     s->te.vision    = !s->mc.novision;
     s->te.pdf       = pdfon(s);
@@ -15702,16 +20586,48 @@ static void buildprefix(Session *s, Arena scratch)
         s->te.hosts = farhostsdesc(e, &s->perm, scratch);
         s->te.ctr   = farctrok(e, scratch);
         s->te.ctrimages = s->te.ctr ? farctrimages(e, &s->perm, scratch) : Str{};
+        s->te.wt = !s->nofolder && wtoffer(e->os, scratch, s->cwd, HOST_WINDOWS);
     }
-    s->system = systemprompt(&s->perm, s->cwd, &s->te, s->nofolder);
+    // Links to files in replies, where a frontend shows them: a session
+    // opened attended, and its subagents (whose parent is not linked yet
+    // as a new one opens), but not an eval's (projinstr)
+    Session *p     = s->parent ? s->parent : s->psid.len ? findsession(e, s->psid) : 0;
+    b32      links = (s->attended || attending(p)) && !s->projinstr;
+    s->system = systemprompt(&s->perm, s->cwd, &s->te, s->nofolder, links);
     s->system = s->wt.name.len ? concat(&s->perm, s->system, wtpromptline(s, &scratch))
                                : s->system;
     s->tools  = tooljson(&s->perm, &s->te);
+    if (cmdjson.len) {
+        s->tools = mcpjointools(&s->perm, s->tools, cmdjson);
+    }
     if (s->rolepr.len) {
         s->system = concat(&s->perm, s->system, "\n\n# Your role: ");
         s->system = concat(&s->perm, s->system, s->role);
         s->system = concat(&s->perm, s->system, "\n\n");
         s->system = concat(&s->perm, s->system, s->rolepr);
+    }
+    Slice<Str> loaded = {};
+    Str        blocks = loadskillblocks(s, &scratch, &loaded);
+    if (blocks.len) {
+        s->system = concat(&s->perm, s->system,
+                           "\n\n# Loaded skills\n\nThese skills are already "
+                           "loaded. Follow them where they apply; there is no "
+                           "need to call the skill tool for them.\n\n");
+        s->system = concat(&s->perm, s->system, blocks);
+    }
+    if (s->ep.kind == EP_BUILTIN) {
+        // Measured on the starter evals, for a small model
+        s->system = concat(&s->perm, s->system,
+            "\n\n# Testing\n\n"
+            "You are not done until you have tested your work:\n"
+            "- After you write or change a program, run it with shell on a "
+            "small example, and compare its output with what the task asks "
+            "for, character by character.\n"
+            "- If the output is wrong, fix the code and run it again.\n"
+            "- Only reply when a test run shows the right output. Say what "
+            "you ran.\n"
+            "To change a file, read it first, then copy the text to replace "
+            "exactly from what read showed.");
     }
     if (s->depth) {
         s->system = concat(&s->perm, s->system,
@@ -15786,11 +20702,18 @@ static void buildprefix(Session *s, Arena scratch)
         skillsee(s, sk.list);
         s->skillsys = s->skillseen;
         Buf t(&a, 1024);
+        iz  cap = skilldesccap(s->skillseen);
         for (iz i = 0; i < s->skillseen.len; i++) {
             print(&t, "\n- ");
             print(&t, s->skillseen[i].name);
             print(&t, ": ");
-            print(&t, s->skillseen[i].desc);
+            print(&t, skillcut(&a, s->skillseen[i].desc, cap));
+            for (iz j = 0; j < loaded.len; j++) {
+                if (loaded[j] == s->skillseen[i].name) {
+                    print(&t, " (loaded above)");
+                    break;
+                }
+            }
         }
         if (t.len) {
             s->system = concat(&s->perm, s->system,
@@ -15815,13 +20738,222 @@ static void buildprefix(Session *s, Arena scratch)
         s->system = concat(&s->perm, s->system, mem);
     }
     s->memsys = s->memseen;
+    // No MCP tools yet, none joined, and no request has used it (mcpgate)
+    s->mcptools  = {};
+    s->tooladds  = {};
+    s->mcpfixed  = 0;
+    s->mcplazyon = {};
+}
+
+static void logprefix(Session *, Arena);
+
+// Compacting begins the conversation again, and its prefix with it:
+// built as a new session's would be now, from its instructions, memory,
+// skills, configuration and tools as they are, so that a long session
+// learns what it gained since it began. It keeps the shell commands run
+// in. Its MCP servers' tools join it again: those of servers ready now
+// at once, for the request that may follow at once (compacted), and the
+// rest as they become ready, before the next request that waits for
+// them (mcpgate), else later, as they join a session (no project's
+// server is asked about here, nor waited for). Recorded before the
+// summary, which takes the prefix as told (shellheard). Returns what it
+// did for the summary's card (PREFIX_*): nothing, or rebuilt, and what
+// came of it new.
+static i32 reprefix(Session *s, Arena scratch)
+{
+    if (s->readonly || s->wtdefer || !s->system.data) {
+        return 0;
+    }
+    Str          instr  = s->instr;
+    Str          memsys = s->memsys;
+    Str          tools  = s->tools;
+    Slice<Skill> skills = s->skillsys;
+    instrunstamp(s);
+    s->instr = {};
+    instrstart(s, scratch);
+    Slice<InstrStamp> stamps = {};  // nested files now in the prompt
+    for (iz i = 0; i < s->instrfiles.len; i++) {
+        InstrStamp *k   = &s->instrfiles[i];
+        b32         dup = 0;
+        for (iz j = 0; !k->prompt && j < s->instrfiles.len; j++) {
+            dup |= s->instrfiles[j].prompt && s->instrfiles[j].path==k->path;
+        }
+        if (!dup) {
+            stamps = push(&s->perm, stamps, *k);
+        }
+    }
+    s->instrfiles = stamps;
+    instrlogstart(s, scratch);
+
+    if (s->memdir.len) {
+        s->memseen = clone(&s->perm, memread(s, &scratch));
+    }
+
+    Str   oldwarn = s->cmdwarn;  // told already, as it began or compacted
+    Shell from = s->shellfrom;
+    s->shellfrom = s->te.shell.path.len ? s->te.shell : from;
+    buildprefix(s, scratch);
+    s->shellfrom = from;
+    s->shellmiss = {};
+    s->shelluser = 0;
+    if (s->memdir.len) {
+        logmem(s, scratch, "start");
+    }
+
+    mcpoffer(s, scratch);
+    Slice<McpTool> add = {};
+    for (iz i = 0; i < s->mcpsrvs.len; i++) {
+        mcpnewtools(s, &scratch, s->mcpsrvs[i], &add);
+    }
+    mcpbase(s, scratch, add);
+    logprefix(s, scratch);
+    loadheed(s, scratch);
+    {
+        // Only the lines new since: one went missing, say
+        Buf b(&scratch, s->cmdwarn.len);
+        for (Str rest = s->cmdwarn; rest.len;) {
+            Cut  c   = cut(rest, '\n');
+            b32  had = 0;
+            rest = c.tail;
+            for (Str old = oldwarn; old.len && !had;) {
+                Cut o = cut(old, '\n');
+                had = o.head == c.head;
+                old = o.tail;
+            }
+            if (!had) {
+                print(&b, b.len ? Str("\n") : Str(""));
+                print(&b, c.head);
+            }
+        }
+        if (b.len) {
+            note(s, scratch, "warn", finish(&b));
+        }
+    }
+
+    i32 r = PREFIX_REBUILT;
+    r |= !(instr == s->instr)   ? PREFIX_INSTR  : 0;
+    r |= !(memsys == s->memsys) ? PREFIX_MEMORY : 0;
+    r |= !(tools == s->tools)   ? PREFIX_TOOLS  : 0;
+    b32 same = skills.len == s->skillsys.len;
+    for (iz i = 0; same && i < skills.len; i++) {
+        Skill *k = skillbyname(s->skillsys, skills[i].name);
+        same = k && k->desc==skills[i].desc;
+    }
+    r |= same ? 0 : PREFIX_SKILLS;
+    return r;
+}
+
+// The MCP tools of a prefix, or of tools that joined it: by name, with
+// the server and its tool, whether it only reads, and whose server.
+static void putmcprows(JsonOut *w, Slice<McpTool> rows)
+{
+    if (!rows.len) {
+        return;
+    }
+    putkey(w, "mcp");
+    putarray(w);
+    for (iz i = 0; i < rows.len; i++) {
+        McpTool *t = &rows[i];
+        putobject(w);
+        putstrkey(w, "name", t->name);
+        putstrkey(w, "server", t->server);
+        putstrkey(w, "tool", t->tool);
+        if (t->ro) {
+            putintkey(w, "ro", 1);
+        }
+        if (t->origin.len) {
+            putstrkey(w, "origin", t->origin);
+        }
+        putend(w);
+    }
+    putend(w);
+}
+
+static void getmcprows(Arena *a, Session *s, Json *rows)
+{
+    for (Json *k = rows->child; k; k = k->next) {
+        McpTool t = {};
+        t.name   = clone(a, jsonstr(jsonget(k, "name")));
+        t.server = clone(a, jsonstr(jsonget(k, "server")));
+        t.tool   = clone(a, jsonstr(jsonget(k, "tool")));
+        t.ro     = jsonflag(jsonget(k, "ro"), 0);
+        t.origin = clone(a, jsonstr(jsonget(k, "origin")));
+        if (t.name.len && t.server.len && t.tool.len) {
+            s->mcptools = push(a, s->mcptools, t);
+        }
+    }
+}
+
+// The commands of a prefix, as cmdoffer found them: each call checks
+// them against the configuration again (cmdkept), the program too.
+static void putcmdrows(JsonOut *w, Slice<CmdTool> rows)
+{
+    if (!rows.len) {
+        return;
+    }
+    putkey(w, "commands");
+    putarray(w);
+    for (iz i = 0; i < rows.len; i++) {
+        CmdTool *t = &rows[i];
+        putobject(w);
+        putstrkey(w, "name", t->name);
+        putstrkey(w, "program", t->prog);
+        if (t->value.len) {
+            putstrkey(w, "value", t->value);
+        }
+        if (t->desc.len) {
+            putstrkey(w, "description", t->desc);
+        }
+        putkey(w, "forms");
+        putarray(w);
+        for (iz k = 0; k < t->forms.len; k++) {
+            putstr(w, t->forms[k]);
+        }
+        putend(w);
+        putintkey(w, "timeout", t->timeout);
+        if (t->writes) {
+            putintkey(w, "writes", 1);
+        }
+        if (t->readonly >= 0) {
+            putintkey(w, "readonly", t->readonly);
+        }
+        putend(w);
+    }
+    putend(w);
+}
+
+static void getcmdrows(Arena *a, Session *s, Json *rows)
+{
+    for (Json *k = rows->child; k; k = k->next) {
+        CmdTool t = {};
+        t.name    = clone(a, jsonstr(jsonget(k, "name")));
+        t.prog    = clone(a, jsonstr(jsonget(k, "program")));
+        t.value   = clone(a, jsonstr(jsonget(k, "value")));
+        t.desc    = clone(a, jsonstr(jsonget(k, "description")));
+        t.timeout = jsonint(jsonget(k, "timeout"), SHELL_DEFAULT);
+        t.timeout = t.timeout>0 ? t.timeout : SHELL_DEFAULT;
+        t.writes  = jsonflag(jsonget(k, "writes"), 0);
+        t.readonly = (i32)jsonint(jsonget(k, "readonly"), -1);
+        t.readonly = t.readonly<-1 || t.readonly>1 ? -1 : t.readonly;
+        for (Json *f = jsonget(k, "forms")->child; f; f = f->next) {
+            t.forms = push(a, t.forms, clone(a, jsonstr(f)));
+        }
+        // Only those the restored tools allow, an edited log's too
+        b32 allowed = cmdallowed(cmdsmall(s) ? Str("") : s->mcpfilter, t.name);
+        if (allowed && t.name.len && t.prog.len && t.forms.len && s->cmds.len<CMD_TOOLS) {
+            s->cmds = push(a, s->cmds, t);
+        }
+    }
 }
 
 // The prefix's durable record, so that the session opened again, or
 // revived from parking, sends it byte for byte whatever the configuration
-// says then: only a compaction may break the prompt cache.
+// says then: only a compaction may break the prompt cache. Tools that
+// join it later are apart from it (mcpjoin).
 static void logprefix(Session *s, Arena scratch)
 {
+    s->toolsbase = s->tools;
+    s->tooladds  = {};
     if (s->readonly) {
         return;
     }
@@ -15859,25 +20991,19 @@ static void logprefix(Session *s, Arena scratch)
     if (s->mcpfilter.data) {
         putstrkey(&w.json, "mcp_filter", s->mcpfilter);
     }
-    if (s->mcptools.len) {
-        putkey(&w.json, "mcp");
+    if (s->mcplazyon.len) {
+        putstrkey(&w.json, "mcp_lazy", s->mcplazyon);
+    }
+    if (s->mcpopen.len) {
+        putkey(&w.json, "mcp_open");
         putarray(&w.json);
-        for (iz i = 0; i < s->mcptools.len; i++) {
-            McpTool *t = &s->mcptools[i];
-            putobject(&w.json);
-            putstrkey(&w.json, "name", t->name);
-            putstrkey(&w.json, "server", t->server);
-            putstrkey(&w.json, "tool", t->tool);
-            if (t->ro) {
-                putintkey(&w.json, "ro", 1);
-            }
-            if (t->origin.len) {
-                putstrkey(&w.json, "origin", t->origin);
-            }
-            putend(&w.json);
+        for (iz i = 0; i < s->mcpopen.len; i++) {
+            putstr(&w.json, s->mcpopen[i]);
         }
         putend(&w.json);
     }
+    putmcprows(&w.json, s->mcptools);
+    putcmdrows(&w.json, s->cmds);
     ssend(s, &w);
 }
 
@@ -16043,11 +21169,12 @@ static void logsession(Session *s, Arena scratch)
             putstrkey(&w.json, "relay", s->rrelay);
         }
     }
-    // Plan mode's tools go without saying: never a role's. Memory's, by
+    // Plan mode's tools go without saying: a role's only by name. Memory's, by
     // the memory record; questions to the user, by questions. The web's
-    // are listed when offered, so that a session from before them
-    // replays without them.
-    u32 plain = TOOL_OFFMASK | TOOL_WEBMASK | (s->role.len ? (u32)TOOL_PLANMASK : 0);
+    // and the open tool are listed when offered, so that a session from
+    // before them replays without them.
+    u32 plain = TOOL_OFFMASK | TOOL_WEBMASK | TOOL_TERMMASK | TOOL_MCPMASK |
+                (s->role.len ? (u32)TOOL_PLANMASK : 0);
     u32 aside = TOOL_MEMMASK | TOOL_ASKMASK;
     if ((s->te.deny | aside) != (plain | aside)) {
         putkey(&w.json, "tools");
@@ -16064,6 +21191,9 @@ static void logsession(Session *s, Arena scratch)
     }
     if (s->rolepr.len) {
         putstrkey(&w.json, "prompt", s->rolepr);
+    }
+    if (s->loadskills.len) {
+        putstrkey(&w.json, "load_skills", s->loadskills);
     }
     if (s->te.edit != EDIT_REPLACE) {
         putstrkey(&w.json, "edit_format", editnames[s->te.edit]);
@@ -16113,13 +21243,17 @@ struct Role {
     Str name;
     Str desc;
     Str prompt;
+    Str skills;    // names of skills it always loads, blank-separated
     Str model;     // empty for the session's own, or the parent's
     Str endpoint;
     u32 deny;      // tools not offered
     Str mcp;       // the tools it names, null if none: MCP tools by name
+    Str edits;     // a tools list editing no list, which for a subagent
+                   // edits its parent's filter, as no list inherits it
     b32 ok;
 };
 
+// Their names are cfgisrole's too
 static struct {
     Str name;
     Str desc;
@@ -16129,11 +21263,11 @@ static struct {
     {
         "explore",
         "Finds and reads code to answer a question, and reports what it "
-        "found; it cannot change files or run commands",
+        "found; it cannot change files or use the shell",
         "Explore the code to answer the question you were given: find what "
         "is relevant with grep and glob, read it, and report what you "
         "found, with file paths and line numbers. You can only read: you "
-        "cannot change files or run commands.",
+        "cannot change files or use the shell.",
         "read grep glob skill",
     },
     {
@@ -16146,8 +21280,11 @@ static struct {
 
 // A role by name: a [role NAME] section's settings, over a built-in
 // role's for the keys the section leaves out. Not ok if there is no
-// such role. The strings may be the configuration's, until it reloads.
-static Role findrole(Engine *e, Str name)
+// such role. The strings may be the configuration's, until it reloads,
+// or a's: a tools list that edits what the role has without one
+// (roletools), the built-in role's, else a role's default tools with
+// every MCP tool and command, which no list means.
+static Role findrole(Engine *e, Arena *a, Str name)
 {
     Role r = {};
     i32  b = -1;
@@ -16160,19 +21297,19 @@ static Role findrole(Engine *e, Str name)
     Config *c     = e->cfg;
     Str     desc  = cfgown(c, "role", name, "description");
     Str     pr    = cfgown(c, "role", name, "prompt");
-    Str     tools = cfgown(c, "role", name, "tools");
-    if (!tools.data) {
-        tools = b>=0 && builtinroles[b].tools.data ? builtinroles[b].tools
-                                                   : cfgget(c, "role", name, "tools", 0);
-    }
+    Str     own   = cfgown(c, "role", name, "tools");
+    Str     base  = b>=0 && builtinroles[b].tools.data ? builtinroles[b].tools : Str{};
+    Str     tools = own.data ? roletools(a, base.data ? base : Str("* -desktop"), own) :
+                    base.data ? base : cfgget(c, "role", name, "tools", 0);
     r.name     = name;
     r.desc     = desc.data ? trim(desc) : b>=0 ? builtinroles[b].desc : Str{};
     r.prompt   = pr.data ? trim(pr) : b>=0 ? builtinroles[b].prompt : Str{};
+    r.skills   = trim(cfgget(c, "role", name, "skills", 0));
     r.model    = trim(cfgget(c, "role", name, "model", 0));
     r.endpoint = trim(cfgget(c, "role", name, "endpoint", 0));
     r.deny     = tooldeny(tools);
-    r.mcp      = cfgown(c, "role", name, "tools").data ? tools :
-                 b>=0 && builtinroles[b].tools.data ? builtinroles[b].tools : Str{};
+    r.mcp      = own.data || base.data ? tools : Str{};
+    r.edits    = own.data && !base.data && tools.data!=own.data ? own : Str{};
     r.ok       = 1;
     return r;
 }
@@ -16212,25 +21349,39 @@ static Slice<Str> rolenames(Engine *e, Arena *a)
 }
 
 // The roles, for config.get's reply, which the GUI offers for a new
-// session: roles [{name, description, tools: [...]}], the tools a
-// session in it would have (but the desktop's offer and the skills').
-// Its names go in the output's own arena, not a copy of it, which the
-// output would grow over.
+// session: roles [{name, description, tools: [...], commands: [...]}],
+// the tools a session in it would have (but the desktop's offer and the
+// skills'), and the user's own commands it may have. Its names go in
+// the output's own arena, not a copy of it, which the output would grow
+// over.
 static void putroles(Engine *e, JsonOut *w)
 {
-    Slice<Str> names = rolenames(e, w->b->a);
+    Slice<Str>  names = rolenames(e, w->b->a);
+    Slice<Str>  cmds  = cfgcommands(w->b->a, e->cfg->user);
+    Slice<Role> roles = {};
+    for (iz i = 0; i < names.len; i++) {
+        roles = push(w->b->a, roles, findrole(e, w->b->a, names[i]));
+    }
     putkey(w, "roles");
     putarray(w);
-    for (iz i = 0; i < names.len; i++) {
-        Role r = findrole(e, names[i]);
+    for (iz i = 0; i < roles.len; i++) {
+        Role r = roles[i];
         putobject(w);
         putstrkey(w, "name", r.name);
         putstrkey(w, "description", r.desc);
         putkey(w, "tools");
         putarray(w);
         for (i32 t = 0; t < TOOL_COUNT; t++) {
-            if (!(r.deny>>t & 1) && !((u32)(TOOL_PLANMASK|TOOL_ASKMASK)>>t & 1)) {
+            if (!(r.deny>>t & 1)) {
                 putstr(w, toolnames[t]);
+            }
+        }
+        putend(w);
+        putkey(w, "commands");
+        putarray(w);
+        for (iz k = 0; k < cmds.len; k++) {
+            if (cmdallowed(r.mcp, cmds[k])) {
+                putstr(w, cmds[k]);
             }
         }
         putend(w);
@@ -16244,24 +21395,36 @@ static void putroles(Engine *e, JsonOut *w)
 static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 {
     Slice<Str> names = rolenames(e, &scratch);
+    Slice<Str> cmds  = cfgcommands(&scratch, e->cfg->user);
 
     Buf text(&scratch, 1024);
     for (iz i = 0; i < names.len; i++) {
-        Role r = findrole(e, names[i]);
+        Role r = findrole(e, &scratch, names[i]);
         print(&text, "\n- ");
         print(&text, r.name);
         print(&text, ": ");
         print(&text, r.desc.len ? utf8head(r.desc, 300) : Str("(no description)"));
-        if (!(r.deny & ~(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))) {
+        b32 every = 1;  // of the user's own commands too
+        for (iz k = 0; k < cmds.len; k++) {
+            every &= cmdallowed(r.mcp, cmds[k]);
+        }
+        if (every && !(r.deny & ~(TOOL_OFFMASK|TOOL_PLANMASK|TOOL_ASKMASK))) {
             print(&text, " (every tool)");
             continue;
         }
         print(&text, " (tools:");
         b32 any = 0;
         for (i32 t = 0; t < TOOL_COUNT; t++) {
-            if (!(r.deny>>t & 1)) {
+            if (!(r.deny>>t & 1) && !((u32)(TOOL_PLANMASK|TOOL_ASKMASK)>>t & 1)) {
                 print(&text, any ? Str(", ") : Str(" "));
                 print(&text, toolnames[t]);
+                any = 1;
+            }
+        }
+        for (iz k = 0; k < cmds.len; k++) {
+            if (cmdallowed(r.mcp, cmds[k])) {
+                print(&text, any ? Str(", ") : Str(" "));
+                print(&text, cmds[k]);
                 any = 1;
             }
         }
@@ -16325,15 +21488,17 @@ static Str submodel(Engine *e, Arena *perm, Arena scratch, Str model, Str which,
         }
         rest = c.tail;
     }
+    // Each part cut short: the model is the agent's to write, and the
+    // message goes in a 64 KiB carve
     Buf b(perm, 512);
     print(&b, "No subagent was started: no model \"");
-    print(&b, model);
+    print(&b, utf8head(model, 200));
     print(&b, "\" is configured or listed at ");
-    print(&b, url);
+    print(&b, utf8head(url, 1000));
     print(&b, ". Give one of these, or none for the default: ");
     for (iz i = 0; i<names.len && i<40; i++) {
         print(&b, i ? Str(", ") : Str(""));
-        print(&b, names[i]);
+        print(&b, utf8head(names[i], 200));
     }
     print(&b, names.len>40 ? Str(", ...") : Str(""));
     print(&b, names.len ? Str(".") : Str("(none)."));
@@ -16341,13 +21506,16 @@ static Str submodel(Engine *e, Arena *perm, Arena scratch, Str model, Str which,
 }
 
 // The session for task call k, its turn not begun. Null if it cannot be
-// made, with why in *err, in the parent's arena.
-static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err)
+// made, with why in *err, in the parent's arena. In a worktree of its
+// own (task {worktree}), it is named apart from those that sessions
+// record, recs (wtrecords).
+static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
+                         Slice<WtName> *recs)
 {
     Engine *e    = p->e;
     Block  *c    = &p->calls[k];
     Str     name = args->role.len ? args->role : Str("general");
-    Role    r    = findrole(e, name);
+    Role    r    = findrole(e, &scratch, name);
     if (!r.ok) {
         Buf b(&p->perm, 256);
         print(&b, "No role is named \"");
@@ -16389,15 +21557,42 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err)
         *err = "No subagent was started: the harness is out of memory.";
         return 0;
     }
-    s->cwd = clone(&s->perm, p->cwd);
-    for (iz i = 0; i < p->roots.len; i++) {
-        s->roots = push(&s->perm, s->roots, clone(&s->perm, p->roots[i]));
+    s->cwd   = clone(&s->perm, p->cwd);
+    s->psid  = clone(&s->perm, p->sid);  // a subagent's, for wtfor
+    Str from = {};  // the parent's checkout, in a worktree of its own
+    if (args->worktree) {
+        Str desc = args->desc.len ? args->desc : args->prompt;
+        Str why  = wttask(e, &s->perm, scratch, p->cwd, desc, recs, &s->wt, &s->cwd);
+        if (why.len) {
+            *err = concat(&p->perm, "No subagent was started: ", why);
+            dropsession(e, s);  // and its arena, with why in it
+            return 0;
+        }
+        from = s->wt.src;
+        s->wt.src = {};  // only a side chat's original has one
     }
-    // The parent's scratch directory, and its grants (logged below)
+    // The parent's extra roots, scratch directory, grants and denies
+    // (logged below), what is in its checkout as in the worktree, if
+    // any, the denies there too: it hears of the pane's grants at its
+    // first request (grantheed)
+    for (iz i = 0; i < p->roots.len; i++) {
+        Str root = clone(&s->perm, wtfor(s, &scratch, from, p->roots[i]));
+        s->roots = push(&s->perm, s->roots, root);
+    }
     s->scratch = p->scratch.len ? clone(&s->perm, p->scratch) : Str{};
     for (iz i = 0; i < p->grants.len; i++) {
         Grant g = grantclone(&s->perm, p->grants[i]);
+        g.path  = wtfor(s, &s->perm, from, g.path);
         s->grants = push(&s->perm, s->grants, g);
+        grantknown(s, g);
+    }
+    for (iz i = 0; i < p->denies.len; i++) {
+        Str deny = clone(&s->perm, p->denies[i]);
+        Str in   = wtfor(s, &s->perm, from, deny);
+        s->denies = push(&s->perm, s->denies, in);
+        if (in.data != deny.data) {
+            s->denies = push(&s->perm, s->denies, deny);
+        }
     }
     s->model = clone(&s->perm, model);
     endpointconf(e, &s->perm, which, &s->ep);
@@ -16408,14 +21603,26 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err)
     s->depth   = p->depth + 1;
     s->te.deny = r.deny | (s->depth>=TASK_DEPTH ? (u32)1<<TOOL_TASK : 0) |
                  deskdeny(e, scratch, 1) | skilldeny(e) | webdeny(e) |
+                 (p->te.deny & TOOL_TERMMASK) | termdeny(e, 1) |
                  TOOL_PLANMASK | TOOL_ASKMASK;
-    s->mcpfilter = r.mcp.data ? clone(&s->perm, r.mcp) :
+    Str filter   = r.edits.data && p->mcpfilter.data
+                   ? roletools(&scratch, p->mcpfilter, r.edits)  // as below, edited
+                   : r.mcp;
+    s->mcpfilter = filter.data ? clone(&s->perm, filter) :
                    p->mcpfilter.data ? clone(&s->perm, p->mcpfilter) : Str{};
-    s->psid    = clone(&s->perm, p->sid);
+    s->te.deny  |= lazydeny(e, s->mcpfilter);
+    for (iz i = 0; i < p->mcpopen.len; i++) {
+        // Those its parent opened, as far as its own filter allows
+        if (mcpanyallowed(s->mcpfilter, p->mcpopen[i])) {
+            s->mcpopen = push(&s->perm, s->mcpopen, clone(&s->perm, p->mcpopen[i]));
+        }
+    }
     s->pcall   = clone(&s->perm, c->id);
     s->intask  = 1;
+    s->tbegan  = os_time(e->os);
     // As new asked of the parent, as an eval's
     s->projinstr  = p->projinstr;
+    s->loadskills = skillsload(e->cfg, &s->perm, scratch, r.skills, s->projinstr);
     s->nofallback = p->nofallback;
     s->tempask    = p->tempask;
     s->nofolder   = p->nofolder;  // in the parent's folder
@@ -16423,6 +21630,8 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err)
     s->shellfrom.name = clone(&s->perm, p->te.shell.name);
     s->shellfrom.path = clone(&s->perm, p->te.shell.path);
     s->shellfrom.desc = clone(&s->perm, p->te.shell.desc);
+    s->shellfrom.distro  = clone(&s->perm, p->te.shell.distro);
+    s->shellfrom.prelude = clone(&s->perm, p->te.shell.prelude);
     Str why = opensession(s, scratch);
     if (why.data) {
         dropsession(e, s);
@@ -16431,14 +21640,31 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err)
     }
     sessionready(s, scratch);
     logsession(s, scratch);
+    // The parent's effort, where it is the parent's model
+    s->effort = s->model==p->model && s->ep.url==p->ep.url ? p->effort : 0;
+    effortsync(s, scratch, 0);
     instrlogstart(s, scratch);
     memlogstart(s, scratch);
-    logprefix(s, scratch);
+    if (!s->wtdefer) {
+        logprefix(s, scratch);  // else once its worktree is there (wtready)
+    }
     if (s->shellwarn.len) {
         note(s, scratch, "warn", s->shellwarn);
     }
+    if (!s->wtdefer) {
+        loadheed(s, scratch);
+    }
     for (iz i = 0; i < s->grants.len; i++) {
         loggrant(s, scratch, s->grants[i], "parent", {}, {});
+    }
+    for (iz i = 0; i < s->denies.len; i++) {
+        logdeny(s, scratch, s->denies[i], "parent", {});
+    }
+    if (s->wt.name.len) {
+        wtkidput(s, p);
+    }
+    if (s->wtdefer) {
+        wtgate(s, scratch, 0);  // made now: its first turn waits for it
     }
     if (planning(p)) {
         setmode(s, scratch, MODE_PLAN, "parent");  // read-only for its task
@@ -16461,13 +21687,25 @@ static void starttasks(Session *s, Arena scratch)
 
     cool(s);  // the next step waits for every report
     s->tasks = {};
+
+    // The worktree names that sessions record, read once for the batch
+    Slice<WtName> recs = {};
+    for (iz k = s->callidx; k < end; k++) {
+        Arena a    = scratch;
+        Args  args = taskargs(s, &a, s->calls[k].args);
+        if (args.worktree && s->te.wt) {
+            recs = wtrecords(e, &scratch);
+            break;
+        }
+    }
+
     for (iz k = s->callidx; k < end; k++) {
         Arena a = scratch;
         toolstartat(s, a, k);
         TaskRun t = {};
         t.call  = k;
         t.start = os_ticks(e->os);
-        Args     args = parseargs(&a, TOOL_TASK, s->calls[k].args, s->te.edit);
+        Args     args = taskargs(s, &a, s->calls[k].args);
         Session *c    = 0;
         b32      far  = 0;
         TaskAsk *asked = 0;
@@ -16476,15 +21714,28 @@ static void starttasks(Session *s, Arena scratch)
         }
         if (args.issues.len) {
             t.text = argserror(&s->perm, "task", s->calls[k].args, &args);
+            if (args.cwdhere && s->te.wt) {
+                // A worktree made by hand, most likely: say what does it
+                t.text = concat(&s->perm, t.text, "\nFor a subagent in a git "
+                                "worktree of its own, drop cwd and give worktree "
+                                "true: a new worktree and branch are made for it, "
+                                "so any you made yourself are not needed.");
+            }
         } else if (asked && !asked->allow) {
             t.text = asked->text;
         } else if (k-s->callidx >= TASK_BATCH) {
             t.text = "Not started: one response may start at most 16 "
                      "subagents. Start the rest once these have reported.";
+        } else if (args.worktree && !s->te.wt) {
+            t.text = "Not started: worktree is offered only in a git "
+                     "repository's folder.";
+        } else if (args.worktree && planning(s)) {
+            t.text = "Not started: a subagent of plan mode only reads, so it "
+                     "needs no worktree.";
         } else if (args.host.len || args.image.len) {
             far = farstart(s, a, k, &args, &t);  // on another host, or in a container
         } else {
-            c = newchild(s, a, k, &args, &t.text);
+            c = newchild(s, a, k, &args, &t.text, &recs);
         }
         if (c) {
             t.child = clone(&s->perm, c->sid);
@@ -16516,6 +21767,33 @@ static b32 taskneedsask(Session *s, Arena scratch, Args *args)
     return !ok;
 }
 
+// A task call's arguments. A cwd without host or image that names the
+// session's own folder asks for what a subagent here gets anyway, so it
+// is forgiven, not refused.
+static Args taskargs(Session *s, Arena *a, Str raw)
+{
+    Args r = parseargs(a, TOOL_TASK, raw, s->te.edit);
+    if (!r.cwdhere) {
+        return r;
+    }
+    b32 win  = HOST_WINDOWS;
+    Str to   = normpath(a, s->cwd, r.cwd, win);
+    Str here = normpath(a, s->cwd, ".", win);
+    if (win ? !equalfold(to, here) : to!=here) {
+        return r;
+    }
+    Slice<Str> rest = {};
+    for (iz i = 0; i < r.issues.len; i++) {
+        if (!startswith(r.issues[i], "cwd: ")) {
+            rest = push(a, rest, r.issues[i]);
+        }
+    }
+    r.issues  = rest;
+    r.cwd     = {};
+    r.cwdhere = 0;
+    return r;
+}
+
 // Before the task calls from the current one on start: ask the user
 // about the first whose container needs it and has no answer yet.
 // Returns whether every one is answered, so that they may start.
@@ -16525,7 +21803,7 @@ static b32 taskasks(Session *s, Arena scratch)
     for (iz k = s->callidx; k<s->calls.len && s->calls[k].name=="task"; k++) {
         Arena  a    = scratch;
         Block *c    = &s->calls[k];
-        Args   args = parseargs(&a, TOOL_TASK, c->args, s->te.edit);
+        Args   args = taskargs(s, &a, c->args);
         b32    seen = 0;
         for (iz i = 0; i < s->taskasks.len; i++) {
             seen |= s->taskasks[i].call == c->id;
@@ -16651,6 +21929,72 @@ static Str lastreport(Session *s, Arena *a)
     return {};
 }
 
+// Tokens as "118k", or under 10k "8.5k", or under 1000 as they are.
+static void printktokens(Buf *b, i64 n)
+{
+    if (n < 1000) {
+        print(b, n);
+    } else if (n < 10000) {
+        print(b, n/1000);
+        putbyte(b, '.');
+        print(b, n/100%10);
+        putbyte(b, 'k');
+    } else {
+        print(b, (n + 500)/1000);
+        putbyte(b, 'k');
+    }
+}
+
+// What a subagent's task took, for a parent that sizes the next slice
+// of work by it (issue #40): its context at its peak against its window,
+// its compactions, and its requests. A sentence; its time is the
+// parent's to say (spentline).
+static Str taskspent(Arena *a, Session *c)
+{
+    Buf  bb(a, 256);
+    Buf *b   = &bb;
+    i64  ctx = c->mc.ctx ? c->mc.ctx : c->ctxhint;
+    print(b, "Its context peaked at ");
+    printktokens(b, c->tpeak);
+    if (ctx > 0) {
+        print(b, " of ");
+        printktokens(b, ctx);
+        print(b, " tokens (");
+        print(b, c->tpeak*100/ctx);
+        print(b, "%)");
+    } else {
+        print(b, " tokens, its window unknown");
+    }
+    if (c->tsumms) {
+        print(b, c->tsumms==1 ? Str(", compacted once") :
+                 c->tsumms==2 ? Str(", compacted twice") : Str(", compacted "));
+        if (c->tsumms > 2) {
+            print(b, c->tsumms);
+            print(b, " times");
+        }
+    }
+    print(b, ", over ");
+    print(b, c->treqs);
+    print(b, c->treqs==1 ? Str(" request.") : Str(" requests."));
+    return finish(b);
+}
+
+// The line after a subagent's report: how long it worked (ms, 0 if not
+// known) and what it spent (taskspent, empty from an older engine).
+static Str spentline(Arena *a, i64 ms, Str spent)
+{
+    Buf b(a, 128 + spent.len);
+    putbyte(&b, '[');
+    if (ms > 0) {
+        print(&b, "The subagent worked for ");
+        printelapsed(&b, ms);
+        print(&b, spent.len ? Str(". ") : Str("."));
+    }
+    print(&b, spent);
+    putbyte(&b, ']');
+    return finish(&b);
+}
+
 // A subagent's report as its parent reads it, and the status of the
 // call it ends. why and err are as its last turn ended.
 static Str reporttext(Session *c, Arena *a, Str why, Str err, Str *status)
@@ -16664,7 +22008,7 @@ static Str reporttext(Session *c, Arena *a, Str why, Str err, Str *status)
     } else if (why == "cancel") {
         *status = "cancelled";
         print(&b, "The subagent was cancelled before it finished.");
-    } else if (why == "interrupted") {
+    } else if (why=="interrupted" || why=="paused") {
         *status = "error";
         print(&b, "The subagent's harness stopped while it worked, so it "
                   "did not finish.");
@@ -16697,10 +22041,14 @@ static void logtaskreport(Session *c, Arena scratch, Str why, Str err)
         text = concat(&scratch, utf8head(text, FARREPORT_MAX),
                       "\n\n[The report was cut here at 512 KiB.]");
     }
-    Buf   b(&scratch, 256 + text.len + text.len/8);
+    Str   spent = taskspent(&scratch, c);
+    Buf   b(&scratch, 256 + spent.len + text.len + text.len/8);
     EvOut w = sbegin(c, &b, EV_TASKREPORT);
     putstrkey(&w.json, "status", status);
     putstrkey(&w.json, "text", text);
+    putstrkey(&w.json, "spent", spent);
+    Spend sp = spendall(c);
+    putspend(&w.json, &sp);
     ssend(c, &w);
 }
 
@@ -16733,15 +22081,20 @@ static Str reportcut(Session *p, Arena *a, Str call, Str text, Str *spill, i64 *
     return finish(&in);
 }
 
-static void bgreport(Session *, Arena, Str why, Str err);
+static void bgreport(Session *, Arena, Str why, Str err, Str wtline);
 
 // A subagent is done with its task: its report goes to the parent's
 // call, which ends once the calls before it have (taskflush), or as a
 // notice if the user moved it to the background. why and err are as
-// its last turn ended.
-static void taskreport(Session *c, Arena scratch, Str why, Str err)
+// its last turn ended. A subagent in a worktree of its own has a line
+// on what it left there: wtline, from git's check, else what the refs
+// say (wtfallback).
+static void taskreport(Session *c, Arena scratch, Str why, Str err, Str wtline = {})
 {
-    c->intask = 0;
+    c->intask  = 0;
+    c->wtcheck = 0;  // its answer, should it come, is dropped
+    blforget(c, scratch);  // done, unless messaged again (not as it quits)
+    wtline = wtline.len || !wtkid(c) ? wtline : wtfallback(c, &scratch);
     if (c->rparent.len) {
         // Not as the engine quits: opened again, it reports interrupted
         if (!c->e->quitting && !c->readonly) {
@@ -16749,7 +22102,7 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err)
         }
         return;
     } else if (c->bgtask) {
-        bgreport(c, scratch, why, err);
+        bgreport(c, scratch, why, err, wtline);
         return;
     }
     Session *p = c->parent;
@@ -16764,7 +22117,10 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err)
     Str text = reporttext(c, &scratch, why, err, &t->status);
     text = reportcut(p, &scratch, p->calls[t->call].id, text, &t->spill, &t->bytes);
     t->text = clone(&p->perm, text);
-    t->urls = webvouch(c, &p->perm, text);  // for the parent's webseen
+    t->spent = clone(&p->perm, taskspent(&scratch, c));
+    t->spend = spendall(c);
+    t->wtline = wtline.len ? clone(&p->perm, wtline) : Str{};
+    t->urls = webvouch(c, &p->perm, scratch, text);  // for the parent's webseen
     t->took = os_ticks(p->e->os) - t->start;
     t->done = 1;
     arm(p, T_TASK, 0);
@@ -16773,16 +22129,20 @@ static void taskreport(Session *c, Arena scratch, Str why, Str err)
 
 // A subagent's turn ended: its task did too, unless it ended well with
 // background jobs running, whose ends will start the next turn. Once it
-// reports, any jobs it left are stopped.
+// reports, any jobs it left are stopped. One in a worktree of its own
+// that ended well reports once git has checked what it left there
+// (wtchecked), should the check start.
 static void taskcheck(Session *s, Arena scratch, Str why, Str err)
 {
-    if (!s->intask || busy(s)) {
+    if (!s->intask || busy(s) || s->wtcheck) {
         return;
     } else if (why=="done" && jobsrunning(s) && canresume(s)) {
         return;
     }
     stopjobs(s, scratch, s->e->quitting);
-    taskreport(s, scratch, why, err);
+    if (why!="done" || !wtcheckask(s, scratch)) {
+        taskreport(s, scratch, why, err);
+    }
 }
 
 // End the task calls whose subagents have reported, in order, and once
@@ -16800,16 +22160,16 @@ static void taskflush(Session *s, Arena scratch)
         Arena    a = scratch;
         TaskRun *t = &s->tasks[i];
         Str      text = t->text;
-        if (t->took) {
-            Buf b(&a, text.len + 64);
-            print(&b, text);
-            print(&b, "\n\n[The subagent worked for ");
-            printelapsed(&b, t->took/MS);
-            print(&b, ".]");
-            text = finish(&b);
+        if (t->wtline.len) {
+            text = concat(&a, concat(&a, text, "\n\n"), t->wtline);
+        }
+        if (t->took || t->spent.len) {
+            text = concat(&a, concat(&a, text, "\n\n"),
+                          spentline(&a, t->took/MS, t->spent));
         }
         s->callstart = t->start;
         s->callurls  = t->urls;
+        s->callspend = t->spend;
         toolend(s, a, t->status, text, 0, 0, t->spill, t->bytes, 0, t->child,
                 t->host);
     }
@@ -16848,9 +22208,10 @@ static void taskcancel(Session *s, Arena scratch)
         Arena a = scratch;
         cancelturn(c, a);
         if (c->intask && !busy(c)) {
-            // It waited for its background jobs
+            // It waited for its background jobs, or for git's check of
+            // its worktree, its task done
             stopjobs(c, a, e->quitting);
-            taskreport(c, a, "cancel", {});
+            taskreport(c, a, c->wtcheck ? Str("done") : Str("cancel"), {});
         }
     }
     farcancel(s, scratch);  // those on other hosts end at once
@@ -16870,7 +22231,7 @@ static void taskcancel(Session *s, Arena scratch)
 
 static Session *revive(Engine *, Arena, Str sid, Str model, Str which, i64 *firstnew);
 static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
-                            i64 *firstnew, iz held);
+                            i64 *firstnew, iz held, b32 attended = 0);
 static void forget(Engine *, Session *);
 
 // The parent of a subagent in the background, to be given its report:
@@ -16901,12 +22262,13 @@ static Session *bgparent(Engine *e, Arena scratch, Str psid)
 // on host, if another, for call), status and text as reporttext's, as
 // a notice of kind task, which starts its turn if it is idle.
 static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
-                     Str host, Str status, Str text, Slice<Str> urls = {})
+                     Str host, Str status, Str text, Spend spend,
+                     Slice<Str> urls = {}, Str tail = {})
 {
     Str spill = {};
     i64 bytes = 0;
     text = reportcut(p, &scratch, call, text, &spill, &bytes);
-    Buf b(&scratch, 512 + title.len + host.len + text.len);
+    Buf b(&scratch, 512 + title.len + host.len + text.len + tail.len);
     print(&b, "The subagent ");
     if (title.len) {
         print(&b, "\"");
@@ -16923,6 +22285,10 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
     print(&b, status=="ok" ? Str("finished. Its report:\n\n")
                            : Str("ended before it finished:\n\n"));
     print(&b, text);
+    if (tail.len) {
+        print(&b, "\n\n");
+        print(&b, tail);  // never cut
+    }
 
     Notice n = {};
     n.kind   = "task";
@@ -16931,14 +22297,17 @@ static void bgnotice(Session *p, Arena scratch, Str call, Str sid, Str title,
     n.ftitle = clone(&p->perm, title);
     n.host   = clone(&p->perm, host);
     n.urls   = urls;
+    n.spend  = spend;
+    n.queued = p->log.seq;
     p->notices = push(&p->perm, p->notices, n);
     if (!busy(p)) {
         beginturn(p, scratch, "task");
     }  // else read at its next step, or its turn's end starts one
 }
 
-// A subagent in the background is done: tell its parent.
-static void bgreport(Session *c, Arena scratch, Str why, Str err)
+// A subagent in the background is done: tell its parent, with a line on
+// what it left in its worktree, if it had one (taskreport).
+static void bgreport(Session *c, Arena scratch, Str why, Str err, Str wtline)
 {
     Engine *e = c->e;
     c->bgtask = 0;
@@ -16953,8 +22322,11 @@ static void bgreport(Session *c, Arena scratch, Str why, Str err)
     }
     Str status = {};
     Str text   = reporttext(c, &scratch, why, err, &status);
+    i64 ms     = c->tbegan>0 ? os_time(e->os) - c->tbegan : 0;
+    Str tail   = spentline(&scratch, ms, taskspent(&scratch, c));
+    tail = wtline.len ? concat(&scratch, concat(&scratch, wtline, "\n\n"), tail) : tail;
     bgnotice(p, scratch, c->pcall, c->sid, c->title, {}, status, text,
-             webvouch(c, &p->perm, text));
+             spendall(c), webvouch(c, &p->perm, scratch, text), tail);
 }
 
 // Whether a subagent's report waits that may start a turn.
@@ -17064,11 +22436,35 @@ static b32 taskbudget(Session *s, Arena scratch)
 // deliver or a report to make, is not parked.
 
 static Session *loadsession(Engine *, Arena, Str sid, Str model, Str which,
-                            i64 *firstnew, iz held);
+                            i64 *firstnew, iz held, b32 attended);
 
 static i64 parkafter(Engine *e)
 {
     return scaled(e, PARK_IDLE);
+}
+
+// A session's notices that parking can let go of: mode, shell and
+// permissions, which a revival tells anew if need be (as reload), and a
+// summary's (Parked), with those that follow one (reheed), which its
+// revival makes again from the session's state as it replays. Others
+// wait to be told, with nowhere else to wait (#124: a manual /compact's
+// kept a session in memory for good).
+static b32 parknotices(Session *s)
+{
+    b32 summary = 0;
+    for (iz i = 0; i < s->notices.len; i++) {
+        summary |= s->notices[i].kind == "compacted";
+    }
+    for (iz i = 0; i < s->notices.len; i++) {
+        Str  k     = s->notices[i].kind;
+        b32  anew  = k=="mode" || k=="shell" || k=="grants";
+        b32  heeds = k=="shell_cwd" || k=="worktree" || k=="moved" ||
+                     k=="instructions" || k=="memory" || k=="skills";
+        if (!anew && !(k=="compacted") && !(summary && heeds)) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static b32 parkable(Session *s)
@@ -17078,9 +22474,9 @@ static b32 parkable(Session *s)
             return 0;
         }
     }
-    return !busy(s) && !s->intask && !s->notices.len && !s->queued.len &&
+    return !busy(s) && !s->intask && parknotices(s) && !s->queued.len &&
            !s->steers.len && !s->http && !s->ctl && s->slot==SLOT_NONE &&
-           !s->e->quitting;
+           !skillfetching(s) && !s->tailing && !s->e->quitting;
 }
 
 static void park(Engine *e, Session *s)
@@ -17093,11 +22489,17 @@ static void park(Engine *e, Session *s)
     k.attended = s->attended;
     k.closed   = s->closed;
     k.forget   = s->forget;
+    k.blwhich  = s->blwhich.len ? clone(&e->perm, s->blwhich) : Str{};
+    k.blpeer   = s->blpeer;
+    for (iz i = 0; i < s->notices.len; i++) {
+        if (s->notices[i].kind == "compacted") {
+            k.compacted = 1;
+            k.cqueued   = s->notices[i].queued;
+            k.crecut    = s->notices[i].recut;
+        }
+    }
     e->parked  = push(&e->perm, e->parked, k);
     s->lock    = -1;  // kept for its revival
-    for (Session *t = e->sessions; t; t = t->next) {
-        t->parent = t->parent==s ? 0 : t->parent;
-    }
     dropsession(e, s);
 }
 
@@ -17113,13 +22515,21 @@ static b32 forgettable(Session *s)
     return !busy(s) && !s->intask && !s->http && !s->ctl && s->slot==SLOT_NONE;
 }
 
+// A subagent here still owes s its report, which starts a turn in it.
+static b32 taskowed(Session *s)
+{
+    for (Session *c = s->e->sessions; c; c = c->next) {
+        if (c->intask && c->psid==s->sid) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Drop a session from memory for good, its lock released. Its log stays,
 // for an open to read.
 static void forget(Engine *e, Session *s)
 {
-    for (Session *t = e->sessions; t; t = t->next) {
-        t->parent = t->parent==s ? 0 : t->parent;
-    }
     dropsession(e, s);
 }
 
@@ -17148,11 +22558,21 @@ static Session *revive(Engine *e, Arena scratch, Str sid, Str model,
     e->parked.len--;
     model = model.len ? model : k.model;
     which = which.len ? which : k.which;
-    Session *s = loadsession(e, scratch, sid, model, which, firstnew, k.lock);
+    Session *s = loadsession(e, scratch, sid, model, which, firstnew, k.lock,
+                             k.attended);
     if (s) {
         s->attended = k.attended;
         s->closed   = k.closed;
         s->forget   = k.forget;
+        s->blwhich  = k.blwhich;
+        s->blpeer   = k.blpeer;
+        if (k.compacted) {
+            // As compacted told them: what follows a summary, then it
+            reheed(s, scratch);
+            notifycompacted(s);
+            s->notices[s->notices.len-1].queued = k.cqueued;
+            s->notices[s->notices.len-1].recut  = k.crecut;
+        }
     }
     return s;
 }
@@ -17326,6 +22746,7 @@ struct ListEntry {
     Str       sideof;  // a side chat's original, else empty
     Str       group;   // empty if in none
     Str       scratch; // its scratch directory, if any
+    Str       root;    // its project's folder (projroot), else empty
     i64       mtime;
     i64       lastact; // its latest activity (epoch ms), never before it was made
     b32       locked;  // open in another process
@@ -17352,6 +22773,46 @@ static i64 lastactof(Engine *e, Arena scratch, Str sid, i64 made)
     return v.ok && v.val>floor ? v.val : floor;
 }
 
+// The project a folder is in, as the Sessions pane's Folders view
+// groups by: the git root holding it, or for a linked worktree the
+// main checkout it belongs to (its .git file names a git directory
+// whose commondir leads back to that checkout's .git), else the folder
+// itself. A submodule's .git file names no commondir, so a submodule
+// is a project of its own. Folders already looked at are in seen.
+static Str projroot(Engine *e, Arena *a, Map<Str> **seen, Str dir)
+{
+    Str *got = upsert(seen, dir, (Arena *)0);
+    if (got) {
+        return *got;
+    }
+    b32 win  = HOST_WINDOWS;
+    Str root = instrroot(e->os, a, dir, win);
+    Str git  = join(a, root, ".git");
+    if (os_stat(e->os, *a, git).type == STAT_FILE) {
+        Str line = trim(cut(os_read(e->os, a, git, 4096).data, '\n').head);
+        Str to   = startswith(line, "gitdir:") ? trim(cuthead(line, 7)) : Str{};
+        Str gdir = to.len ? normpath(a, root, to, win) : Str{};
+        Str cdir = gdir.len ? trim(cut(os_read(e->os, a, join(a, gdir, "commondir"),
+                                               4096).data, '\n').head) : Str{};
+        Str com  = cdir.len ? normpath(a, gdir, cdir, win) : Str{};
+        if (com.len && os_stat(e->os, *a, com).type==STAT_DIR &&
+                normpath(a, com, "..", win)!=com) {
+            Str main = normpath(a, com, "..", win);
+            Str mgit = join(a, main, ".git");
+            if (os_stat(e->os, *a, mgit).type == STAT_DIR) {
+                root = main;
+            }
+        }
+    }
+    // One spelling of a project however its sessions reached it: through
+    // a .git file, from a folder under the root, or with the separators
+    // a Windows cwd was given in, since the Folders view groups by text.
+    Str real = os_realpath(e->os, a, root);
+    root = real.len ? real : root;
+    *upsert(seen, dir, a) = root;
+    return root;
+}
+
 static b32 listbefore(ListEntry *a, ListEntry *b)
 {
     return compare(a->sid, b->sid) < 0;
@@ -17369,14 +22830,14 @@ struct SessScan {
 
 static SessScan scansessions(Engine *e, Arena *a)
 {
-    SessScan r   = {};
-    Str      dir = join(a, e->statedir, "sessions");
+    SessScan  r     = {};
+    Str       dir   = join(a, e->statedir, "sessions");
+    Map<Str> *roots = 0;
     for (Dirent *d = os_list(e->os, a, dir); d; d = d->next) {
         if (!d->isdir) continue;
         Str   sdir = join(a, dir, d->name);
         Str   path = join(a, sdir, "events.jsonl");
-        Read  rd   = os_readat(e->os, a, path, 0, 4096);
-        Cut   line = cut(rd.data, '\n');
+        Cut   line = loghead(e->os, a, path);
         EvRec rec  = evparse(a, line.head);
         if (!line.ok || rec.ev!=EV_SESSION) continue;
         Session  *s    = findsession(e, d->name);
@@ -17400,6 +22861,10 @@ static SessScan scansessions(Engine *e, Arena *a)
         en.nofolder = jsonint(jsonget(rec.root, "nofolder"), 0) == 1;
         en.wt       = wtfrom(a, jsonget(rec.root, "worktree"));
         en.wtgone   = en.wt.name.len && !wtexists(e, *a, &en.wt);
+        if (!en.nofolder) {
+            Str from = en.wt.name.len ? en.wt.main : en.cwd;
+            en.root  = from.len ? projroot(e, a, &roots, from) : Str{};
+        }
         en.mtime    = d->mtime;
         en.lastact  = lastactof(e, *a, d->name, rec.ts);
         en.parked   = !s && parkedat(e, d->name)>=0;  // its lock is ours
@@ -17678,6 +23143,7 @@ static void toolmessage(Session *s, Arena scratch, Args *args)
     n.text   = clone(&t->perm, msgnotice(&scratch, s, args->text, n.hop));
     n.from   = clone(&t->perm, s->sid);
     n.ftitle = clone(&t->perm, s->title);
+    n.queued = t->log.seq;
     t->notices = push(&t->perm, t->notices, n);
 
     b32 wake = !busy(t) && n.hop<HOP_MAX && !e->quitting;
@@ -17840,16 +23306,22 @@ static void sweepremovals(Engine *e, Arena scratch)
 static Str const NOMODEL = "no model: give one, or set model in the config "
                            "(an endpoint's own models count once listed)";
 
-static void reply(Engine *e, Arena scratch, i64 id, b32 ok, Str err, Str sid)
+// A reply's line, as of ts (epoch ms), made anywhere (fswork's workers).
+static Str replyline(Arena *a, Str sid, i64 ts, i64 id, b32 ok, Str err)
 {
-    Buf   b(&scratch, 256 + err.len);
-    EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
+    Buf   b(a, 256 + 6*err.len);
+    EvOut w = evbegin(&b, sid, 0, ts, EV_REPLY);
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", ok);
     if (err.len) {
         putstrkey(&w.json, "err", err);
     }
-    emit(e, evend(&w));
+    return evend(&w);
+}
+
+static void reply(Engine *e, Arena scratch, i64 id, b32 ok, Str err, Str sid)
+{
+    emit(e, replyline(&scratch, sid, os_time(e->os), id, ok, err));
 }
 
 // A flag in a command: true or false, or a number, nonzero for true.
@@ -17895,7 +23367,7 @@ static Str unknowntools(Str list)
         Str word = takehead(rest, i);
         Str name = word.len>1 && word[0]=='-' ? cuthead(word, 1) : word;
         i32  t    = toolfind(name);
-        if (word.len && !toolbits(name) && (t==TOOL_NONE || t==TOOL_ASKUSER)) {
+        if (word.len && !toolbits(name) && t==TOOL_NONE) {
             return word;
         }
         rest = cuthead(rest, i);
@@ -17982,6 +23454,19 @@ static Str taskmodel(Config *c, Str model, Str rolemodel, Str prefer)
     return cfgqualified(c, prefer).ok ? prefer : Str{};
 }
 
+// Why a group's name, as trimmed, will not do, or null: bad if it is
+// not one line of text, or too long past GROUP_MAX bytes. Empty is no
+// group.
+static Str groupwhy(Str name, Str bad)
+{
+    for (iz i = 0; i < name.len; i++) {
+        if (name[i]<0x20 || name[i]==0x7f) {
+            return bad;
+        }
+    }
+    return name.len>GROUP_MAX ? Str("a group's name is at most 120 bytes") : Str{};
+}
+
 // new {cwd, model?, endpoint?, role?, roots?, attended?, prompt?,
 //      edit_format?, tools?, steps?, instructions?, fallback?, temp?}: the
 // model and endpoint given, else the role's, else the configuration's.
@@ -18007,7 +23492,8 @@ static Str taskmodel(Config *c, Str model, Str rolemodel, Str prefer)
 // with side_of SID as well, it is a worktree session started from that
 // session, under which a sidebar shows it: fresh, with none of its
 // conversation, but told that session's id, to report its work to it
-// for merging (wtpromptline).
+// for merging (wtpromptline). With group NAME, it begins in that group,
+// as group would put it, listed there from the first.
 static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
 {
     Str  cwd   = jsonstr(jsonget(j, "cwd"));
@@ -18028,7 +23514,7 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
     name = task.ok && !name.len ? Str("general") : name;
-    Role role  = name.len ? findrole(e, name) : Role{};
+    Role role  = name.len ? findrole(e, &scratch, name) : Role{};
     if (name.len && !role.ok && task.ok) {
         Buf b(&scratch, 512);
         print(&b, "no role is named \"");
@@ -18138,6 +23624,18 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
             return;
         }
     }
+    Json *groupj = jsonget(j, "group");
+    Str   group  = trim(jsonstr(groupj));
+    Str   gbad   = "group must be one line of text";
+    Str   gwhy   = groupj->type!=JSON_MISSING && groupj->type!=JSON_STRING &&
+                   groupj->type!=JSON_NULL ? gbad : groupwhy(group, gbad);
+    if (gwhy.len) {
+        reply(e, scratch, id, 0, gwhy, {});
+        return;
+    } else if (group.len && task.ok) {
+        reply(e, scratch, id, 0, "a subagent has no group of its own", {});
+        return;
+    }
     Json *sidej  = jsonget(j, "side_of");
     Str   sideof = jsonstr(sidej);
     if (sidej->type != JSON_MISSING) {
@@ -18174,17 +23672,23 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         s->rdistro  = clone(&s->perm, task.distro);
         s->rrelay   = clone(&s->perm, task.relay);
         s->intask   = 1;
+        s->tbegan   = os_time(e->os);
         s->hop      = task.hop;
         s->te.deny |= (s->depth>=TASK_DEPTH ? (u32)1<<TOOL_TASK : 0) | TOOL_PLANMASK;
     }
     // Questions to the user only where the user is there to answer: a
-    // session of their own, attended as it begins, with every tool
-    b32 asks = s->attended && !task.ok && !role.ok && !tools.data;
+    // session of their own, attended as it begins, with every tool, or
+    // with a role or a tool list that names ask_user
+    u32  named = (role.ok ? role.deny : 0) | (tools.data ? tooldeny(tools) : 0);
+    b32  asks  = s->attended && !task.ok && !(named>>TOOL_ASKUSER & 1);
     s->te.deny |= asks ? 0 : (u32)TOOL_ASKMASK;
+    s->te.deny |= termdeny(e, s->attended && !task.ok);
     s->mcpfilter  = tools.data ? clone(&s->perm, tools) :
                     role.mcp.data ? clone(&s->perm, role.mcp) : Str{};
+    s->te.deny   |= lazydeny(e, s->mcpfilter);
     s->stepmax    = steps>0 ? steps : 0;
     s->projinstr  = instr == "project";
+    s->loadskills = skillsload(e->cfg, &s->perm, scratch, role.skills, s->projinstr);
     s->nofallback = !fall;
     s->tempask    = temp == "ask";
     s->nofolder   = nofolder;
@@ -18194,6 +23698,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     endpointconf(e, &s->perm, which, &s->ep);
     modelconf(e, &s->perm, s->ep.name, model, &s->mc);
     s->te.edit = fmt.len ? editformat(fmt) : s->mc.edit;
+    if (s->ep.kind==EP_BUILTIN && !role.ok && !tools.data) {
+        s->te.deny |= tooldeny(TOOLS_SMALL);  // and kept as it began
+    }
     if (wtask->type != JSON_MISSING) {
         Str err = wtnew(s, scratch, wtask, real);  // in the session's arena
         if (err.len) {
@@ -18211,6 +23718,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
         why  = real.len ? Str{} : Str("cannot create the session's folder");
         s->cwd = clone(&s->perm, real);
     }
+    if (!why.data && group.len && !sidecarwrite(e, scratch, sid, "group", group)) {
+        why = "cannot write the session's files";
+    }
     if (why.data) {
         dropsession(e, s);
         reply(e, scratch, id, 0, why, {});
@@ -18219,6 +23729,11 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->scratch = newscratch(e, &s->perm, scratch, s->sid);
     sessionready(s, scratch);
     logsession(s, scratch);
+    // Defaults' effort, as if picked, where the model takes it
+    // (effortsync drops it otherwise); a subagent's is its parent's
+    i32 effix = effortindex(trim(cfgget(e->cfg, "", "", "effort", 0)));
+    s->effort = !task.ok && effix>0 ? effix : 0;
+    effortsync(s, scratch, 0);
     instrlogstart(s, scratch);
     memlogstart(s, scratch);
     if (!s->wtdefer) {
@@ -18226,6 +23741,9 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     }
     if (s->shellwarn.len) {
         note(s, scratch, "warn", s->shellwarn);
+    }
+    if (!s->wtdefer) {
+        loadheed(s, scratch);
     }
     if (guess) {
         // The default model names no endpoint, and more than one lists it
@@ -18303,6 +23821,7 @@ static void replaytools(Session *s, Arena scratch, EvRec *r)
         jb->n       = jsonint(jsonget(j, "job"), 0);
         jb->call    = clone(&s->perm, call);
         jb->command = clone(&s->perm, jsonstr(jsonget(j, "command")));
+        jb->desc    = clone(&s->perm, jsonstr(jsonget(j, "description")));
         jb->rel     = clone(&s->perm, jsonstr(jsonget(j, "spill")));
         jb->spill   = clone(&s->perm, join(&scratch, s->dir, jb->rel));
         jb->state   = JOB_RUN;  // until its end
@@ -18343,6 +23862,9 @@ static void replaytools(Session *s, Arena scratch, EvRec *r)
         if (jsonget(j, "skills")->type == JSON_ARRAY) {
             skillseenfrom(s, jsonget(j, "skills"));  // as the agent knew them
         }
+        if (jsonget(j, "mcp_lazy")->type == JSON_STRING) {
+            s->mcplazyon = clone(&s->perm, jsonstr(jsonget(j, "mcp_lazy")));
+        }
     } break;
 
     case EV_TODO: {
@@ -18354,6 +23876,7 @@ static void replaytools(Session *s, Arena scratch, EvRec *r)
             t.status  = t.status<0 ? TODO_PENDING : t.status;
             s->todos  = push(&s->perm, s->todos, t);
         }
+        s->todoseq = r->seq>s->todoseq ? r->seq : s->todoseq;
     } break;
 
     case EV_SNAP: {
@@ -18381,6 +23904,7 @@ static void replaytools(Session *s, Arena scratch, EvRec *r)
     case EV_INSTRUCTIONS: {
         Str why = jsonstr(jsonget(j, "why"));
         if (why == "start") {
+            instrunstamp(s);  // a prompt rebuilt since (reprefix)
             s->instr = clone(&s->perm, jsonstr(jsonget(j, "text")));
             s->instr.data = s->instr.data ? s->instr.data : (u8 *)"";
             webnote(s, scratch, s->instr, 0);
@@ -18455,9 +23979,11 @@ static void replayjobs(Session *s, Arena scratch)
 // calls that never started. *firstnew is the seq before any repairs.
 // When another process holds the session's lock, it is only read, and
 // so neither repaired nor written later (readonly). A parked session's
-// lock is held already: held, else -1.
+// lock is held already: held, else -1. Attended is as the frontend
+// opening it asks, known before a prefix the log lacks is built (a fork
+// into another folder's, say), since that prefix is then frozen.
 static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
-                            Str which, i64 *firstnew, iz held)
+                            Str which, i64 *firstnew, iz held, b32 attended)
 {
     Str      dir  = join(&scratch, join(&scratch, e->statedir, "sessions"), sid);
     Str      path = join(&scratch, dir, "events.jsonl");
@@ -18469,6 +23995,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         }
         return 0;
     }
+    s->attended = attended;
     if (held >= 0) {
         s->lock = held;
     } else {
@@ -18489,6 +24016,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     Replay rp    = logreplay(e->os, &lines, scratch, path, s->sid, 0, LOG_MAX);
     if (s->readonly) {
         s->log.seq = rp.last;
+        s->tailoff = rp.end;
         *firstnew  = rp.last;
     }
     Str     storedmodel = {};
@@ -18502,6 +24030,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         Json *j = r.root;
         Msg   m = {};
         b32   gone = incut(&cuts, r.seq);  // rewound out of the conversation
+        replayspend(s, r.ev, j, gone);  // rewound, it was still spent
         if (gone && cutdrops(r.ev, j)) {
             // A job's end told in a notice there needs no telling again
             Job *jb = r.ev==EV_NOTICE ? jobfind(s, jsonint(jsonget(j, "job"), 0)) : 0;
@@ -18525,6 +24054,10 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             // Its role and place among subagents, as it began
             s->role   = clone(&s->perm, jsonstr(jsonget(j, "role")));
             s->rolepr = clone(&s->perm, jsonstr(jsonget(j, "prompt")));
+            // load_skills; role_skills as 00cf19d recorded it, a role's alone
+            Json *ls = jsonget(j, "load_skills");
+            ls = ls->type==JSON_STRING ? ls : jsonget(j, "role_skills");
+            s->loadskills = clone(&s->perm, jsonstr(ls));
             // A parent on another host is no session here
             Str parent = clone(&s->perm, jsonstr(jsonget(j, "parent")));
             if (jsonflag(jsonget(j, "remote"), 0)) {
@@ -18549,8 +24082,8 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             } else {
                 // As it began: every tool but those offered by name, and
                 // plan mode's for a role
-                s->te.deny = TOOL_OFFMASK | TOOL_WEBMASK |
-                             (s->role.len ? (u32)TOOL_PLANMASK : 0);
+                s->te.deny = TOOL_OFFMASK | TOOL_WEBMASK | TOOL_TERMMASK |
+                             TOOL_MCPMASK | (s->role.len ? (u32)TOOL_PLANMASK : 0);
             }
             // Its edit format as it began: absent, the first one
             s->te.edit = editformat(jsonstr(jsonget(j, "edit_format")));
@@ -18573,6 +24106,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         case EV_TITLE:
             s->title     = clone(&s->perm, jsonstr(jsonget(j, "text")));
             s->usertitle = jsonstr(jsonget(j, "by")) == "user";
+            s->titled    = s->usertitle || jsonstr(jsonget(j, "by"))=="model";
             break;
         case EV_MODEL:
             // Switched (model): the model from here on, whose requests
@@ -18581,10 +24115,22 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             storedurl    = clone(&s->perm, jsonstr(jsonget(j, "endpoint")));
             s->thinkfrom = r.seq;
             s->ctxhint   = jsonint(jsonget(j, "ctx"), 0);
+            s->ovctx     = 0;
             break;
         case EV_ATTEMPT:
+            {
+                i64 sent = jsonint(jsonget(j, "tokens"), 0);
+                s->tpeak = sent>s->tpeak ? sent : s->tpeak;
+            }
+            s->mcpfixed = 1;  // as sendchat has it
+            [[fallthrough]];
         case EV_TURNEND:
             s->ctxhint = jsonint(jsonget(j, "ctx"), s->ctxhint);
+            s->ovctx   = jsonint(jsonget(j, "overflow_ctx"), s->ovctx);
+            if (r.ev == EV_TURNEND) {
+                Str why   = jsonstr(jsonget(j, "why"));
+                s->endcut = why!="done" && why!="side" && !s->turncompact;
+            }
             break;
         case EV_MODE: {
             // A mode unknown here, a newer engine's, is Build
@@ -18607,11 +24153,33 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 s->shellheard.path = clone(&s->perm, jsonstr(jsonget(j, "path")));
                 s->shellmiss       = {};
                 s->shelluser       = 0;
+            } else if (jsonstr(jsonget(j, "kind")) == "grants") {
+                // The whole set it left the agent knowing
+                s->grantsheard = {};
+                s->deniesheard = {};
+                s->grantsagain = 0;
+                for (Json *x = jsonget(j, "grants")->child; x; x = x->next) {
+                    Grant g = grantof(x);
+                    s->grantsheard = push(&s->perm, s->grantsheard,
+                                          grantclone(&s->perm, g));
+                }
+                for (Json *x = jsonget(j, "denies")->child; x; x = x->next) {
+                    s->deniesheard = push(&s->perm, s->deniesheard,
+                                          clone(&s->perm, jsonstr(x)));
+                }
             }
             break;
+        case EV_EFFORT: {
+            // The effort picked from here on, and the choices as they were
+            i32 ix = effortindex(jsonstr(jsonget(j, "effort")));
+            s->effort  = ix>0 ? ix : 0;
+            s->effinfo = effortkey(&s->perm, j);
+        } break;
         case EV_SHELL: {
-            // Switched (shell): the shell from here on, if it is found
+            // Switched (shell): the shell from here on, if it is found,
+            // starting afresh in the working directory
             Shell sh = shellrec(e, &s->perm, t, j, "path", "kind", "name");
+            s->shcwd = s->shpwd = s->shenv = {};
             if (sh.path.len) {
                 s->shellset  = 1;
                 s->shelluser = jsonstr(jsonget(j, "by")) == "user";
@@ -18620,22 +24188,46 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         } break;
         case EV_GRANT: {
             // "Always allow", as the guard has it from then on, or a
-            // class of desktop actions
+            // class of desktop actions; known to the agent unless it was
+            // the pane's, or the cut took what it heard of it
             Grant g = grantof(j);
             if ((g.desk || g.path.len || g.mcp.len || g.web.len || g.image.len) &&
                     !hasgrant(s, g)) {
                 s->grants = push(&s->perm, s->grants, grantclone(&s->perm, g));
+                if (!gone) {
+                    grantknown(s, g);
+                }
+            }
+        } break;
+        case EV_REVOKE: {
+            // Taken back in the Permissions pane: grants, or a deny
+            Grant g = grantof(j);
+            if (jsonint(jsonget(j, "deny"), 0)) {
+                denyset(&s->perm, &s->denies, g.path, 0);
+            } else if (g.desk || g.path.len || g.mcp.len || g.web.len || g.image.len) {
+                grantsdrop(&s->grants, g);
+            }
+        } break;
+        case EV_DENY: {
+            Str path = jsonstr(jsonget(j, "path"));
+            if (path.len && !cut(path, 0).ok) {
+                denyset(&s->perm, &s->denies, path, 1);
             }
         } break;
         case EV_TASKREPORT:
             reported = 1;
             break;
+        case EV_PAUSE:
+            s->paused = jsonint(jsonget(j, "on"), 0) != 0;
+            break;
         case EV_TURN:
-            s->turn = jsonint(jsonget(j, "n"), s->turn);
+            s->turn        = jsonint(jsonget(j, "n"), s->turn);
+            s->turncompact = jsonstr(jsonget(j, "via")) == "compact";
             break;
         case EV_USER:
         case EV_NUDGE:
             m.role   = ROLE_USER;
+            m.user   = r.ev == EV_USER;
             m.text   = clone(&s->perm, jsonstr(jsonget(j, "text")));
             m.seq    = r.seq;
             m.images = getimages(&s->perm, jsonget(j, "images"));
@@ -18645,6 +24237,10 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             if (r.ev == EV_USER) {
                 Slice<Str> urls = geturls(&t, jsonget(j, "urls"));
                 webnoteuser(s, t, jsonstr(jsonget(j, "via")), m.text, urls);
+            } else if (jsonstr(jsonget(j, "kind"))=="todo" &&
+                       find(m.text, "not done:\n")>=0) {
+                // A todo nudge that listed the items
+                s->todoseq = r.seq>s->todoseq ? r.seq : s->todoseq;
             }
             break;
         case EV_COMPACT: {
@@ -18657,11 +24253,13 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             if (sum->type == JSON_STRING) {
                 Str summary = clone(&s->perm, jsonstr(sum));
                 summarize(s, summary, jsonint(jsonget(j, "cutseq"), 0), r.seq);
+                s->tsumms += jsonstr(jsonget(j, "why")) != "plan";
             }
             countbytes(s);
             s->thinkfrom = r.seq;
             s->modeheard  = MODE_BUILD;  // told again (compacted)
             s->shellheard = s->shellpre;
+            grantforget(s);
         } break;
         case EV_ASSISTANT:
             m.seq  = r.seq;
@@ -18710,6 +24308,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
                 webnotetool(s, t, callname(s, m.callid), jsonstr(jsonget(j, "status")),
                             m.text, urls);
             }
+            shcarryrec(s, j);
             break;
         case EV_PREFIX:
             // As it began, rather than as the configuration has it now
@@ -18728,19 +24327,33 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             s->mcpfilter     = jsonget(j, "mcp_filter")->type==JSON_STRING
                                ? clone(&s->perm, jsonstr(jsonget(j, "mcp_filter"))) : Str{};
             s->mcptools      = {};
-            for (Json *k = jsonget(j, "mcp")->child; k; k = k->next) {
-                McpTool t = {};
-                t.name   = clone(&s->perm, jsonstr(jsonget(k, "name")));
-                t.server = clone(&s->perm, jsonstr(jsonget(k, "server")));
-                t.tool   = clone(&s->perm, jsonstr(jsonget(k, "tool")));
-                t.ro     = jsonflag(jsonget(k, "ro"), 0);
-                t.origin = clone(&s->perm, jsonstr(jsonget(k, "origin")));
-                if (t.name.len && t.server.len && t.tool.len) {
-                    s->mcptools = push(&s->perm, s->mcptools, t);
-                }
+            getmcprows(&s->perm, s, jsonget(j, "mcp"));
+            s->cmds          = {};
+            getcmdrows(&s->perm, s, jsonget(j, "commands"));
+            s->te.cmds       = s->cmds.len > 0;
+            s->toolsbase     = s->tools;
+            s->tooladds      = {};
+            s->mcplazyon     = clone(&s->perm, jsonstr(jsonget(j, "mcp_lazy")));
+            s->mcpopen       = {};
+            for (Json *k = jsonget(j, "mcp_open")->child; k; k = k->next) {
+                s->mcpopen = push(&s->perm, s->mcpopen, clone(&s->perm, jsonstr(k)));
             }
             prefixed         = 1;
             break;
+        case EV_TOOLS: {
+            // Joined after the prefix's, as mcpjoin had them
+            Str more = jsonstr(jsonget(j, "tools"));
+            s->tools = clone(&s->perm, mcpjointools(&t, s->tools, more));
+            getmcprows(&s->perm, s, jsonget(j, "mcp"));
+            if (trim(more).len > 2) {
+                ToolAdd x = {r.seq, clone(&s->perm, more)};
+                s->tooladds = push(&s->perm, s->tooladds, x);
+            }
+            Str open = jsonstr(jsonget(j, "open"));
+            if (open.len && !mcpisopen(s, open)) {
+                s->mcpopen = push(&s->perm, s->mcpopen, clone(&s->perm, open));
+            }
+        } break;
         }
         replaytools(s, t, &r);
     }
@@ -18773,6 +24386,11 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
         return 0;
     }
     modelconf(e, &s->perm, s->ep.name, s->model, &s->mc);
+    // A window whose model outlived an engine may hold its sequence
+    s->blwhich = s->ep.kind!=EP_BUILTIN ? Str{} :
+                 s->ep.name.len         ? s->ep.name : s->ep.url;
+    s->ovctx = s->model==storedmodel ? s->ovctx : 0;  // another model's
+    ctxheed(s);
     replayjobs(s, scratch);
     sessionready(s, scratch);
     planheed(s, scratch);  // a notice of the mode lost with its process
@@ -18782,8 +24400,12 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
     if (!prefixed && !s->wtdefer) {
         logprefix(s, scratch);  // a log from before prefix records
     }
-    if (s->wtdefer && !sidecarget(e, &scratch, s->sid, "archived", 16).data) {
-        wtgate(s, scratch, 0);  // its worktree gone: made again, ahead of a turn
+    // Its worktree gone: made again, ahead of a turn, unless it is archived,
+    // or a subagent's, which a turn makes again (turnready), as opening
+    // one to read it would undo the removal of its merged branch
+    if (s->wtdefer && !s->psid.len &&
+            !sidecarget(e, &scratch, s->sid, "archived", 16).data) {
+        wtgate(s, scratch, 0);
     }
     if (s->rparent.len && !reported && !s->readonly) {
         // Its engine stopped before it reported: its parent waits still
@@ -18877,8 +24499,7 @@ static b32 intrash(Engine *e, Arena scratch, Str sid)
             return 1;
         }
         Str   path = sidecarpath(&scratch, e, sid, "events.jsonl");
-        Read  rd   = os_readat(e->os, &scratch, path, 0, 4096);
-        EvRec rec  = evparse(&scratch, cut(rd.data, '\n').head);
+        EvRec rec  = evparse(&scratch, loghead(e->os, &scratch, path).head);
         if (rec.ev!=EV_SESSION || jsonint(jsonget(rec.root, "remote"), 0)==1) {
             return 0;
         }
@@ -18910,13 +24531,20 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
         }
         Str model = jsonstr(jsonget(j, "model"));
         Str which = jsonstr(jsonget(j, "endpoint"));
+        if (model.len && !which.len) {
+            Target t = targetof(e, model, {});  // ENDPOINT/MODEL, as for new
+            model = t.model;
+            which = t.which;
+        }
+        b32 att   = jsonflag(jsonget(j, "attended"), 0);  // for its prefix
         s = parkedat(e, sid)>=0 ? revive(e, scratch, sid, model, which, &first)
-                                : loadsession(e, scratch, sid, model, which, &first, -1);
+                                : loadsession(e, scratch, sid, model, which, &first, -1, att);
         if (!s) {
             reply(e, scratch, id, 0, "cannot open the session", sid);
             return;
         }
     }
+    effortsync(s, scratch, 0);  // the choices, as the configuration has them now
     // from < 0 asks for only what this open added (repairs)
     if (from < 0) {
         from = first==I64MAX ? s->log.seq : first;
@@ -18926,6 +24554,17 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
     Replay rp    = logreplay(e->os, &lines, scratch, path, s->sid, from, LOG_MAX);
     for (iz i = 0; i < rp.lines.len; i++) {
         emit(e, rp.lines[i]);
+    }
+    if (s->readonly && !s->kept.len) {
+        // Followed from where this replay ends (logtail)
+        if (rp.ok && rp.last>s->log.seq) {
+            s->log.seq = rp.last;
+            s->tailoff = rp.end;
+        }
+        if (!s->tailing) {
+            s->tailing = 1;
+            arm(s, T_TAIL, TAIL_EVERY);
+        }
     }
     Json *att = jsonget(j, "attended");
     if (att->type != JSON_MISSING) {
@@ -18959,8 +24598,8 @@ static void cmdopen(Engine *e, Arena scratch, i64 id, Json *j)
         }
     }
     live(s);  // the state of a session that was open already
-    if (busy(s)) {
-        sendqueue(s, scratch);  // what waits in it, if anything
+    if (busy(s) || s->steers.len || s->queued.len) {
+        sendqueue(s, scratch);  // what waits in it: kept by a Stop, too
     }
 }
 
@@ -19135,6 +24774,18 @@ static RewindRun rewindfiles(Session *s, Arena *a, Arena scratch, i64 turn0,
     return r;
 }
 
+// The room rewindfiles needs for its results: per snapshot, its file's
+// path, its result and its name, in slices that may double. A long
+// session's edits outgrow any fixed carve.
+static iz rewindroom(Session *s)
+{
+    iz n = (iz)1 << 16;
+    for (iz i = 0; i < s->snaps.len; i++) {
+        n += 256 + 2*s->snaps[i].path.len;
+    }
+    return n;
+}
+
 // rewind {sid, to, force}: put back, newest first, the files that write
 // and edit changed at or after a call (to: its id) or a turn (to: its
 // number), unless something else changed them since, which is a
@@ -19179,7 +24830,7 @@ static void cmdrewind(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         return;
     }
 
-    Arena     keep   = carve(&scratch, 1<<20);
+    Arena     keep   = carve(&scratch, rewindroom(s));
     RewindRun run    = rewindfiles(s, &keep, scratch, turn0, seq0, force, 0, 0);
     Slice<RewindFile> files  = run.files;
     Slice<Str>        undone = run.undone;
@@ -19281,21 +24932,83 @@ static Notice noticecopy(Arena *a, Notice n)
     return n;
 }
 
+// The notices a cut gives back (cmdcut): those the turns it rewinds
+// were told that had been queued before the first of them began, at
+// from, such as the one that a summary happened (#85). They were
+// waiting before the prompt the rewind puts back, so they wait again,
+// to be told with it. Notices queued from then on, such as the turn's
+// own checks of instruction files, skills and memory, which the cut
+// takes back and its next turn makes again, are the rewound turns'.
+// So are mode, shell and permissions, which a revival tells anew if
+// need be. A record from before queued was logged has none to give.
+// The notices go in a, temporaries in scratch, another region's.
+static Slice<Notice> cutnotices(Arena *a, Arena scratch, Slice<Str> lines,
+                                LogCuts *cuts, i64 from)
+{
+    Slice<Notice> r = {};
+    for (iz i = 0; i < lines.len; i++) {
+        if (lineev(lines[i]) != "notice") {
+            continue;
+        }
+        Arena t = scratch;
+        EvRec v = evparse(&t, lines[i]);
+        Json *j = v.root;
+        Str   kind = jsonstr(jsonget(j, "kind"));
+        if (v.seq<from || incut(cuts, v.seq) || jsonint(jsonget(j, "queued"), from)>=from ||
+                kind=="mode" || kind=="shell" || kind=="grants") {
+            continue;
+        }
+        Notice n = {};
+        n.kind   = clone(a, kind);
+        n.text   = clone(a, jsonstr(jsonget(j, "text")));
+        n.job    = jsonint(jsonget(j, "job"), 0);
+        n.skills = jsonget(j, "skills")->type == JSON_ARRAY;
+        n.lazy   = jsonget(j, "mcp_lazy")->type == JSON_STRING;
+        n.urls   = geturls(a, jsonget(j, "urls"));
+        n.queued = jsonint(jsonget(j, "queued"), 0);
+        if (kind == "message") {
+            n.from   = clone(a, jsonstr(jsonget(j, "from")));
+            n.ftitle = clone(a, jsonstr(jsonget(j, "from_title")));
+            n.hop    = (i32)jsonint(jsonget(j, "hop"), 0);
+        } else if (kind == "task") {
+            n.from   = clone(a, jsonstr(jsonget(j, "child")));
+            n.ftitle = clone(a, jsonstr(jsonget(j, "child_title")));
+            n.host   = clone(a, jsonstr(jsonget(j, "host")));
+            n.spend  = getspend(j);
+        } else if (kind == "terminal") {
+            n.tid  = jsonint(jsonget(j, "tid"), 0);
+            n.code = (i32)jsonint(jsonget(j, "code"), 0);
+            n.ms   = jsonint(jsonget(j, "ms"), 0);
+        }
+        r = push(a, r, n);
+    }
+    return r;
+}
+
 // Build an idle session again from its log, whose meaning a rewind of
 // its conversation changed (cut, uncut), so that it is as a revival, or
 // a restart, would make it: parked, then revived at once. What it was
 // to tell the agent next, which no log has yet, goes along, but for
-// its mode and shell, which a revival tells anew if need be. Null if
-// it cannot be read again, which leaves it parked.
-static Session *reload(Engine *e, Arena scratch, Session *s)
+// its mode, shell and permissions, which a revival tells anew if need
+// be. Ahead of them, as queued before them, go those a cut gives back
+// (cutnotices); an uncut of cut untold drops those that cut gave back,
+// which the turns it restores have told. Null if it cannot be read
+// again, which leaves it parked.
+static Session *reload(Engine *e, Arena scratch, Session *s,
+                       Slice<Notice> back = {}, i64 untold = 0)
 {
     Slice<Notice> keep = {};
+    for (iz i = 0; i < back.len; i++) {
+        keep = push(&scratch, keep, noticecopy(&scratch, back[i]));
+    }
     for (iz i = 0; i < s->notices.len; i++) {
         Notice n = s->notices[i];
-        if (!(n.kind=="mode") && !(n.kind=="shell")) {
+        if (!(n.kind=="mode") && !(n.kind=="shell") && !(n.kind=="grants") &&
+                !(untold && n.recut==untold)) {
             keep = push(&scratch, keep, noticecopy(&scratch, n));
         }
     }
+    s->notices = {};  // kept here, in order: park carries none (Parked)
     Str sid = clone(&scratch, s->sid);
     park(e, s);
     i64 first = 0;
@@ -19384,8 +25097,8 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     i64     from    = 0;   // the turn's first record
     i64     user    = 0;   // the latest user record between turns
     i64     compact = 0;   // the latest compaction
-    Str     next    = {};
-    Str     text    = {};
+    iz      at      = -1;  // user's line
+    iz      nextat  = -1;  // the turn's prompt's line
     for (iz i = 0; i<rp.lines.len && !from; i++) {
         Str ev = lineev(rp.lines[i]);
         if (ev!="user" && ev!="turn" && ev!="turn.end") {
@@ -19395,16 +25108,22 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
         EvRec r = evparse(&t, rp.lines[i]);
         if (r.ev==EV_USER && !incut(&cuts, r.seq)) {
             user = user ? user : r.seq;
-            text = user==r.seq ? clone(&keep, jsonstr(jsonget(r.root, "text"))) : text;
+            at   = user==r.seq ? i : at;
         } else if (r.ev == EV_TURN) {
             if (jsonint(jsonget(r.root, "n"), 0) == turn) {
-                from = user ? user : r.seq;
-                next = user ? text : Str{};
+                from   = user ? user : r.seq;
+                nextat = user ? at : -1;
             }
             user = 0;
         } else if (r.ev == EV_TURNEND) {
             user = 0;
         }
+    }
+    // Only the chosen turn's prompt, which may be large, past keep
+    Str next = {};
+    if (nextat >= 0) {
+        EvRec r = evparse(&scratch, rp.lines[nextat]);
+        next = jsonstr(jsonget(r.root, "text"));
     }
     for (iz i = rp.lines.len-1; i>=0 && from && !compact; i--) {
         if (lineev(rp.lines[i]) == "compact") {
@@ -19422,6 +25141,8 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     }
 
     i64 last = s->turn;
+    // Temporaries in the log's arena, as reload's revive will reuse it
+    Slice<Notice> back = cutnotices(&scratch, lines, rp.lines, &cuts, from);
     {
         Buf   b(&scratch, 256);
         EvOut w = sbegin(s, &b, EV_CUT);
@@ -19453,8 +25174,11 @@ static void cmdcut(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
                                    "so they were not undone.");
         ssend(s, &w);
     }
+    for (iz i = 0; i < back.len; i++) {
+        back[i].recut = cut;
+    }
     Str sid = clone(&keep, s->sid);
-    s = reload(e, scratch, s);
+    s = reload(e, scratch, s, back);
     if (!s) {
         reply(e, scratch, id, 0, "rewound, but the session cannot be read again", sid);
         return;
@@ -19529,7 +25253,7 @@ static void cmduncut(Engine *e, Session *s, Arena scratch, i64 id)
         }
     }
 
-    Arena     keep = carve(&scratch, 1<<20);
+    Arena     keep = carve(&scratch, rewindroom(s));
     RewindRun run  = rewindfiles(s, &keep, scratch, -1, -1, 0, 0, cut);
     Slice<Str> redone = {};
     for (iz i = 0; i < names.len; i++) {
@@ -19567,7 +25291,7 @@ static void cmduncut(Engine *e, Session *s, Arena scratch, i64 id)
         ssend(s, &w);
     }
     Str sid = clone(&keep, s->sid);
-    s = reload(e, scratch, s);
+    s = reload(e, scratch, s, {}, cut);
     if (!s) {
         reply(e, scratch, id, 0, "undone, but the session cannot be read again", sid);
         return;
@@ -19615,6 +25339,68 @@ static Str pathinside(Os *os, Arena *a, Str dir, Str path)
     return real;
 }
 
+// Part of a file for a frontend, read from off, at most max bytes (for
+// none or too many, as many as fit), at most FILECMD_MAX, or less where
+// the frontend's mailbox, which takes outmax, could not take the reply:
+// in base64 (binary), as is and cut anywhere, else as text, cleaned as
+// tool output is and cut before a character the end may cut short. Read
+// in pieces of FS_PIECE, on a worker (c) with a heartbeat before each.
+struct FilePart {
+    Str text;    // as the reply carries it
+    i64 next;    // where the next part begins
+    i64 size;    // the file's
+    b32 more;    // anything after it
+    i32 err;     // READ_*
+    b32 marked;  // on a worker, the file came under a mark meanwhile
+};
+
+static FilePart filepart(Os *os, iz outmax, Arena *a, Str real, i64 off, i64 max,
+                         b32 binary, FsCall *c = 0)
+{
+    // Every byte may be escaped, or base64 takes 4 for 3
+    iz most = outmax / (binary ? 2 : 8);
+    most = most<(iz)FILECMD_MAX ? most : (iz)FILECMD_MAX;
+    max  = max<1 || max>most ? most : max;
+
+    FilePart r    = {};
+    u8      *buf  = allocbytes(a, (iz)max);
+    iz       got  = 0;
+    for (;;) {
+        if (c && !fsat(c, real)) {
+            r.marked = 1;
+            r.err    = READ_IO;
+            return r;
+        }
+        Arena t    = *a;  // for the piece, copied into buf
+        iz    want = (iz)max - got;
+        want = want<(iz)FS_PIECE ? want : (iz)FS_PIECE;
+        Read  rd   = os_readat(os, &t, real, off+got, want);
+        if (rd.err != READ_OK) {
+            r.err = rd.err;
+            return r;
+        }
+        copybytes(buf+got, rd.data.data, rd.data.len);
+        got   += rd.data.len;
+        r.size = rd.size;
+        if (rd.data.len<want || got==max) {
+            break;
+        }
+    }
+    Str data = {buf, got};
+    r.more = off+data.len < r.size;
+    if (r.more && !binary) {
+        // Before any character at the end, which may be cut short
+        iz i = data.len - 1;
+        for (; i>0 && data.len-i<4 && (data[i]&0xc0)==0x80; i--) {}
+        data.len = i>0 && data[i]>=0x80 ? i : data.len;
+    }
+    r.text = binary ? base64(a, data) : cleanoutput(a, data);
+    r.next = off + data.len;
+    return r;
+}
+
+// It stays on the engine thread: it reads in a session's own folder,
+// which that session's tools touch too.
 static void cmdfile(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
 {
     Os *os     = e->os;
@@ -19622,42 +25408,203 @@ static void cmdfile(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
     i64 off    = jsonint(jsonget(j, "off"), 0);
     i64 max    = jsonint(jsonget(j, "max"), FILECMD_MAX);
     b32 binary = jsonstr(jsonget(j, "encoding")) == "base64";
-    // Every byte may be escaped, or base64 takes 4 for 3
-    iz  most   = mailmax(e->out) / (binary ? 2 : 8);
-    most = most<(iz)FILECMD_MAX ? most : (iz)FILECMD_MAX;
-    max  = max<1 || max>most ? most : max;
 
     Str real = off<0 ? Str{} : pathinside(os, &scratch, s->dir, path);
     if (!real.data) {
         reply(e, scratch, id, 0, "no such file in the session's directory", s->sid);
         return;
     }
-    Read rd = os_readat(os, &scratch, real, off, (iz)max);
-    if (rd.err != READ_OK) {
-        reply(e, scratch, id, 0, rd.err==READ_NOTFOUND ? Str("no such file")
-                                                       : Str("cannot read the file"), s->sid);
+    FilePart p = filepart(os, mailmax(e->out), &scratch, real, off, max, binary);
+    if (p.err != READ_OK) {
+        reply(e, scratch, id, 0, p.err==READ_NOTFOUND ? Str("no such file")
+                                                      : Str("cannot read the file"), s->sid);
         return;
     }
-    Str data = rd.data;
-    b32 more = off+data.len < rd.size;
-    if (more && !binary) {
-        // Before any character at the end, which may be cut short
-        iz i = data.len - 1;
-        for (; i>0 && data.len-i<4 && (data[i]&0xc0)==0x80; i--) {}
-        data.len = i>0 && data[i]>=0x80 ? i : data.len;
-    }
 
-    Str   text = binary ? base64(&scratch, data) : cleanoutput(&scratch, data);
-    Buf   b(&scratch, 256 + 6*text.len);
+    Buf   b(&scratch, 256 + 6*p.text.len);
     EvOut w = evbegin(&b, s->sid, 0, os_time(os), EV_REPLY);
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", 1);
     putstrkey(&w.json, "path", path);
-    putstrkey(&w.json, binary ? Str("data") : Str("text"), text);
-    putintkey(&w.json, "off", off + data.len);
-    putintkey(&w.json, "size", rd.size);
-    putintkey(&w.json, "more", more);
+    putstrkey(&w.json, binary ? Str("data") : Str("text"), p.text);
+    putintkey(&w.json, "off", p.next);
+    putintkey(&w.json, "size", p.size);
+    putintkey(&w.json, "more", p.more);
     emit(e, evend(&w));
+}
+
+// fs.read, fs.stat and dir run on fswork's workers (fscmd), so that a
+// path on a dead mount stops no thread of the engine's. A worker builds
+// the whole reply line through c->mem; the engine thread emits it, or
+// says why the job did not run (enginefs's fsreply). Their replies may
+// come before those of commands sent earlier.
+
+// A path a frontend gave fs.read or fs.stat, on this machine: a leading
+// ~ the home directory, else absolute, normalized; else err says why.
+// A device's, or one that may reach over the network (Windows), is bad
+// too, before anything opens it: on Windows a stat opens the path, and
+// whatever a link along it names, so os_linkfar walks the links first
+// without opening their targets. On a worker (c), its heartbeat comes
+// first, and a path under a mark goes no further.
+struct FsPath {
+    Str path;
+    Str err;     // null if none
+    b32 bad;     // a device or the network's
+    b32 marked;  // under a mark (fsat): the file system is not responding
+};
+
+static FsPath fspath(FsEnv *v, Arena *a, Str path, FsCall *c = 0)
+{
+    FsPath   r  = {};
+    HomePath hp = tildepath(a, path, v->home, HOST_WINDOWS);
+    if (!path.len) {
+        r.err = "path is required";
+    } else if (hp.err.len) {
+        r.err = hp.err;
+    } else if (!pathroot(hp.path, HOST_WINDOWS)) {
+        r.err = "the path must be absolute, or begin with ~";
+    } else {
+        r.path = normpath(a, hp.path, ".", HOST_WINDOWS);
+        r.bad  = devicepath(r.path, HOST_WINDOWS) || netpath(r.path, HOST_WINDOWS);
+        if (!r.bad && c && !fsat(c, r.path, 1)) {
+            r.marked = 1;
+        } else if (!r.bad) {
+            r.bad = os_linkfar(v->os, *a, r.path);
+        }
+    }
+    return r;
+}
+
+// fs.read {path, off?, max?}: part of any file on this machine, for a
+// frontend showing files on another computer: from off (0), up to max
+// bytes, or FILECMD_MAX, or less where the frontend's mailbox could not
+// take the reply, always in base64 (data), cut anywhere: text cleaned
+// here would break a CRLF split between parts, and JSON would mangle
+// bytes that are not UTF-8. The reply has the path as given, real, what
+// it resolves to, links followed, the file's size and mtime (epoch ms),
+// off where the next part begins, and more:1 if there is more after it.
+// Only a regular file is read: not a folder, a device, a FIFO, nor a
+// network path (Windows). Like dir, it needs no session: the client may
+// list any folder already, and open a shell (term.open). The reply is
+// dated before the stat, so that a write during the read counts as a
+// change.
+static Str fsdoread(FsCall *c, Json *j)
+{
+    FsEnv *v   = (FsEnv *)c->ctx;
+    Os    *os  = v->os;
+    Arena *a   = c->mem;
+    i64    id  = jsonint(jsonget(j, "id"), 0);
+    Str    raw = jsonstr(jsonget(j, "path"));
+    i64    off = jsonint(jsonget(j, "off"), 0);
+    i64    max = jsonint(jsonget(j, "max"), FILECMD_MAX);
+    FsPath p   = fspath(v, a, raw, c);
+    if (p.err.len) {
+        return replyline(a, {}, os_time(os), id, 0, p.err);
+    } else if (off < 0) {
+        return replyline(a, {}, os_time(os), id, 0, "off must not be negative");
+    } else if (p.bad) {
+        return replyline(a, {}, os_time(os), id, 0, "not a regular file");
+    } else if (p.marked) {
+        return replyline(a, {}, os_time(os), id, 0, fsstuck);
+    }
+    Str real = os_realpath(os, a, p.path);
+    if (real.data && !fsat(c, real)) {
+        return replyline(a, {}, os_time(os), id, 0, fsstuck);
+    } else if (real.data && (devicepath(real, HOST_WINDOWS) || netpath(real, HOST_WINDOWS))) {
+        return replyline(a, {}, os_time(os), id, 0, "not a regular file");
+    }
+    i64  ts = os_time(os);
+    Stat st = real.data ? os_stat(os, *a, real) : Stat{};
+    if (st.type != STAT_FILE) {
+        return replyline(a, {}, os_time(os), id, 0,
+                         st.type==STAT_MISSING ? Str("no such file") :
+                         st.type==STAT_DIR     ? Str("that is a folder") :
+                                                 Str("not a regular file"));
+    }
+    FilePart f = filepart(os, v->outmax, a, real, off, max, 1, c);
+    if (f.err != READ_OK) {
+        return replyline(a, {}, os_time(os), id, 0,
+                         f.marked              ? fsstuck :
+                         f.err==READ_NOTFOUND  ? Str("no such file") :
+                         f.err==READ_NOTFILE   ? Str("not a regular file") :
+                                                 Str("cannot read the file"));
+    }
+
+    Buf   b(a, 256 + 6*(raw.len + real.len) + f.text.len);
+    EvOut w = evbegin(&b, {}, 0, ts, EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putstrkey(&w.json, "path", raw);
+    putstrkey(&w.json, "real", real);
+    putintkey(&w.json, "size", f.size);
+    putintkey(&w.json, "mtime", st.mtime);
+    putintkey(&w.json, "off", f.next);
+    putintkey(&w.json, "more", f.more);
+    putstrkey(&w.json, "data", f.text);
+    return evend(&w);
+}
+
+// fs.stat {paths}: what each of at most FSSTAT_MAX paths on this machine
+// is, in order, as fs.read takes them: stats, each {type} of "file",
+// "dir", "other" (a device, a FIFO), "missing", or "bad" (relative,
+// ~user, a device's name or a network path on Windows), and for a file
+// or folder its size and mtime (epoch ms), links followed. A path under
+// a mark, on a file system that stopped responding (fswork.cpp), is
+// "bad" too, so that one dead path fails none of the others; but when
+// every path is, the reply is that error, as when the job is refused.
+static Str fsdostat(FsCall *c, Json *j)
+{
+    FsEnv *v     = (FsEnv *)c->ctx;
+    Os    *os    = v->os;
+    i64    id    = jsonint(jsonget(j, "id"), 0);
+    Json  *paths = jsonget(j, "paths");
+    iz     n     = jsonlen(paths);
+    Buf    b(c->mem, 256 + 64*n);
+    EvOut  w = evbegin(&b, {}, 0, os_time(os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putkey(&w.json, "stats");
+    putarray(&w.json);
+    iz marked = 0;
+    for (iz i = 0; i < n; i++) {
+        Arena  a    = *c->mem;
+        Json  *path = jsonat(paths, i);
+        FsPath p    = path->type==JSON_STRING ? fspath(v, &a, jsonstr(path), c) : FsPath{};
+        Stat   st   = {};
+        Str    type = "bad";
+        marked += p.marked;
+        if (p.path.len && !p.bad && !p.marked) {
+            Str real = os_realpath(os, &a, p.path);
+            if (real.data && !fsat(c, real)) {
+                marked++;
+                st.type = -1;
+            } else if (!real.data) {
+                // Missing, or a link to nothing; else unknowable here
+                st.type = os_stat(os, a, p.path).type==STAT_MISSING ? STAT_MISSING
+                                                                     : STAT_OTHER;
+            } else if (devicepath(real, HOST_WINDOWS) || netpath(real, HOST_WINDOWS)) {
+                st.type = -1;
+            } else {
+                st = os_stat(os, a, real);
+            }
+            type = st.type==STAT_FILE    ? Str("file")    :
+                   st.type==STAT_DIR     ? Str("dir")     :
+                   st.type==STAT_MISSING ? Str("missing") :
+                   st.type==STAT_OTHER   ? Str("other")   : Str("bad");
+        }
+        putobject(&w.json);
+        putstrkey(&w.json, "type", type);
+        if (st.type==STAT_FILE || st.type==STAT_DIR) {
+            putintkey(&w.json, "size", st.size);
+            putintkey(&w.json, "mtime", st.mtime);
+        }
+        putend(&w.json);
+    }
+    putend(&w.json);
+    if (n && marked==n) {
+        return replyline(c->mem, {}, os_time(os), id, 0, fsstuck);
+    }
+    return evend(&w);
 }
 
 // dir {path, dirs?}: the entries of a directory on this machine, for a
@@ -19668,35 +25615,37 @@ static void cmdfile(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
 // the user knows. At most DIRCMD_MAX entries and DIRCMD_BYTES of names,
 // fewer where the frontend's mailbox could not take them, in no order,
 // with more:1 if any were left out. The reply's path is as given.
-static void cmddir(Engine *e, Arena scratch, i64 id, Json *j)
+static Str fsdolist(FsCall *c, Json *j)
 {
-    Os      *os   = e->os;
+    FsEnv   *v    = (FsEnv *)c->ctx;
+    Os      *os   = v->os;
+    Arena   *a    = c->mem;
+    i64      id   = jsonint(jsonget(j, "id"), 0);
     Str      path = jsonstr(jsonget(j, "path"));
     b32      dirs = jsonflag(jsonget(j, "dirs"), 0);
-    HomePath hp   = tildepath(&scratch, path, e->home, HOST_WINDOWS);
+    HomePath hp   = tildepath(a, path, v->home, HOST_WINDOWS);
     if (!path.len) {
-        reply(e, scratch, id, 0, "path is required", {});
-        return;
+        return replyline(a, {}, os_time(os), id, 0, "path is required");
     } else if (hp.err.len) {
-        reply(e, scratch, id, 0, hp.err, {});
-        return;
+        return replyline(a, {}, os_time(os), id, 0, hp.err);
     } else if (!pathroot(hp.path, HOST_WINDOWS)) {
-        reply(e, scratch, id, 0, "the path must be absolute, or begin with ~", {});
-        return;
+        return replyline(a, {}, os_time(os), id, 0, "the path must be absolute, or begin with ~");
+    } else if (!fsat(c, normpath(a, hp.path, ".", HOST_WINDOWS), 1)) {
+        return replyline(a, {}, os_time(os), id, 0, fsstuck);
     }
-    Listing l = os_listall(os, &scratch, hp.path, dirs, DIRCMD_MAX);
+    Listing l = os_listall(os, a, hp.path, dirs, DIRCMD_MAX, fsbeat, c);
     if (!l.ok) {
-        i32 type = os_stat(os, scratch, hp.path).type;
-        reply(e, scratch, id, 0, type==STAT_MISSING ? Str("no such directory") :
-                                 type!=STAT_DIR     ? Str("not a directory")   :
-                                                      Str("cannot list the directory"), {});
-        return;
+        i32 type = os_stat(os, *a, hp.path).type;
+        return replyline(a, {}, os_time(os), id, 0,
+                         type==STAT_MISSING ? Str("no such directory") :
+                         type!=STAT_DIR     ? Str("not a directory")   :
+                                              Str("cannot list the directory"));
     }
 
     // Every byte of a name may be escaped
-    iz budget = mailmax(e->out) / 8;
+    iz budget = v->outmax / 8;
     budget = budget<(iz)DIRCMD_BYTES ? budget : (iz)DIRCMD_BYTES;
-    Buf   b(&scratch, 256 + 6*budget + 32*l.len);
+    Buf   b(a, 256 + 6*budget + 32*l.len);
     EvOut w = evbegin(&b, {}, 0, os_time(os), EV_REPLY);
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", 1);
@@ -19718,7 +25667,171 @@ static void cmddir(Engine *e, Arena scratch, i64 id, Json *j)
     }
     putend(&w.json);
     putintkey(&w.json, "more", more);
-    emit(e, evend(&w));
+    return evend(&w);
+}
+
+enum : i32 {
+    FSK_READ = 1,
+    FSK_STAT,
+    FSK_LIST,
+};
+
+// A worker's entry: the command as fscmd made it, parsed and run.
+static void fsengine(FsCall *c)
+{
+    JsonDoc d = jsonparse(c->mem, c->arg);
+    switch (c->kind) {
+    case FSK_READ: c->out = fsdoread(c, d.root); break;
+    case FSK_STAT: c->out = fsdostat(c, d.root); break;
+    case FSK_LIST: c->out = fsdolist(c, d.root); break;
+    }
+}
+
+// Every reply to fs.read, fs.stat or dir, from the engine thread.
+// Unlike other replies, which come in order with a status that flushes
+// out those that went missing, one dropped from a full mailbox would
+// leave its frontend waiting, so its id is kept for fsresend to fail
+// it once there is room. A refusal (err) goes this way too.
+static void fspost(Engine *e, Arena scratch, i64 id, Str line, Str err)
+{
+    if (err.len || !line.len) {
+        err  = err.len ? err : Str("cannot read the file");
+        line = replyline(&scratch, {}, os_time(e->os), id, 0, err);
+    }
+    if (!mailpost(e->out, MAIL_OUT, 0, line, 0)) {
+        if (e->nfslost == FSLOST_MAX) {
+            e->nfslost--;  // the oldest: the host gives up on it too
+            for (i32 i = 0; i < e->nfslost; i++) {
+                e->fslost[i] = e->fslost[i+1];
+            }
+        }
+        e->fslost[e->nfslost++] = id;
+    }
+}
+
+// A job's end, on the engine thread: its reply line, else why it did
+// not run or was given up.
+static void fsreply(void *owner, FsJob *job, Arena scratch)
+{
+    fspost((Engine *)owner, scratch, job->put.id, job->out, job->err);
+}
+
+// Fail the fs replies dropped (fsreply), in order, as far as the
+// mailbox takes them now: after its consumer's next take.
+static void fsresend(Engine *e, Arena scratch)
+{
+    i32 sent = 0;
+    for (; sent < e->nfslost; sent++) {
+        Arena a    = scratch;
+        Str   line = replyline(&a, {}, os_time(e->os), e->fslost[sent], 0,
+                               "the reply was lost: try again");
+        if (!mailpost(e->out, MAIL_OUT, 0, line, 0)) {
+            break;
+        }
+    }
+    e->nfslost -= sent;
+    for (i32 i = 0; i < e->nfslost; i++) {
+        e->fslost[i] = e->fslost[i+sent];
+    }
+}
+
+static FsPool *enginefs(Engine *e)
+{
+    if (!e->fsenv.os) {
+        e->fsenv.os     = e->os;
+        e->fsenv.home   = e->home;
+        e->fsenv.outmax = mailmax(e->out);
+    }
+    if (!e->fs) {
+        e->fs = fsnew(e->os, &e->perm, e->in, MAIL_FS, e, fsreply);
+    }
+    return e->fs;
+}
+
+// A path's mark path, as fsput compares it: tildepath, then normalized,
+// strings alone, since the engine thread touches no file system for
+// these commands; null for one that has none (relative, ~user, empty).
+static Str fsmarkpath(Engine *e, Arena *a, Str path)
+{
+    HomePath hp = tildepath(a, path, e->home, HOST_WINDOWS);
+    if (!path.len || hp.err.len || !pathroot(hp.path, HOST_WINDOWS)) {
+        return {};
+    }
+    return normpath(a, hp.path, ".", HOST_WINDOWS);
+}
+
+// fs.read, fs.stat or dir, to a worker: what it needs, made anew from
+// the command (so that a worker never parses more than that), with the
+// paths it goes to; refused at once with why, as when every path lies
+// on a file system that stopped responding (fswork.cpp).
+static void fscmd(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j, Str line)
+{
+    if (line.len > FS_ARGMAX) {
+        fspost(e, scratch, id, {}, "command too long");
+        return;
+    }
+    FsPool *fs  = enginefs(e);
+    Buf     b(&scratch, 256 + 6*line.len);
+    JsonOut o   = {&b};
+    FsPut   put = {};
+    put.id  = id;
+    put.run = fsengine;
+    put.ctx = &e->fsenv;
+    putobject(&o);
+    putintkey(&o, "id", id);
+    if (cmd == CMD_FSSTAT) {
+        Json *paths = jsonget(j, "paths");
+        iz    n     = jsonlen(paths);
+        if (paths->type != JSON_ARRAY) {
+            fspost(e, scratch, id, {}, "paths is required");
+            return;
+        } else if (n > FSSTAT_MAX) {
+            fspost(e, scratch, id, {}, "at most 64 paths at a time");
+            return;
+        }
+        put.kind = FSK_STAT;
+        putkey(&o, "paths");
+        putarray(&o);
+        for (Json *p = paths->child; p; p = p->next) {
+            Str path = jsonstr(p);
+            if (p->type!=JSON_STRING || path.len>FS_PATHMAX) {
+                putnull(&o);  // bad
+                continue;
+            }
+            putstr(&o, path);
+            Str mark = fsmarkpath(e, &scratch, path);
+            if (mark.len) {
+                put.paths = push(&scratch, put.paths, mark);
+            }
+        }
+        putend(&o);
+    } else {
+        Str path = jsonstr(jsonget(j, "path"));
+        if (path.len > FS_PATHMAX) {
+            fspost(e, scratch, id, {}, "the path is too long");
+            return;
+        }
+        putstrkey(&o, "path", path);
+        if (cmd == CMD_FSREAD) {
+            put.kind = FSK_READ;
+            putintkey(&o, "off", jsonint(jsonget(j, "off"), 0));
+            putintkey(&o, "max", jsonint(jsonget(j, "max"), FILECMD_MAX));
+        } else {
+            put.kind  = FSK_LIST;
+            put.exact = 1;
+            putintkey(&o, "dirs", jsonflag(jsonget(j, "dirs"), 0));
+        }
+        Str mark = fsmarkpath(e, &scratch, path);
+        if (mark.len) {
+            put.paths = push(&scratch, put.paths, mark);
+        }
+    }
+    putend(&o);
+    put.arg = finish(&b);
+    Str why = {};
+    if (!fsput(fs, &put, &why, scratch)) {
+        fspost(e, scratch, id, {}, why);
+    }
 }
 
 // An entry, then its subagents under it, each with its depth there.
@@ -19730,12 +25843,16 @@ static void listput(Engine *e, JsonOut *w, Slice<ListEntry> list, iz i, i32 dept
     }
     en->shown = 1;
     Session *live = findsession(e, en->sid);
-    Str      state = live ? statenames[live->state] : en->parked ? Str("idle")
-                                                                 : Str("closed");
+    i32      st    = live && !live->aside ? live->state : (i32)S_IDLE;  // as live
+    Str      state = live ? statenames[st] : en->parked ? Str("idle")
+                                                        : Str("closed");
     putobject(w);
     putstrkey(w, "sid", en->sid);
     putstrkey(w, "title", en->title);
     putstrkey(w, "cwd", en->cwd);
+    if (en->root.len && en->root!=en->cwd) {
+        putstrkey(w, "root", en->root);  // else the cwd is its project's
+    }
     if (en->nofolder) {
         putintkey(w, "nofolder", 1);
     }
@@ -19854,14 +25971,16 @@ static void cmdrename(Engine *e, Arena scratch, i64 id, Json *j)
     emit(e, evend(&w));
 }
 
-// archive {sid, on}, group {sid, name} and draft {sid, text}: what is
-// kept beside a session's log (sidecars), set whether it is open here
-// or not, and never waking it if parked. Archived (on, 1 if absent) is
-// for a frontend to set the session aside, its subagents with it. A
+// archive {sid, on}, group {sid, name} and draft {sid, text, typing}:
+// what is kept beside a session's log (sidecars), set whether it is open
+// here or not, and never waking it if parked. Archived (on, 1 if absent)
+// is for a frontend to set the session aside, its subagents with it. A
 // group is named by one line of text, and null or empty leaves it. A
 // draft is a frontend's unsent prompt, which open returns, and prompt
 // and steer remove; the last to write it wins, as two frontends may
-// each have the session open. Empty text removes it.
+// each have the session open. Empty text removes it. Typing (1) says
+// the user paused in typing it, which may warm the built-in model for
+// the session's next turn (warmstart).
 static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
 {
     Str sid = jsonstr(jsonget(j, "sid"));
@@ -19883,15 +26002,9 @@ static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
     case CMD_GROUP: {
         Json *n    = jsonget(j, "name");
         Str   name = trim(jsonstr(n));
-        b32   ok   = n->type==JSON_STRING || n->type==JSON_NULL;
-        for (iz i = 0; ok && i<name.len; i++) {
-            ok = name[i]>=0x20 && name[i]!=0x7f;
-        }
-        if (!ok) {
-            err = "name must be one line of text, or null to leave the group";
-        } else if (name.len > GROUP_MAX) {
-            err = "a group's name is at most 120 bytes";
-        } else {
+        Str   bad  = "name must be one line of text, or null to leave the group";
+        err = n->type!=JSON_STRING && n->type!=JSON_NULL ? bad : groupwhy(name, bad);
+        if (!err.len) {
             err = sidecarput(e, scratch, sid, "group", name.len ? name : Str{});
         }
     } break;
@@ -19907,6 +26020,10 @@ static void cmdsidecar(Engine *e, Arena scratch, i64 id, i32 cmd, Json *j)
             err = "no such session";
         } else if (!sidecarwrite(e, scratch, sid, "draft", text.len ? text : Str{})) {
             err = "cannot write the session's files";
+        }
+        Session *s = err.len ? 0 : findsession(e, sid);
+        if (s && jsonflag(jsonget(j, "typing"), 0)) {
+            warmstart(s, scratch, text);  // a pause in typing it
         }
     } break;
     }
@@ -19965,6 +26082,12 @@ static void cmdmodel(Engine *e, Arena scratch, i64 id, Json *j)
     if (planask) {
         cool(s);  // the old model's lane need not wait for this one
     }
+    if (s->purpose == REQ_WARM) {
+        asideend(s, scratch);  // its request is the old model's
+    }
+    if (probe.kind!=EP_BUILTIN || (probe.name.len ? probe.name : probe.url)!=s->blwhich) {
+        blforget(s, scratch);  // off the built-in endpoint: its sequence is dead
+    }
     usetarget(s, t.which, t.model);
     s->home      = clone(&s->perm, t.which);
     s->homemodel = s->model;
@@ -19984,9 +26107,16 @@ static void cmdmodel(Engine *e, Arena scratch, i64 id, Json *j)
     s->thinkfrom = s->log.seq;
     s->ctxhint   = s->mc.ctx;
     sidecarput(e, scratch, sid, "model", s->model);
+    i32 effort   = s->effort;
+    b32 effdrop  = effortsync(s, scratch, 0);
 
     // What the new model's settings would change, were they not frozen
     Buf note(&scratch, 512);
+    if (effdrop) {
+        print(&note, "Effort is this model's own again: it takes no ");
+        print(&note, effortnames[effort]);
+        print(&note, ". ");
+    }
     if (s->mc.edit != s->te.edit) {
         print(&note, "The edit tool keeps the session's format, ");
         print(&note, editnames[s->te.edit]);
@@ -20103,6 +26233,121 @@ static Shell shellprog(Engine *e, Arena *perm, Arena scratch, b32 win)
     return sh;
 }
 
+// The effort record's fields as one string, to tell whether the choices
+// changed since it was logged (effortsync).
+static Str effortkey(Arena *a, Json *j)
+{
+    Str k[] = {"effort", "default", "levels", "off"};
+    Buf b(a, 128);
+    for (iz i = 0; i < countof(k); i++) {
+        print(&b, jsonstr(jsonget(j, k[i])));
+        putbyte(&b, '\n');
+    }
+    return finish(&b);
+}
+
+// Log the session's effort, and what a frontend shows of it: the model's
+// own default ([model] effort, else empty: none sent), the levels its
+// requests can carry (effortlevels), and off, why there are none. Only
+// when that changed since it was last logged, as for another model, a
+// configuration loaded again, or a wire learned by discovery (Copilot),
+// unless the user just picked it (by). A pick the model cannot carry
+// goes back to its own: returns whether it did.
+static b32 effortsync(Session *s, Arena scratch, b32 byuser)
+{
+    if (s->readonly || !s->log.ok) {
+        return 0;
+    }
+    Str off    = {};
+    Str levels = effortlevels(&scratch, &s->mc, s->ep.wire, &off);
+    b32 drop   = s->effort>0 && !effortin(levels, effortnames[s->effort]);
+    s->effort  = drop ? 0 : s->effort;
+
+    Buf   b(&scratch, 256 + s->mc.effort.len + levels.len + off.len);
+    EvOut w = sbegin(s, &b, EV_EFFORT);
+    putstrkey(&w.json, "effort", effortnames[s->effort]);
+    putstrkey(&w.json, "default", s->mc.effort);
+    putstrkey(&w.json, "levels", levels);
+    if (off.len) {
+        putstrkey(&w.json, "off", off);
+    }
+    if (byuser) {
+        putstrkey(&w.json, "by", "user");
+    }
+    // As effortkey makes it of the record
+    Arena a = scratch;
+    Buf   kb(&a, 256 + s->mc.effort.len + levels.len + off.len);
+    print(&kb, effortnames[s->effort]);
+    putbyte(&kb, '\n');
+    print(&kb, s->mc.effort);
+    putbyte(&kb, '\n');
+    print(&kb, levels);
+    putbyte(&kb, '\n');
+    print(&kb, off);
+    putbyte(&kb, '\n');
+    Str key = finish(&kb);
+    if (!byuser && key==s->effinfo) {
+        return drop;  // the record begun in b goes unsent
+    }
+    s->effinfo = clone(&s->perm, key);
+    ssend(s, &w);
+    return drop;
+}
+
+// effort {sid, effort}: the session's effort from here on, one of the
+// levels its effort record lists, or "" for its model's own ([model]
+// effort, else none sent). At any time: the next request carries it.
+// Only the session's own model's requests do, and its compactor's and
+// titler's where they are that model, so that the cache serves them; a
+// fallback's carry it if they can. A change can cost a cache miss on
+// Anthropic. The reply names the effort.
+static void cmdeffort(Engine *e, Arena scratch, i64 id, Json *j)
+{
+    Str sid   = jsonstr(jsonget(j, "sid"));
+    Str level = trim(jsonstr(jsonget(j, "effort")));
+    if (!validsid(sid)) {
+        reply(e, scratch, id, 0, "invalid session id", {});
+        return;
+    }
+    b32      transient = 0;
+    Session *s         = borrow(e, scratch, sid, &transient);
+    Str      err       = !s          ? Str("no such session") :
+                         s->readonly ? Str("open in another process") : Str{};
+    i32      ix        = effortindex(level);
+    if (!err.len) {
+        Str off    = {};
+        Str levels = effortlevels(&scratch, &s->mc, s->ep.wire, &off);
+        if (ix>0 && off.len) {
+            err = concat(&scratch, "no effort to pick for this model: ", off);
+        } else if (ix<0 || (ix>0 && !effortin(levels, level))) {
+            err = concat(&scratch, concat(&scratch, "not an effort this model takes: ",
+                                          level), concat(&scratch, " (it takes ",
+                                          concat(&scratch, levels, ")")));
+        }
+    }
+    if (err.len) {
+        if (transient) {
+            forget(e, s);
+        }
+        reply(e, scratch, id, 0, err, sid);
+        return;
+    }
+
+    s->effort = ix;
+    effortsync(s, scratch, 1);
+
+    Buf   b(&scratch, 256);
+    EvOut w = evbegin(&b, sid, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+    putstrkey(&w.json, "effort", effortnames[s->effort]);
+    Str line = evend(&w);  // in scratch, before s may go
+    if (transient) {
+        forget(e, s);
+    }
+    emit(e, line);
+}
+
 // shell {sid, shell}: the shell the agent's commands run in from here
 // on, by name as shellnamed takes one, but no bare program: when the
 // session could switch its model (cmdmodel). The shell record keeps it,
@@ -20144,12 +26389,15 @@ static void cmdshell(Engine *e, Arena scratch, i64 id, Json *j)
         return;
     }
 
-    s->te.shell      = sh;
-    s->te.shell.name = clone(&s->perm, sh.name);
-    s->te.shell.path = clone(&s->perm, sh.path);
-    s->te.shell.desc = clone(&s->perm, sh.desc);
-    s->shellmiss     = {};
-    s->shelluser     = 1;
+    s->te.shell       = sh;
+    s->te.shell.name  = clone(&s->perm, sh.name);
+    s->te.shell.path  = clone(&s->perm, sh.path);
+    s->te.shell.desc  = clone(&s->perm, sh.desc);
+    s->te.shell.tools = clone(&s->perm, sh.tools);
+    s->te.shell.root  = clone(&s->perm, sh.root);
+    s->shellmiss      = {};
+    s->shelluser      = 1;
+    s->shcwd = s->shpwd = s->shenv = {};  // a fresh start, as on replay
     {
         Arena a = scratch;
         Buf   b(&a, 256 + sh.name.len + sh.path.len);
@@ -20231,6 +26479,10 @@ static void putshell(JsonOut *w, Str name, Shell *sh, Str err)
         putstrkey(w, "path", sh->path);
         putstrkey(w, "kind", shellkinds[sh->kind]);
     }
+    if (sh->path.len && sh->kind==SHELL_BUILTIN) {
+        putkey(w, "exports");  // they carry, not only cd
+        putbool(w, sh->exports);
+    }
     if (sh->desc.len) {
         putstrkey(w, "desc", sh->desc);
     }
@@ -20278,12 +26530,304 @@ static void cmdshells(Engine *e, Arena scratch, i64 id)
             putshell(&w.json, kw[i], &sh, {});
         }
     }
+    {
+        b32 dup = 0;
+        for (iz k = 0; k < names.len; k++) {
+            dup |= builtinkw(names[k]);
+        }
+        Str   epath = enginepath(e, &tmp, win);
+        Shell sh    = dup ? Shell{} : builtinshell(e, &scratch, tmp, epath, win);
+        if (sh.path.len) {
+            putshell(&w.json, BUILTIN_NAME, &sh, {});
+        }
+    }
     Shell prog = shellprog(e, &scratch, tmp, win);
     if (prog.path.len) {
         putshell(&w.json, prog.name, &prog, {});
     }
     putend(&w.json);
     emit(e, evend(&w));
+}
+
+// The Permissions pane (grants and grant)
+//
+// The pane lists a session's workspace, its grants and its denies, and
+// changes the grants and denies. Its changes reach the session's whole
+// tree in memory, as an "always" does (usergrant, userrevoke, userdeny),
+// and the agent hears of them before its next request (grantheed).
+// They hold the file tools, never the shell.
+
+// Whether a write grant's path holds one of the configuration's files,
+// other than as the file itself: those still ask (cfggranted).
+static b32 grantholdscfg(Session *s, Arena scratch, Str path)
+{
+    Config *c = s->e->cfg;
+    if (!c || !c->path.len) {
+        return 0;
+    }
+    b32 win  = s->te.windows;
+    Str real = cfgreal(s, &scratch, path);
+    for (iz i = 0; i < c->watch.len; i++) {
+        Str f = cfgreal(s, &scratch, c->watch[i]);
+        if (!cfgsame(s, f, real) && within(real, f, win)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// grants {sid}: the session's permissions, as the pane lists them.
+static void cmdgrants(Engine *e, Session *s, Arena scratch, i64 id)
+{
+    Slice<WsRoot> ws = wsroots(s, &scratch);
+    Buf   b(&scratch, 1<<14);
+    EvOut w = evbegin(&b, s->sid, 0, os_time(e->os), EV_REPLY);
+    putintkey(&w.json, "id", id);
+    putintkey(&w.json, "ok", 1);
+
+    putkey(&w.json, "roots");
+    putarray(&w.json);
+    for (iz i = 0; i < ws.len; i++) {
+        putobject(&w.json);
+        putstrkey(&w.json, "path", normpath(&scratch, s->cwd, ws[i].path, s->te.windows));
+        putstrkey(&w.json, "access", ws[i].flags&ROOT_READ ? Str("read") : Str("write"));
+        putstrkey(&w.json, "why", ws[i].why);
+        putend(&w.json);
+    }
+    putend(&w.json);
+
+    putkey(&w.json, "grants");
+    putarray(&w.json);
+    for (iz i = 0; i < s->grants.len; i++) {
+        Grant g = s->grants[i];
+        putobject(&w.json);
+        putgrant(&w.json, g);
+        if (g.pane) {
+            putintkey(&w.json, "pane", 1);
+        }
+        if (grantispath(g) && g.write) {
+            if (cfgfile(s, scratch, g.path)) {
+                putintkey(&w.json, "config", 1);
+            } else if (grantholdscfg(s, scratch, g.path)) {
+                putintkey(&w.json, "holds_config", 1);
+            }
+        }
+        putend(&w.json);
+    }
+    putend(&w.json);
+
+    putkey(&w.json, "denies");
+    putarray(&w.json);
+    for (iz i = 0; i < s->denies.len; i++) {
+        putstr(&w.json, s->denies[i]);
+    }
+    putend(&w.json);
+
+    // What else may be granted here, each kind's offer
+    putkey(&w.json, "offers");
+    putobject(&w.json);
+    putkey(&w.json, "desktop");
+    putbool(&w.json, !(s->te.deny & TOOL_OFFMASK));
+    putkey(&w.json, "mcp");
+    putarray(&w.json);
+    for (iz i = 0; i < s->mcpsrvs.len; i++) {
+        putstr(&w.json, s->mcpsrvs[i]->name);
+    }
+    putend(&w.json);
+    putkey(&w.json, "search");
+    putbool(&w.json, !(s->te.deny & (u32)1<<TOOL_WEBSEARCH));
+    putkey(&w.json, "fetch");
+    putbool(&w.json, !(s->te.deny & (u32)1<<TOOL_WEBFETCH));
+    putkey(&w.json, "webask");  // false: [web] ask = false, nothing asks
+    putbool(&w.json, cfgbool(trim(cfgget(e->cfg, "web", "", "ask", 0))) != 0);
+    putkey(&w.json, "containers");
+    putbool(&w.json, !(s->te.deny & (u32)1<<TOOL_TASK) && farctrok(e, scratch));
+    putkey(&w.json, "images");
+    putarray(&w.json);
+    Slice<Str> imgs = ctrimagelist(&scratch, cfgget(e->cfg, "container", "", "images", 0));
+    for (iz i = 0; i < imgs.len; i++) {
+        putstr(&w.json, imgs[i]);
+    }
+    putend(&w.json);
+    putend(&w.json);
+    emit(e, evend(&w));
+}
+
+// A path the pane names: absolute, normalized, "~" for the home
+// directory. Null, with err set, if it may not be granted or denied.
+static Str grantpath(Session *s, Arena *a, Str raw, Str *err)
+{
+    Engine  *e   = s->e;
+    b32      win = s->te.windows;
+    HomePath hp  = tildepath(a, trim(raw), e->home, win);
+    if (hp.err.len) {
+        *err = hp.err;
+        return {};
+    } else if (!hp.path.len || cut(hp.path, 0).ok) {
+        *err = "path is required";
+        return {};
+    }
+    Str path = win ? msysdrive(a, hp.path) : hp.path;
+    if (!pathroot(path, win)) {
+        *err = "the path must be absolute";
+        return {};
+    }
+    path = normpath(a, {}, path, win);
+    Str dir  = normpath(a, s->guard.cwd, e->statedir, win);
+    Str real = realpathof(e->os, a, dir, win);
+    Str want = realpathof(e->os, a, path, win);
+    if (within(dir, path, win) || (real.data && want.data && within(real, want, win))) {
+        *err = "Prospero's own state directory is never granted";
+        return {};
+    }
+    return path;
+}
+
+// A path's state in a session, as the pane shows it: "deny", "write",
+// "read" or "none".
+static Str grantstate(Session *s, Str path)
+{
+    return grantsat(s->grants, s->denies, path);
+}
+
+// A host for a fetch grant, lowercased, or null if it is not a site's
+// name that web_fetch could read.
+static Str granthost(Arena *a, Str raw)
+{
+    Str host = trim(raw);
+    if (!host.len || host.len>253) {
+        return {};
+    }
+    Str low = clone(a, host);
+    for (iz i = 0; i < low.len; i++) {
+        u8 c = low[i];
+        c = c>='A' && c<='Z' ? (u8)(c + 32) : c;
+        if (!(c>='a' && c<='z') && !digit(c) && c!='.' && c!='-') {
+            return {};
+        }
+        low.data[i] = c;
+    }
+    Str url = concat(a, concat(a, "https://", low), "/");
+    return webrefuse(url).len ? Str{} : low;
+}
+
+// grant {sid, path, access}: the path's state set to access, one of
+// none, read, write or deny, in place of what it had; or grant {sid,
+// desktop|mcp|web|image, host?, on}: one of the other kinds given, or
+// with on false taken back. By "user", as given in the pane.
+static void cmdgrant(Engine *e, Session *s, Arena scratch, i64 id, Json *j)
+{
+    Json *path  = jsonget(j, "path");
+    Json *desk  = jsonget(j, "desktop");
+    Json *mcp   = jsonget(j, "mcp");
+    Json *web   = jsonget(j, "web");
+    Json *image = jsonget(j, "image");
+    b32   on    = jsonflag(jsonget(j, "on"), 1);
+    Grant g     = {};
+    g.pane = 1;
+
+    if (path->type != JSON_MISSING) {
+        Str err = {};
+        Str p   = grantpath(s, &scratch, jsonstr(path), &err);
+        Str to  = jsonstr(jsonget(j, "access"));
+        if (!p.data) {
+            reply(e, scratch, id, 0, err, s->sid);
+            return;
+        } else if (to!="none" && to!="read" && to!="write" && to!="deny") {
+            reply(e, scratch, id, 0, "access must be none, read, write or deny", s->sid);
+            return;
+        }
+        if (to == "deny") {
+            b32           win  = s->te.windows;
+            Slice<WsRoot> ws   = wsroots(s, &scratch);
+            Str           real = realpathof(e->os, &scratch, p, win);
+            for (iz i = 0; i < ws.len; i++) {
+                Str root = normpath(&scratch, s->cwd, ws[i].path, win);
+                Str rr   = realpathof(e->os, &scratch, root, win);
+                if (!(ws[i].flags & ROOT_HIDDEN) &&
+                        (root==p || (rr.data && real.data && rr==real))) {
+                    reply(e, scratch, id, 0, "a workspace folder cannot be denied: "
+                          "deny a folder inside it", s->sid);
+                    return;
+                }
+            }
+        }
+        if (grantstate(s, p) != to) {
+            Grant r = {};
+            r.path = p;
+            userrevoke(s, scratch, r);
+            userdeny(s, scratch, p, 0);
+            if (to=="read" || to=="write") {
+                g.path  = p;
+                g.write = to == "write";
+                usergrant(s, scratch, g, {}, "user");
+            } else if (to == "deny") {
+                userdeny(s, scratch, p, 1);
+            }
+        }
+        reply(e, scratch, id, 1, {}, s->sid);
+        return;
+    }
+
+    if (desk->type != JSON_MISSING) {
+        i32 c = deskclassfind(jsonstr(desk));
+        if (c<0 || !deskcovers(c)) {
+            reply(e, scratch, id, 0, "desktop must be observe, input or windows: "
+                  "starting programs always asks", s->sid);
+            return;
+        }
+        g.desk = 1u << c;
+    } else if (mcp->type != JSON_MISSING) {
+        Str name = jsonstr(mcp);
+        if (!on && (startswith(name, "mcp__") || startswith(name, "project"))) {
+            g.mcp = name;  // an older grant of one tool, or a project's
+        } else {
+            McpServer *m = mcpsrvof(s, name);
+            if (!m) {
+                reply(e, scratch, id, 0, "no such MCP server in this session", s->sid);
+                return;
+            }
+            g.mcp  = mcpevery(&scratch, name);
+            g.host = mcpurlkey(&scratch, m);
+        }
+    } else if (web->type != JSON_MISSING) {
+        Str kind = jsonstr(web);
+        if (kind == "search") {
+            g.web = kind;
+        } else if (kind == "fetch") {
+            g.web  = kind;
+            g.host = granthost(&scratch, jsonstr(jsonget(j, "host")));
+            if (!g.host.len) {
+                reply(e, scratch, id, 0, "host must be a site's name, such as "
+                      "example.com, not an address or a local name", s->sid);
+                return;
+            }
+        } else {
+            reply(e, scratch, id, 0, "web must be search or fetch", s->sid);
+            return;
+        }
+    } else if (image->type != JSON_MISSING) {
+        Str name = trim(jsonstr(image));
+        b32 ok   = name.len>0 && name.len<=256;
+        for (iz i = 0; ok && i < name.len; i++) {
+            ok = name[i]>' ' && name[i]<0x7f;
+        }
+        if (!ok) {
+            reply(e, scratch, id, 0, "image must be an image's name", s->sid);
+            return;
+        }
+        g.image = name;
+    } else {
+        reply(e, scratch, id, 0, "one of path, desktop, mcp, web or image "
+              "is required", s->sid);
+        return;
+    }
+    if (on) {
+        usergrant(s, scratch, g, {}, "user");
+    } else {
+        userrevoke(s, scratch, g);
+    }
+    reply(e, scratch, id, 1, {}, s->sid);
 }
 
 // compact {sid, focus?}: compact now, in a turn of its own (via
@@ -20385,6 +26929,9 @@ static Str treebusy(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree)
         ListEntry *en = &sc->list[tree[i]];
         Session   *s  = findsession(e, en->sid);
         Str        of = en->sid==root ? Str{} : concat(a, ": its subagent ", en->sid);
+        if (s && s->aside) {
+            asideend(s, *a);  // never worth keeping it for
+        }
         if (s && !s->readonly && !forgettable(s)) {
             return concat(a, "busy: cancel its turn and stop its jobs first", of);
         } else if (en->locked) {
@@ -20428,9 +26975,14 @@ static Str deletetree(Engine *e, Arena *a, SessScan *sc, Slice<iz> tree,
             // Out of memory, but the lock kept for the rename
             mine    = s->scratch.len ? clone(a, s->scratch) : mine;
             lock    = s->readonly ? -1 : s->lock;
+            blforget(s, *a);
             s->lock = -1;
             forget(e, s);
         } else if (park >= 0) {
+            if (e->parked[park].blwhich.len) {
+                blforgetsid(e, *a, 0, msid, e->parked[park].blwhich,
+                            e->parked[park].blpeer);
+            }
             lock = e->parked[park].lock;
             e->parked[park] = e->parked[e->parked.len-1];
             e->parked.len--;
@@ -20587,8 +27139,13 @@ static void cmdtrash(Engine *e, Arena scratch, i64 id, Json *j)
         Session *s    = findsession(e, msid);
         iz       park = parkedat(e, msid);
         if (s) {
+            blforget(s, scratch);
             forget(e, s);  // its lock let go
         } else if (park >= 0) {
+            if (e->parked[park].blwhich.len) {
+                blforgetsid(e, scratch, 0, msid, e->parked[park].blwhich,
+                            e->parked[park].blpeer);
+            }
             os_unlockfile(e->os, e->parked[park].lock);
             e->parked[park] = e->parked[e->parked.len-1];
             e->parked.len--;
@@ -20755,7 +27312,8 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
     }
     Arena  lines = newarena(e->replay);
     Replay rp    = logreplay(os, &lines, scratch, path, sid, 0, LOG_MAX);
-    if (!rp.ok) {
+    if (!rp.ok || !rp.lines.len) {
+        // An empty log has no session record for the cwd below
         reply(e, scratch, id, 0, "cannot read the session's log", sid);
         return;
     }
@@ -20808,8 +27366,10 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
             reply(e, scratch, id, 0, "a session of no folder has no worktree", sid);
             return;
         }
+        // What it plans in keep, as it reads (packed-refs, the
+        // sessions' records) in the scratch past it, which grows
         Arena keep = carve(&scratch, 1<<18);
-        Str   err  = wtfork(e, &scratch, keep, wtj, sid, title, pcwd, &wt, &cw);
+        Str   err  = wtfork(e, &keep, scratch, wtj, sid, title, pcwd, &wt, &cw);
         if (err.len) {
             reply(e, scratch, id, 0, err, sid);
             return;
@@ -20865,6 +27425,12 @@ static void cmdfork(Engine *e, Arena scratch, i64 id, Json *j)
     Str wcopy = join(&scratch, dir, "work");
     if (ok && !move && os_stat(os, scratch, work).type==STAT_DIR) {
         ok = copytree(os, scratch, work, wcopy, 0);
+    }
+    // Copies of relayed skills, which the copied log names
+    Str skills = join(&scratch, from, "skills");
+    Str scopy  = join(&scratch, dir, "skills");
+    if (ok && os_stat(os, scratch, skills).type==STAT_DIR) {
+        ok = copytree(os, scratch, skills, scopy, 0);
     }
     Str group = sidecarget(e, &scratch, sid, "group", GROUP_MAX);
     ok = ok && (!c.title.len || sidecarwrite(e, scratch, to, "title", c.title));
@@ -22560,6 +29126,9 @@ static void reconfigure(Engine *e, Arena scratch)
         Str      which = s->ep.name.len && !s->ep.relay.len ? s->ep.name : s->ep.url;
         Endpoint ep    = {};
         if (endpointconf(e, &s->perm, which, &ep)) {
+            if (ep.kind==EP_COPILOT && s->ep.kind==EP_COPILOT && s->discovered) {
+                ep.wire = s->ep.wire;  // learned by discovery, per model
+            }
             s->ep = ep;
         }
         ModelConf mc = {};
@@ -22568,15 +29137,100 @@ static void reconfigure(Engine *e, Arena scratch)
             continue;
         }
         mc.llamacpp = s->mc.llamacpp;  // learned by discovery
-        mc.ctx      = mc.ctx ? mc.ctx : s->mc.ctx;
+        mc.ctx      = windowof(mc.cfgctx, s->info, mc.ctx ? mc.ctx : s->mc.ctx);
         s->mc = mc;
+        ctxheed(s);
     }
+}
+
+// A command as Settings shows it (putcommands): its program, as a
+// session would find it but for that session's own writable roots,
+// else why it is not offered, and its forms as the agent sees them.
+struct CmdStatus {
+    Str        name;
+    Str        program;
+    Str        problem;
+    Slice<Str> shown;
+};
+
+static Slice<CmdStatus> cmdstatuses(Engine *e, Arena *a)
+{
+    Config          *c     = e->cfg;
+    b32              win   = HOST_WINDOWS;
+    Slice<Str>       names = cfgcommands(a, c->user);
+    Slice<CmdStatus> r     = {};
+    Arena            tmp   = carve(a, 1<<20);
+    for (iz i = 0; i < names.len; i++) {
+        CmdStatus st = {};
+        st.name = names[i];
+        Slice<Str> forms = cfgcmdforms(a, c->user, st.name);
+        for (iz k = 0; k < forms.len; k++) {
+            st.shown = push(a, st.shown, cmdshown(a, forms[k]));
+        }
+        CmdTool ct = {};
+        ct.name  = st.name;
+        ct.value = trim(cmdown(c, st.name, "program"));
+        Arena   t   = tmp;  // each its own
+        Str     why = {};
+        Command cmd = forms.len ? cmdcompile(&t, st.name, cmdbase(&ct), forms, win)
+                                : Command{};
+        if (!forms.len) {
+            st.problem = "it has no usage";
+        } else if (cmd.err.data) {
+            Buf b(a, 128 + cmd.err.len);
+            print(&b, "a usage line does not parse (");
+            print(&b, cmd.err);
+            print(&b, ", at column ");
+            print(&b, (i64)cmd.col);
+            putbyte(&b, ')');
+            st.problem = finish(&b);
+        }
+        st.program = cmdresolve(e, 0, a, tmp, ct.value.len ? ct.value : st.name, &why);
+        if (!st.program.len && !st.problem.len) {
+            st.problem = why;
+        }
+        if (!st.problem.len && i >= CMD_TOOLS) {
+            // cmdoffer keeps the first CMD_TOOLS a session's role allows
+            st.problem = "it comes after the first 64 commands, the most a session "
+                         "has, unless its role leaves out some of those";
+        }
+        r = push(a, r, st);
+    }
+    return r;
+}
+
+// The user's commands, for config.get's reply, which Settings shows on
+// each one's page: commands [{name, program, problem, forms: [...]}],
+// program empty where none is found, problem empty where a session
+// whose role allows it would be offered it (but for a program in a
+// directory that session's agent may write to), forms as the agent
+// sees them, hidden {words} left out.
+static void putcommands(JsonOut *w, Slice<CmdStatus> cmds)
+{
+    putkey(w, "commands");
+    putarray(w);
+    for (iz i = 0; i < cmds.len; i++) {
+        putobject(w);
+        putstrkey(w, "name", cmds[i].name);
+        putstrkey(w, "program", cmds[i].program);
+        putstrkey(w, "problem", cmds[i].problem);
+        putkey(w, "forms");
+        putarray(w);
+        for (iz k = 0; k < cmds[i].shown.len; k++) {
+            putstr(w, cmds[i].shown[k]);
+        }
+        putend(w);
+        putend(w);
+    }
+    putend(w);
 }
 
 // Reply to config.get or config.set with the configuration as loaded.
 static void replyconfig(Engine *e, Arena scratch, i64 id, i32 cmd, CfgSet *r)
 {
-    Config *c = e->cfg;
+    Config          *c    = e->cfg;
+    Slice<CmdStatus> cmds = cmd==CMD_CONFIGGET ? cmdstatuses(e, &scratch)
+                                               : Slice<CmdStatus>{};
     Buf     b(&scratch, 1<<14);
     EvOut   w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
     putintkey(&w.json, "id", id);
@@ -22587,6 +29241,7 @@ static void replyconfig(Engine *e, Arena scratch, i64 id, i32 cmd, CfgSet *r)
     if (cmd == CMD_CONFIGGET) {
         putcfg(&w.json, c);
         putroles(e, &w.json);
+        putcommands(&w.json, cmds);
     } else {
         putcfgset(&w.json, c, r);
     }
@@ -22761,9 +29416,15 @@ static void command(Engine *e, Arena scratch, Str line)
         case CMD_APPROVE:
         case CMD_EPAUTH:
         case CMD_SHELL:
+        case CMD_EFFORT:
         case CMD_GIT:
         case CMD_TERMOPEN:
             reply(e, scratch, id, 0, "the engine is stopping", sid);
+            return;
+        case CMD_DIR:
+        case CMD_FSREAD:
+        case CMD_FSSTAT:
+            fspost(e, scratch, id, {}, "the engine is stopping");
             return;
         }
     }
@@ -22809,7 +29470,7 @@ static void command(Engine *e, Arena scratch, Str line)
         }
         farstop(e, scratch, 1);
         termhangupall(e, -1, {});
-        wtquit(e);  // a job under way is asked to stop, and waited for
+        wtquitting(e);  // a job under way is asked to stop, but removals
         reply(e, scratch, id, 1, {}, {});
     } return;
     case CMD_CONFIGGET:
@@ -22838,6 +29499,7 @@ static void command(Engine *e, Arena scratch, Str line)
         putintkey(&w.json, "turns", turns);
         putintkey(&w.json, "jobs", jobs);
         putintkey(&w.json, "terms", termcount(e, -1));
+        termstatus(e, &w.json);
         emit(e, evend(&w));
     } return;
     case CMD_STOP:
@@ -22908,13 +29570,18 @@ static void command(Engine *e, Arena scratch, Str line)
         cmdmodel(e, scratch, id, j);
         return;
     case CMD_DIR:
-        cmddir(e, scratch, id, j);
+    case CMD_FSREAD:
+    case CMD_FSSTAT:
+        fscmd(e, scratch, id, cmd, j, line);  // on a worker (fswork.cpp)
         return;
     case CMD_MODELS:
         cmdmodels(e, scratch, id);
         return;
     case CMD_SHELL:
         cmdshell(e, scratch, id, j);
+        return;
+    case CMD_EFFORT:
+        cmdeffort(e, scratch, id, j);
         return;
     case CMD_SHELLS:
         cmdshells(e, scratch, id);
@@ -22967,7 +29634,8 @@ static void command(Engine *e, Arena scratch, Str line)
     if (!s) {
         reply(e, scratch, id, 0, "no such open session", sid);
         return;
-    } else if (s->readonly && cmd!=CMD_CLOSE && cmd!=CMD_FILE && cmd!=CMD_SKILLS) {
+    } else if (s->readonly && cmd!=CMD_CLOSE && cmd!=CMD_FILE && cmd!=CMD_SKILLS &&
+               cmd!=CMD_GRANTS) {
         reply(e, scratch, id, 0, "read-only: another process has this "
               "session open; open it again once that one has closed it", sid);
         return;
@@ -22982,8 +29650,13 @@ static void command(Engine *e, Arena scratch, Str line)
         // soon as nothing goes on in it (enginethread): an eval's runs
         // are many, and none is opened again.
         reply(e, scratch, id, 1, {}, sid);
+        if (s->purpose == REQ_WARM) {
+            asideend(s, scratch);  // nobody types there now
+        }
         s->attended = 0;
         s->forget   = jsonflag(jsonget(j, "forget"), 0);
+        s->tailing  = 0;
+        disarm(s, T_TAIL);
         if (!s->readonly) {
             s->closed = 1;
             stopjobs(s, scratch, 0);
@@ -23015,6 +29688,15 @@ static void command(Engine *e, Arena scratch, Str line)
     } return;
     case CMD_COMPACT:
         cmdcompact(e, s, scratch, id, j);
+        return;
+    case CMD_SKILLFETCH:
+        cmdskillfetch(e, s, scratch, id, j);
+        return;
+    case CMD_GRANTS:
+        cmdgrants(e, s, scratch, id);
+        return;
+    case CMD_GRANT:
+        cmdgrant(e, s, scratch, id, j);
         return;
     case CMD_SKILLS: {
         // What the user may invoke as /name: every skill, theirs too
@@ -23082,6 +29764,7 @@ static void command(Engine *e, Arena scratch, Str line)
         reply(e, scratch, id, 1, {}, sid);
         sidecarwrite(e, scratch, s->sid, "draft", {});  // sent, so no draft
         if (!busy(s)) {
+            setpause(s, scratch, 0);  // the user's prompt: it goes
             startturn(s, scratch, text, cmd==CMD_PROMPT ? Str("prompt") : Str("steer"), imgs,
                       at.files, at.sessions);
         } else if (cmd == CMD_PROMPT) {
@@ -23095,6 +29778,11 @@ static void command(Engine *e, Arena scratch, Str line)
             Queued q = {clone(&s->perm, text), ++s->queueid, imgs, at.files, at.sessions};
             s->steers = push(&s->perm, s->steers, q);
             sendqueue(s, scratch);
+            if (s->paused) {
+                // The user's message ends the pause, as a prompt's does
+                // while idle: the agent reads it at its next step
+                resumenow(s, scratch);
+            }
         }
     } return;
     case CMD_UNQUEUE:
@@ -23104,6 +29792,37 @@ static void command(Engine *e, Arena scratch, Str line)
         reply(e, scratch, id, 1, {}, sid);
         cancelturn(s, scratch);
         taskquit(s, scratch);
+        return;
+    case CMD_PAUSE:
+        if (!busy(s)) {
+            reply(e, scratch, id, 0, "no turn runs to pause", sid);
+            return;
+        }
+        reply(e, scratch, id, 1, {}, sid);
+        pausenow(s, scratch);
+        return;
+    case CMD_CONTINUE:
+        if (busy(s) && !s->paused) {
+            reply(e, scratch, id, 0, "the turn runs: it is not paused", sid);
+        } else if (busy(s)) {
+            reply(e, scratch, id, 1, {}, sid);
+            resumenow(s, scratch);
+        } else if (!s->history.len) {
+            reply(e, scratch, id, 0, "nothing to continue: the session "
+                  "has no messages yet", sid);
+        } else if (s->paused && !s->endcut) {
+            // Paused as its turn ended on its own: nothing to go on
+            // from, so the pause just ends
+            reply(e, scratch, id, 1, {}, sid);
+            setpause(s, scratch, 0);
+        } else {
+            // A turn with no message, as Stop or a restart left off
+            reply(e, scratch, id, 1, {}, sid);
+            setpause(s, scratch, 0);
+            s->cancelled = 0;
+            userinput(s);
+            beginturn(s, scratch, "continue");
+        }
         return;
     case CMD_BACKGROUND:
         cmdbackground(e, s, scratch, id, j);
@@ -23120,9 +29839,12 @@ static void command(Engine *e, Arena scratch, Str line)
             Str err = concat(&scratch, "no such request: the one waiting is ", s->ask.req);
             reply(e, scratch, id, 0, err, sid);
         } else if (decision!="allow" && decision!="deny" && decision!="always" &&
-                   decision!="trust") {
+                   decision!="trust" && decision!="clear") {
             reply(e, scratch, id, 0, "decision must be \"allow\", \"always\", "
-                  "\"trust\" or \"deny\"", sid);
+                  "\"trust\", \"clear\" or \"deny\"", sid);
+        } else if (decision=="clear" && s->ask.tool!=TOOL_PLANEXIT) {
+            reply(e, scratch, id, 0, "only a plan's approval clears the context: "
+                  "allow or deny it", sid);
         } else if (decision=="always" && !s->ask.grant.len) {
             reply(e, scratch, id, 0, "this ask offers no always: allow or deny it", sid);
         } else if (decision=="trust" && !s->ask.trust.len) {
@@ -23150,6 +29872,7 @@ static void command(Engine *e, Arena scratch, Str line)
             reply(e, scratch, id, 1, {}, sid);
             Str note  = jsonstr(jsonget(j, "note"));
             b32 trust = decision == "trust";
+            s->planclear = decision == "clear";  // planresolve takes it
             resolve(s, scratch, decision!="deny", DENY_USER, note,
                     decision=="always" || trust, trust);
             nexttool(s, scratch);
@@ -23187,6 +29910,13 @@ static void onrecord(Engine *e, Arena scratch, Record r)
     } else if (r.type == MAIL_GIT) {
         gitdone(e, scratch, r.data);
         return;
+    } else if (r.type == MAIL_FS) {
+        // By type, before the handlers that match on an id alone: a
+        // worker's index may be any probe's id too
+        if (e->fs) {
+            fsdone(e->fs, r, scratch);
+        }
+        return;
     } else if (r.type == MAIL_WORKTREE) {
         wtdone(e, scratch, r.data);
         return;
@@ -23197,7 +29927,8 @@ static void onrecord(Engine *e, Arena scratch, Record r)
         reply(e, scratch, (i64)r.id, 0, "command too long", {});
         return;
     } else if (onconfig(e, scratch, r) || onprobe(e, scratch, r) ||
-               onctl(e, scratch, r) || onlister(e, scratch, r) ||
+               onctl(e, scratch, r) || onblforget(e, scratch, r) ||
+               onlister(e, scratch, r) ||
                relayrecord(e, scratch, r) || termrecord(e, scratch, r)) {
         return;
     }
@@ -23235,6 +29966,11 @@ static void onrecord(Engine *e, Arena scratch, Record r)
         Session *ws = webbyhttp(e, r.id);
         if (ws) {
             webrecord(e, ws->web, scratch, r);
+            return;
+        }
+        SkillFetch *sf = skillfetchbyhttp(e, r.id);
+        if (sf) {
+            skillfetchrecord(e, sf, scratch, r);
             return;
         }
     }
@@ -23289,6 +30025,41 @@ static void onrecord(Engine *e, Arena scratch, Record r)
             nexttool(s, scratch);
         }
         break;
+    }
+}
+
+// T_TAIL: a session open read-only, which another process holds, shows
+// what that process logs, a second late at most: what its log gained
+// since it was read goes to the frontends as the records they are, and
+// once the holder lets go, a released record says so, after what it
+// logged last, so that a frontend may open the session again for real
+// (cmdopen). The lock is probed only while held, since os_lockheld
+// takes it for a moment when it is free, which could make the holder's
+// own open fail. A record logged since means a holder again.
+static void logtail(Session *s, Arena scratch)
+{
+    Engine *e     = s->e;
+    Str     lock  = lockpath(&scratch, s);
+    b32     letgo = !s->tailfree && !os_lockheld(e->os, scratch, lock);
+    Str     path  = join(&scratch, s->dir, "events.jsonl");
+    Arena   a     = newarena(e->replay);
+    Replay  rp    = logreplayat(e->os, &a, scratch, path, s->sid, s->log.seq,
+                                s->tailoff, LOG_MAX);
+    if (rp.ok) {
+        s->tailoff = rp.end;
+        for (iz i = 0; i < rp.lines.len; i++) {
+            emit(e, rp.lines[i]);
+        }
+        if (rp.last > s->log.seq) {
+            s->log.seq  = rp.last;
+            s->tailfree = 0;
+        }
+    }
+    if (letgo) {
+        s->tailfree = 1;
+        Buf   b(&scratch, 256);
+        EvOut w = evbegin(&b, s->sid, 0, os_time(e->os), EV_RELEASED);
+        emit(e, evend(&w));
     }
 }
 
@@ -23349,6 +30120,12 @@ static void ontimer(Session *s, Arena scratch, i32 t)
             return;
         } else if (s->sh.exited) {
             return;  // done, and draining its output already
+        } else if (s->sh.cmd && !cmdjobs(s)) {
+            // A command, where the agent could not follow a job: killed
+            s->sh.timedout = 1;
+            os_kill(e->os, s->proc, 0);
+            arm(s, T_KILL, stopgrace(e));
+            return;
         } else if (jobsrunning(s) < JOB_RUNNING) {
             movetojob(s, scratch, 0);
             nexttool(s, scratch);
@@ -23380,13 +30157,22 @@ static void ontimer(Session *s, Arena scratch, i32 t)
         return;
     case T_RELAY: {
         Endpoint *ep  = reqep(s);
-        Str       msg = concat(&scratch, "no connected computer relayed model "
-                               "calls for endpoint ", ep->relay);
+        Str       msg = concat(&scratch, epwindow(s->e, ep) ?
+                               Str("Prospero's window, which runs the built-in "
+                                   "model, was not open for endpoint ") :
+                               Str("no connected computer relayed model calls "
+                                   "for endpoint "), ep->relay);
         endturn(s, scratch, "error", msg);
     } return;
     case T_LIVE:
         live(s);
         arm(s, T_LIVE, LIVE_EVERY);
+        return;
+    case T_TAIL:
+        logtail(s, scratch);
+        if (s->tailing) {
+            arm(s, T_TAIL, TAIL_EVERY);
+        }
         return;
     case T_TASK:
         taskflush(s, scratch);
@@ -23412,6 +30198,7 @@ static void enginethread(void *arg)
     e->trashat = os_ticks(e->os);  // the Trash purged as it starts
     farinit(e, newarena(e->scratch));
     e->wtdue = push(&e->perm, e->wtdue, Str{});  // left by an engine before
+    wtend(e, {});  // and subagents' merged since
     for (;;) {
         i64 now  = os_ticks(e->os);
         i64 next = e->quitting ? e->quitby : I64MAX;
@@ -23420,9 +30207,13 @@ static void enginethread(void *arg)
         next = mcpnext(e)<next ? mcpnext(e) : next;
         next = farnext(e)<next ? farnext(e) : next;
         next = e->wtdue.len || e->wtgone.len ? now : next;
+        next = e->wtends.len && e->wtendsat<next ? (e->wtendsat<now ? now : e->wtendsat) : next;
         next = !e->quitting && e->trashat<next ? e->trashat : next;
         next = relaynext(e, now)<next ? relaynext(e, now) : next;
         next = termnext(e, now)<next ? termnext(e, now) : next;
+        next = skillfetchnext(e)<next ? skillfetchnext(e) : next;
+        next = e->fs && fsnext(e->fs)<next ? fsnext(e->fs) : next;
+        next = e->nfslost && now+20*MS<next ? now+20*MS : next;  // fsresend
         for (Lister *l = e->listers; l; l = l->next) {
             next = !l->replied && l->by<next ? l->by : next;
         }
@@ -23437,6 +30228,9 @@ static void enginethread(void *arg)
             ms = wait<0 ? 0 : wait>3600000 ? 3600000 : (i32)wait;
         }
         if (ms) {
+            // Idle: no replay in use, and the last may have been a whole
+            // large log (#124)
+            regiondecommit(e->replay, 0);
             mailwait(e->in, ms);
         }
 
@@ -23468,6 +30262,15 @@ static void enginethread(void *arg)
         listertimeout(e, newarena(e->scratch), now);
         relaytick(e, newarena(e->scratch));
         termtick(e, newarena(e->scratch));
+        if (skillfetchnext(e) <= now) {
+            skillfetchtimeout(e, newarena(e->scratch), now);
+        }
+        if (e->fs && fsnext(e->fs)<=now) {
+            fstick(e->fs, newarena(e->scratch), now);
+        }
+        if (e->nfslost) {
+            fsresend(e, newarena(e->scratch));
+        }
         if (mcpnext(e) <= now) {
             mcptick(e, newarena(e->scratch), now);
         }
@@ -23484,6 +30287,9 @@ static void enginethread(void *arg)
         }
         for (Session **p = &e->sessions; *p;) {
             Session *s = *p;
+            if (s->closed && s->blwhich.len && forgettable(s) && !taskowed(s)) {
+                blforget(s, newarena(e->scratch));  // once its turn is over
+            }
             if (s->forget && forgettable(s)) {
                 forget(e, s);  // unlinks it: *p is the next
             } else if (s->parkme && parkable(s)) {
@@ -23500,13 +30306,16 @@ static void enginethread(void *arg)
             trashpurge(e, &t, trashdays(e)*DAY_MS, &gone);
             e->trashat = os_ticks(e->os) + TRASH_EVERY*(i64)MS;
         }
-        if ((e->wtdue.len || e->wtgone.len) && !e->quitting) {
+        b32 ends = e->wtends.len && os_ticks(e->os)>=e->wtendsat;
+        b32 wtq  = e->quitting && wtquitting(e);  // merged trees still go
+        if ((e->wtdue.len || e->wtgone.len || ends) && (!e->quitting || (ends && wtq))) {
             wtsweep(e, newarena(e->scratch));  // worktrees no session needs
         }
 
         // Cancelling ends turns at once, but should a turn linger, the
         // engine stops anyway once the wait is over
-        if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e)) || now>=e->quitby)) {
+        wtq = e->quitting && wtquitting(e);
+        if (e->quitting && ((allidle(e) && !farbusy(e) && !wtbusy(e) && !wtq) || now>=e->quitby)) {
             for (Session *s = e->sessions; s; s = s->next) {
                 logclose(&s->log);
                 if (s->lock >= 0) {
@@ -23520,6 +30329,10 @@ static void enginethread(void *arg)
                 }
             }
             e->parked = {};
+            if (e->fs) {
+                // Every fs command answered, none waited for
+                fsquit(e->fs, "the engine is stopping", newarena(e->scratch));
+            }
             mcpquit(e);
             gitquit(e);
             wtquit(e);
@@ -23562,8 +30375,9 @@ static Engine *newengine(Os *os, Arena *perm, Config *cfg, Str statedir,
     }
     Arena scratch = newarena(e->scratch);
     e->te.windows = HOST_WINDOWS;
+    e->te.exe     = exe;
+    e->te.bash    = os_bash(os, &e->perm);
     e->te.shell   = defaultshell(e, &e->perm, scratch, HOST_WINDOWS, 0);
-    e->te.exe   = exe;
     e->te.rg    = findrg(e, &e->perm, newarena(e->scratch));
     // The user's own instructions, next to the configuration
     Str conf = cfgdefault(os, &e->perm);

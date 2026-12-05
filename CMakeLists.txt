@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.25)
 if(NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
   set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Oldest macOS to run on")
 endif()
-project(prospero VERSION 0.16.1 LANGUAGES C CXX)
+project(prospero VERSION 0.24.0 LANGUAGES C CXX)
 
 # Unity build: each executable is one translation unit, a platform layer
 # (src/main_*.cpp) that includes the portable core (src/prospero.cpp). The
@@ -69,10 +69,18 @@ endif()
 add_library(prospero_core_flags INTERFACE)
 target_compile_options(prospero_core_flags INTERFACE
   -fno-exceptions -fno-rtti -fno-threadsafe-statics
-  -fno-asynchronous-unwind-tables
   -Wall -Wextra -Wconversion -Wno-sign-conversion
   -Wno-unused-parameter -Wno-unused-function
 )
+# GCC 16.2's interprocedural bit propagation took jumpfill's line, passed
+# as line>0 ? line : 1 (a MAX_EXPR), for the constant 1 in every bit, so
+# its clone ignored the line given: Open in editor opened each file at
+# line 1 in Windows release builds (w64devkit's GCC 16, -O3). GCC 15 was
+# not seen to do it, but the pass is off for every GCC, as its gain is
+# small and what it miscompiles goes unseen.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(prospero_core_flags INTERFACE -fno-ipa-bit-cp)
+endif()
 target_compile_definitions(prospero_core_flags INTERFACE
   PROSPERO_VERSION="${PROJECT_VERSION}"
 )
@@ -160,12 +168,15 @@ endif()
 # and Wayland, its window icon (gui_sdl.cpp), which not every compiler
 # lists as dependencies.
 file(GLOB prospero_help CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/help/*.md)
+file(GLOB prospero_hooks CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/assets/terminal/*)
 set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
-  APPEND PROPERTY OBJECT_DEPENDS ${prospero_help}
+  APPEND PROPERTY OBJECT_DEPENDS ${prospero_help} ${prospero_hooks}
   ${PROJECT_SOURCE_DIR}/assets/skills/prospero/SKILL.md
   ${PROJECT_SOURCE_DIR}/assets/greeting.md
   ${PROJECT_SOURCE_DIR}/assets/prospero.ini
+  ${PROJECT_SOURCE_DIR}/assets/themes/gruvbox.ini
   ${PROJECT_SOURCE_DIR}/assets/Roboto-Medium.ttf
+  ${PROJECT_SOURCE_DIR}/assets/Roboto-Bold.ttf
   ${PROJECT_SOURCE_DIR}/assets/JetBrainsMono-Regular.ttf
   ${PROJECT_SOURCE_DIR}/assets/NotoSansSymbols2-subset.ttf
   ${PROJECT_SOURCE_DIR}/assets/NotoSansMath-subset.ttf
@@ -175,22 +186,41 @@ set_property(SOURCE src/main_posix.cpp src/main_win32.cpp src/main_test.cpp
 # Every program with the core decodes images (src/wuffs.c)
 include(FetchWuffs)
 
+# "bash (builtin)": libunabashed, hosted by `prospero --bash`
+# (cmake/FetchUnabashed.cmake). On x86-64 its fibers are its own; on
+# other Linux they are glibc's getcontext, with GCC's builtin setjmp, so
+# it is off there with Clang or without getcontext (musl): the static
+# aarch64 engine and the Clang aarch64 GUI build.
+option(PROSPERO_UNABASHED "Build in bash (builtin), libunabashed" ON)
+if(PROSPERO_UNABASHED AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckCXXSymbolExists)
+  check_cxx_symbol_exists(getcontext ucontext.h PROSPERO_HAVE_GETCONTEXT)
+  if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+     (NOT PROSPERO_HAVE_GETCONTEXT OR CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+    message(STATUS "unabashed: off (no getcontext, or Clang off x86-64)")
+    set(PROSPERO_UNABASHED OFF)
+  endif()
+endif()
+if(PROSPERO_UNABASHED)
+  include(FetchUnabashed)
+endif()
+
 if(PROSPERO_GUI)
   include(FetchGui)
 endif()
 
 # ariel, the terminal emulator behind the Terminal pane (ariel/), a C
-# library kept self-contained so it can move out of this repository. Only
-# the GUI and the unit tests link it. Its assertions trap in every build,
-# since it parses untrusted bytes in the process holding every session.
-if(PROSPERO_GUI)
-  if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
-    set(ARIEL_TESTS ON CACHE BOOL "" FORCE)
-  endif()
-  set(ARIEL_TOOLS OFF CACHE BOOL "")
-  add_subdirectory(ariel)
-  target_compile_definitions(ariel PRIVATE ARIEL_TRAP)
+# library kept self-contained so it can move out of this repository.
+# Every program links it: the GUI emulates its terminals with it, and
+# every engine keeps a screen of each terminal it runs, for the agent's
+# read_terminal (ptyhost.cpp). Its assertions trap in every build, since
+# it parses untrusted bytes in the process holding every session.
+if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
+  set(ARIEL_TESTS ON CACHE BOOL "" FORCE)
 endif()
+set(ARIEL_TOOLS OFF CACHE BOOL "")
+add_subdirectory(ariel)
+target_compile_definitions(ariel PRIVATE ARIEL_TRAP)
 
 if(WIN32 AND PROSPERO_GUI)
   # The GUI build has CRT startup, since FreeType, md4c and ImGui need a
@@ -249,7 +279,7 @@ elseif(WIN32)
   add_executable(prospero src/main_win32.cpp src/deskwin32.cpp)
   target_link_options(prospero PRIVATE -nostartfiles -static-libgcc
     -Wl,--disable-auto-import)
-  target_link_libraries(prospero PRIVATE kernel32 advapi32 winhttp user32 gdi32)
+  target_link_libraries(prospero PRIVATE ariel kernel32 advapi32 winhttp user32 gdi32)
 else()
   # HTTP goes through the httpedge object, the one translation unit
   # with the C++ standard library (and so libc++/libstdc++ at link).
@@ -259,9 +289,9 @@ else()
   target_link_libraries(httpedge PUBLIC httpnet)
   target_compile_options(httpedge PRIVATE -fno-exceptions)
   add_executable(prospero src/main_posix.cpp)
-  target_link_libraries(prospero PRIVATE httpedge Threads::Threads)
+  target_link_libraries(prospero PRIVATE httpedge Threads::Threads ariel)
   if(PROSPERO_GUI)
-    target_link_libraries(prospero PRIVATE imgui md4c ariel)
+    target_link_libraries(prospero PRIVATE imgui md4c)
   endif()
   # Every tool process starts under a reaper, this executable, so its
   # startup is on the critical path: loading libstdc++ dynamically costs
@@ -277,6 +307,18 @@ else()
   endif()
 endif()
 target_link_libraries(prospero PRIVATE prospero_core_flags wuffs)
+if(PROSPERO_UNABASHED)
+  # Built as the core is: ASan in Debug (it annotates its fibers), and
+  # GCC without IPA bit propagation (see prospero_core_flags). Never in
+  # prospero_test, whose builds have no shell.
+  target_compile_options(libunabashed PRIVATE
+    "$<$<CONFIG:Debug>:${PROSPERO_ASANFLAGS}>"
+    "$<$<CXX_COMPILER_ID:GNU>:-fno-ipa-bit-cp>")
+  target_link_libraries(prospero PRIVATE unabashed::unabashed)
+  target_compile_definitions(prospero PRIVATE PROSPERO_UNABASHED=1)
+else()
+  target_compile_definitions(prospero PRIVATE PROSPERO_UNABASHED=0)
+endif()
 if(WIN32)
   # A zero PE timestamp, as w64devkit's ld writes by default, rather than
   # the link time, so the same sources link the same program with any
@@ -468,17 +510,39 @@ endif()
 if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
   enable_testing()
   add_executable(prospero_test src/main_test.cpp)
-  target_link_libraries(prospero_test PRIVATE prospero_core_flags wuffs)
+  target_link_libraries(prospero_test PRIVATE prospero_core_flags wuffs ariel)
   target_compile_definitions(prospero_test PRIVATE PROSPERO_ARENACHECK=1)
   if(PROSPERO_GUI)
-    # The GUI's pure modules: scheduler, markdown, layout, view model.
-    target_link_libraries(prospero_test PRIVATE md4c ariel)
+    # The GUI's pure modules: scheduler, markdown, layout, view model,
+    # and the built-in model's, whose math (expf) needs libm, which
+    # -nostdlib++ leaves out on Linux.
+    target_link_libraries(prospero_test PRIVATE md4c)
     target_compile_definitions(prospero_test PRIVATE PROSPERO_GUI=1)
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(prospero_test PRIVATE m)
+    endif()
   endif()
   if(PROSPERO_HAS_NOSTDLIBXX)
     target_link_options(prospero_test PRIVATE -nostdlib++)
   endif()
   add_test(NAME unit COMMAND prospero_test)
+  if(PROSPERO_GUI)
+    # ImGui's font atlas with the patched FreeType loader (FetchGui.cmake),
+    # which the unit tests leave out: glyphs keep their size when ImGui
+    # repacks its bakes (issue #77). ImGui's stock configuration, so none
+    # of the GUI's hooks.
+    add_executable(prospero_fonttest src/main_fonttest.cpp
+      ${IMGUI}/imgui.cpp ${imgui_draw_patched} ${IMGUI}/imgui_tables.cpp
+      ${IMGUI}/imgui_widgets.cpp ${imgui_freetype_patched})
+    target_include_directories(prospero_fonttest SYSTEM PRIVATE ${IMGUI})
+    target_compile_definitions(prospero_fonttest PRIVATE IMGUI_ENABLE_FREETYPE)
+    target_link_libraries(prospero_fonttest PRIVATE ${prospero_freetype})
+    if(WIN32)
+      # ImGui's default IME, clipboard and URL opening
+      target_link_libraries(prospero_fonttest PRIVATE imm32 user32 shell32)
+    endif()
+    add_test(NAME fonts COMMAND prospero_fonttest)
+  endif()
   if(APPLE)
     # The macOS desktop helper's own layer, which never touches the
     # screen: its pure parts, and its commands without permissions
@@ -571,6 +635,15 @@ if(NOT CMAKE_CROSSCOMPILING OR PROSPERO_CROSS_TESTS)
     # its results and, by value, as its scratch
     add_test(NAME arenalint COMMAND ${UV} run
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/arenalint.py)
+    # The GUI checklists' turns on a machine (tests/slots.py), in a
+    # directory of its own rather than the machine's: none on Windows
+    add_test(NAME slots COMMAND ${UV} run
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/slots.py)
+    set_tests_properties(slots PROPERTIES SKIP_RETURN_CODE 77)
+    # The sources, for controls drawn by hand or clicks read from the
+    # mouse that the accessibility tree can't name or press
+    add_test(NAME a11ylint COMMAND ${UV} run
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/a11ylint.py)
     # The suites bound how long the harness takes, which a machine kept
     # busy by other suites can miss through no fault of the harness's: a
     # Raspberry Pi's SD card stalls for seconds under writes from several

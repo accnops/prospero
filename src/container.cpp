@@ -692,8 +692,7 @@ static b32 ctrkeepable(Os *os, Arena scratch, Str from, Str to, Str sid)
 {
     for (i32 n = 0; n < 16; n++) {
         Str  log = join(&scratch, join(&scratch, from, sid), "events.jsonl");
-        Read rd  = os_readat(os, &scratch, log, 0, 1<<16);
-        Json *j  = jsonparse(&scratch, cut(rd.data, '\n').head).root;
+        Json *j  = jsonparse(&scratch, loghead(os, &scratch, log).head).root;
         Str  p   = jsonstr(jsonget(j, "parent"));
         if (!validsid(p)) {
             return 1;
@@ -729,7 +728,9 @@ static void ctrkeep(Os *os, Arena scratch, Str localstate, Str name)
         Read rd  = os_read(os, &a, log, CTR_KEEPMAX);
         Cut  c   = cut(rd.data, '\n');
         Json *j  = rd.err==READ_OK ? jsonparse(&a, c.head).root : (Json *)&jsonmissing;
-        if (c.ok && j->type==JSON_OBJECT) {
+        // A first line too big to parse here, or to write again after, is
+        // left as it is: the session keeps remote and lists as a root
+        if (c.ok && j->type==JSON_OBJECT && fits(&a, 2*(rd.data.len + name.len + 32))) {
             Buf     b(&a, rd.data.len + name.len + 32);
             JsonOut w = {&b};
             putobject(&w);
@@ -897,6 +898,7 @@ static Str ctrcreate(CtrRun *run, Arena *perm, Arena scratch, Ctr *c, Str cpus,
                                          ctrsaid(&scratch, &p, Str("exec")));
     }
     if (why.len) {
+        // arenalint: carve ok, as keep is off: ctrkeep lists nothing
         ctrremove(run, &scratch, carve(&scratch, 1<<20), c);
         return clone(perm, why);
     }
@@ -996,6 +998,8 @@ static i32 ctrleftovers(CtrRun *run, Arena scratch, Str program, Str owner)
         Ctr   c    = rd.err==READ_OK ? ctrparse(&tmp, d->name, rd.data) : Ctr{};
         c.name     = d->name;
         c.program  = program;  // the runtime as found now
+        // arenalint: carve ok, as ctrkeep lists one container's sessions,
+        // about 100 bytes each, beside two of its 8 MiB logs at a time
         ctrremove(run, &tmp, carve(&tmp, 1<<25), &c, 1);  // its sessions kept
         n++;
     }
@@ -1014,7 +1018,7 @@ static i32 ctrleftovers(CtrRun *run, Arena scratch, Str program, Str owner)
         Ctr   c   = {};
         c.name    = ns.head;
         c.program = program;
-        ctrremove(run, &tmp, carve(&tmp, 1<<20), &c);
+        ctrremove(run, &tmp, carve(&tmp, 1<<20), &c);  // arenalint: carve ok, keep off
         n++;
     }
     return n;

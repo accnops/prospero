@@ -6,12 +6,36 @@ static f32 fixedadvance(void *, i32 style, i32)
     return style&STYLE_HMASK ? 20 : 10;
 }
 
+// Code wider than prose, 12 units a character: tab stops in code are
+// its own spaces
+static f32 wideadvance(void *, i32 style, i32)
+{
+    return style&STYLE_HMASK ? 20 : style&STYLE_CODE ? 12 : 10;
+}
+
 static FontMetrics fixedfont(void *, i32 style)
 {
     FontMetrics f = {};
     f.lineh  = style&STYLE_HMASK ? 40 : 20;
     f.ascent = style&STYLE_HMASK ? 32 : 16;
     return f;
+}
+
+// A code font shorter than prose, 14 tall with the baseline at 11
+static FontMetrics smallcodefont(void *ctx, i32 style)
+{
+    FontMetrics f = fixedfont(ctx, style);
+    if (style & STYLE_CODE) {
+        f.lineh  = 14;
+        f.ascent = 11;
+    }
+    return f;
+}
+
+// A face whose glyphs have no width at all
+static f32 zeroadvance(void *, i32, i32)
+{
+    return 0;
 }
 
 static Measure fixedmeasure()
@@ -93,8 +117,25 @@ static void test_layout(Test *t)
         {"layout.table", "| a | b |\n|---|---|\n| 1 | 2 |", 200,
          "8:8[a] 8:68[b] 44:8[1] 44:68[2] h=72"},
         {"layout.tableshrink", "| aaaa bbbb | c |\n|---|---|\n| 1 | 2 |", 100,
-         "8:8[aaaa ] 28:8[bbbb] 8:71[c] 64:8[1] 64:71[2] h=92"},
+         "8:8[aaaa ] 28:8[bbbb] 8:74[c] 64:8[1] 64:74[2] h=92"},
+        // A column of one short word keeps it whole beside a column of
+        // prose, which wraps instead
+        {"layout.tableword", "| abcdef | ab ab ab ab ab ab ab ab ab ab |\n|---|---|\n| x | y |", 200,
+         "8:8[abcdef] 8:84[ab ab ab ] 28:84[ab ab ab ] 48:84[ab ab ab ] 68:84[ab] 104:8[x] 104:84[y] h=132"},
+        // Words too wide for the table: the narrow column keeps its
+        // word, the wide one takes what is left
+        {"layout.tablewide", "| abcd | abcdefghijklmnop |\n|---|---|\n| x | y |", 120,
+         "8:8[abcd] 8:64[abcd] 28:64[efgh] 48:64[ijkl] 68:64[mnop] 104:8[x] 104:64[y] h=132"},
         {"layout.empty", "", 200, "h=0"},
+        // A key cap has room at each end, 0.45 em (9), and is not
+        // broken at its spaces; with no break before it on the line,
+        // its room goes to the next line with it
+        {"layout.kbd", "a <kbd>bc</kbd> d", 200,
+         "0:0[a ]20[/]29[bc]49[/]58[ d] h=20"},
+        {"layout.kbdwhole", "a <kbd>b c</kbd>", 50,
+         "0:0[a ] 20:0[/]9[b c]39[/] h=40"},
+        {"layout.kbdroom", "ab<kbd>cd</kbd>", 35,
+         "0:0[ab] 20:0[/]9[cd]29[/] h=40"},
         // CJK breaks between its characters, not only at spaces, but
         // never before a closing mark (kinsoku)
         {"layout.cjk", "aa 中文字句", 50, "0:0[aa 中文] 20:0[字句] h=40"},
@@ -128,6 +169,38 @@ static void test_layout(Test *t)
             }
         }
         expect(t, "layout.markers", finish(&b), "3.@4 4.@4 ");
+    }
+
+    // A cache key collision (forged here) never hands a block a layout
+    // whose runs reach past its pieces
+    {
+        Arena        a     = perm;
+        Measure      m     = fixedmeasure();
+        LayoutCache *cache = 0;
+        Doc         *d1    = parsedoc(&a, "a *longer* paragraph of text", 0);
+        Doc         *d2    = parsedoc(&a, "x", 0);
+        getlayout(&cache, &a, &m, d1, 0, 200, 1);
+        d2->blocks[0].hash = d1->blocks[0].hash;
+        BlockLayout *bl = getlayout(&cache, &a, &m, d2, 0, 200, 1);
+        b32 fits = 1;
+        for (iz i = 0; i < bl->runs.len; i++) {
+            Run *r = &bl->runs[i];
+            fits &= r->piece < d2->pieces.len &&
+                    r->b1 <= d2->pieces[r->piece].text.len;
+        }
+        expect(t, "layout.collision", istr(&a, fits), "1");
+    }
+
+    // A face with no widths: a tab in code is laid out, not divided by
+    // a zero advance
+    {
+        Arena        a     = perm;
+        Measure      m     = fixedmeasure();
+        m.advance          = zeroadvance;
+        LayoutCache *cache = 0;
+        Doc         *d     = parsedoc(&a, "```\n\tx\ty\n```", 0);
+        MsgLayout    ml    = layoutmsg(&cache, &a, &m, d, 200, 1);
+        expect(t, "layout.zerowidth", istr(&a, ml.blocks.len), "1");
     }
 
     // Hit testing maps every offset's x back to that offset
@@ -179,6 +252,18 @@ static void test_layout(Test *t)
         expect(t, "layout.hitb", istr(&a, msghit(&m, d, &ml, 46, 10)), "6");
     }
 
+    // Tab stops in code are 4 of the code font's spaces, not prose's
+    {
+        Arena        a     = perm;
+        Measure      m     = fixedmeasure();
+        LayoutCache *cache = 0;
+        m.advance = wideadvance;
+        Doc         *d     = parsedoc(&a, "```\na\tb\n```", 0);
+        MsgLayout    ml    = layoutmsg(&cache, &a, &m, d, 200, 1);
+        expect(t, "layout.tabmono", layoutshow(&a, d, &ml.blocks[0]),
+               "8:8[a]20[>]56[b]68[/] ");
+    }
+
     // The cache: one layout per (content, width), surviving re-parses
     {
         Arena        a     = perm;
@@ -213,5 +298,84 @@ static void test_layout(Test *t)
         Arena a = perm;
         Str   s = msgshow(&a, "ab cd", 1);
         expect(t, "layout.narrow", s, "0:0[a] 20:0[b ] 40:0[c] 60:0[d] h=80");
+    }
+
+    // A file's lines: every row the code font's height, empty lines
+    // and wrapped rows too, and no gaps, so that line k is Placed k
+    {
+        Arena        a     = perm;
+        Measure      m     = fixedmeasure();
+        m.font = smallcodefont;
+        LayoutCache *cache = 0;
+        Doc         *d     = parsesource(&a, "abcdefg\n\n\txy\n", {}, 0);
+        MsgLayout    ml    = layoutmsg(&cache, &a, &m, d, 50, 1);
+        Buf          b(&a, 256);
+        for (iz i = 0; i < ml.blocks.len; i++) {
+            Placed *p = &ml.blocks[i];
+            print(&b, (i64)p->block);
+            putbyte(&b, '=');
+            for (iz k = 0; k < p->bl->lines.len; k++) {
+                Line *l = &p->bl->lines[k];
+                print(&b, (i64)(p->y + l->y));
+                putbyte(&b, '+');
+                print(&b, (i64)l->h);
+                putbyte(&b, '/');
+                print(&b, (i64)l->base);
+                putbyte(&b, ' ');
+            }
+        }
+        print(&b, "h=");
+        print(&b, (i64)ml.h);
+        expect(t, "layout.lines", finish(&b),
+               "0=0+14/11 14+14/11 1=28+14/11 2=42+14/11 56+14/11 h=70");
+        expect(t, "layout.linetab", layoutshow(&a, d, &ml.blocks[2]), "42:0[>]40[x] 56:0[y] ");
+        Doc       *e  = parsesource(&a, "ab\n\n\nc", {}, 0);
+        MsgLayout  el = layoutmsg(&cache, &a, &m, e, 50, 1);
+        expect(t, "layout.liney", istr(&a, (i64)msgy(e, &el, 4)), "28");
+        expect(t, "layout.linehit", istr(&a, msghit(&m, e, &el, 30, 30)), "4");
+
+        // The row of an offset, as "y+h@x": on a line wrapped to three
+        // rows, the second row's, its x as runx has it; an empty line
+        // its own, at x 0
+        auto rowstr = [&](MsgRow r) {
+            Buf b(&a, 32);
+            print(&b, (i64)r.y);
+            putbyte(&b, '+');
+            print(&b, (i64)r.h);
+            putbyte(&b, '@');
+            print(&b, (i64)r.x);
+            return finish(&b);
+        };
+        Doc       *w  = parsesource(&a, "abcdefghijklmn\nz\n", {}, 0);
+        MsgLayout  wl = layoutmsg(&cache, &a, &m, w, 50, 1);
+        BlockLayout *wb = wl.blocks[0].bl;
+        expect(t, "layout.rowrows", istr(&a, wb->lines.len), "3");
+        MsgRow r = msgrowat(&m, w, &wl, 7);
+        Line  *l = &wb->lines[1];
+        Piece *pw = w->pieces.data + w->blocks[0].piece0;
+        f32    x = runx(&m, pw, &wb->runs[l->run0+l->nrun-1], 7);
+        expect(t, "layout.rowat", rowstr(r), "14+14@20");
+        expect(t, "layout.rowatx", istr(&a, r.x==x && l->nrun==1), "1");
+
+        // A row of several runs: x in the last run that begins at or
+        // before the offset, not the row's first or last run
+        Doc       *v  = parsesource(&a, "ab\tcd\tef\n", {}, 0);
+        MsgLayout  vl = layoutmsg(&cache, &a, &m, v, 500, 1);
+        expect(t, "layout.rowruns", layoutshow(&a, v, &vl.blocks[0]),
+               "0:0[ab]20[>]40[cd]60[>]80[ef] ");
+        Line  *vline = &vl.blocks[0].bl->lines[0];
+        Run   *vr    = &vl.blocks[0].bl->runs[vline->run0];
+        Piece *pv    = v->pieces.data + v->blocks[0].piece0;
+        f32    x4    = msgrowat(&m, v, &vl, 4).x;
+        f32    x1    = msgrowat(&m, v, &vl, 1).x;
+        expect(t, "layout.rowatrun", istr(&a, x4==runx(&m, pv, &vr[2], 4)), "1");
+        expect(t, "layout.rowatrun", istr(&a, x4!=runx(&m, pv, &vr[0], 4)), "1");
+        expect(t, "layout.rowatrun", istr(&a, x4!=runx(&m, pv, &vr[4], 4)), "1");
+        expect(t, "layout.rowatrun", istr(&a, x1==runx(&m, pv, &vr[0], 1)), "1");
+        expect(t, "layout.rowatrun", istr(&a, x1!=runx(&m, pv, &vr[4], 1)), "1");
+        expect(t, "layout.rowaty", istr(&a, r.y==msgy(w, &wl, 7)), "1");
+        expect(t, "layout.rowatnom", rowstr(msgrowat(0, w, &wl, 7)), "14+14@0");
+        expect(t, "layout.rowatnext", rowstr(msgrowat(&m, w, &wl, 15)), "42+14@0");
+        expect(t, "layout.rowatempty", rowstr(msgrowat(&m, e, &el, 4)), "28+14@0");
     }
 }

@@ -2,7 +2,7 @@
 
 ## New sessions
 
-Session → New session... (Ctrl+N, Cmd+N on macOS), or New session
+Session → New session... (<kbd>Ctrl+N</kbd>, <kbd>Cmd+N</kbd> on macOS), or New session
 here... in a host's menu in the sidebar, opens the New session dialog:
 
 - **Host**, when more than one is ready: where the session runs.
@@ -23,26 +23,33 @@ here... in a host's menu in the sidebar, opens the New session dialog:
   below). Its name is suggested, and may be changed. The line below it
   says what the branch starts from, and how many uncommitted changes
   stay behind in the folder.
-- **Model**: the models the endpoints list, as `ENDPOINT/MODEL`: the
-  default first, then each endpoint's, its `[model]` sections first.
-  An endpoint that cannot be reached shows why, greyed out. Type in
-  the field at the top to filter the list, or type a model it lacks,
-  `MODEL` or `ENDPOINT/MODEL`, and press Enter. The pick holds for
-  later sessions while the endpoint still lists it.
+- **Model**: the models the endpoints list: the default first, then
+  **Recent**, the models you used last on that host, then each
+  endpoint's under its name, its `[model]` sections first, and last
+  the `[model]` sections no endpoint lists. An endpoint that cannot be
+  reached shows why, greyed out. Type in the field at the top to filter
+  the list by `ENDPOINT/MODEL` (`openrouter/` keeps one endpoint's), or
+  type a model it lacks, `MODEL` or `ENDPOINT/MODEL`, and press
+  <kbd>Enter</kbd>. The pick holds for later sessions while the endpoint
+  still lists it. The model list beside the prompt is the same.
 - **Role**, when the configuration has roles: start in one, with its
   instructions, model and tools (see [Subagents](help:jobs)). A
-  session with a role cannot use Plan mode.
-- **Plan mode**: start in Plan mode (below).
+  session with a role may use Plan mode only if the role's tools name
+  `exit_plan_mode`.
+- **Plan mode**: start in Plan mode (below). Greyed out for a role
+  whose tools do not name `exit_plan_mode`, and for the built-in model
+  without a role: its sessions get a small set of tools (read, write,
+  edit, shell, grep and glob), without Plan mode's.
 
 Once the session is made, the prompt box has the keyboard, so its first
 message may be typed at once.
 
-Session → New session, no folder (Ctrl+Shift+N, Cmd+Shift+N on macOS)
+Session → New session, no folder (<kbd>Ctrl+Shift+N</kbd>, <kbd>Cmd+Shift+N</kbd> on macOS)
 skips the dialog: a No folder session on this computer, with the
 default model, its prompt box ready. Type `/plan` there for Plan mode.
 
-A folder dropped on the window opens the dialog with that folder
-filled in. `prospero DIR` in a terminal starts a session in DIR at
+A folder dropped on the window, anywhere on it, opens the dialog with
+that folder filled in. `prospero DIR` in a terminal starts a session in DIR at
 once.
 
 ## The sidebar's order
@@ -74,48 +81,88 @@ says the row drags: drag it, or the row anywhere, as below. The row
 lifts out as a card that follows the pointer and says where it would
 go.
 
+## By folder
+
+The view button, beside the sort button, switches the sidebar from
+your groups to Folders: a heading for each project, the git repository
+a session works in (for a worktree, the repository it was made from),
+else its folder, and one for sessions with no folder. Each host has its
+own. A folder comes where its newest session would, by the sort you
+chose, so the project you work in now is at the top. A session's row
+then shows only where it works within its folder, if not at its top,
+and the + on a folder's heading starts a new session there. Archived
+and the Trash are as before. Your groups are kept, just not shown, and
+a session can't be dragged into or out of one in this view. The window
+remembers the choice.
+
 ## Going to a session
 
-Session → Go to... (Ctrl+K, Cmd+K on macOS) opens a palette over the
+Session → Go to... (<kbd>Ctrl+K</kbd>, <kbd>Cmd+K</kbd> on macOS) opens a palette over the
 window, in any layout, Focus too, where the sidebar is hidden. Type
 words from a session's title, group, folder or host, or a piece of its
-id: every word must match, and title matches rank first. Up and Down
-move the pick, Enter shows it with its prompt box ready, and Esc, a
-click outside, or Ctrl+K again closes the palette.
+id: every word must match, and title matches rank first. <kbd>Up</kbd> and <kbd>Down</kbd>
+move the pick, <kbd>Enter</kbd> shows it with its prompt box ready, and <kbd>Esc</kbd>, a
+click outside, or <kbd>Ctrl+K</kbd> again closes the palette.
 
 What you type finds more than sessions, each kind under its own
 heading after the sessions: layouts and panes ("focus layout", "show
 jobs"), settings, as the Settings pane's search finds them, and Help's
-sections. Enter applies the layout, shows the pane, opens Settings at
+sections. <kbd>Enter</kbd> applies the layout, shows the pane, opens Settings at
 the setting, or Help at the section.
 
 With nothing typed, it lists the sessions viewed in this window, the
 latest first, then the rest by recent activity, leaving out the one
-shown: Ctrl+K then Enter goes back to the previous session. Subagents
+shown: <kbd>Ctrl+K</kbd> then <kbd>Enter</kbd> goes back to the previous session. Subagents
 and archived sessions are listed only when typed words match them, and
 sessions in the Trash never are.
 
 ## Talking to the agent
 
-Enter sends the prompt. The transcript shows your messages as
+<kbd>Enter</kbd> sends the prompt. The transcript shows your messages as
 Markdown, as it does the agent's: code fences, `inline code`, lists and
 emphasis render, while each line break stays as you typed it and HTML
 tags show as text. The agent gets exactly what you typed. With the
 mouse over a message, its header shows when it was sent, or when the
-agent finished it, in local time, with the date if not today. The buttons
-beside the prompt box are icons,
-named in their tooltips: Send (a paper plane), Attach (a paper clip),
-Open working folder (a folder) and Terminal, which shows the Terminal
-pane with the session's shell in its folder, as Ctrl+` does, on
-whatever host the session runs ([Hosts](help:hosts)). While the agent
-works, Send becomes Steer (a curved arrow), and Stop (a square) shows
-below it. The status line above the box begins with the session's
-mode, model and shell, each a list to switch it. What you send while it works waits at
-the end of the transcript, dimmed and marked "Next step", until the
-agent reads it at its next step (or marked "Queued", for a turn of its
-own, as it is when sent too late for this turn), and its Withdraw
-button takes it back into the box. Stop, or Esc, cancels the turn and
-kills any command it runs.
+agent finished it, in local time, with the date if not today. The
+buttons beside the prompt box are icons in two columns, named in their
+tooltips: Send (a paper plane), Stop (a square) and Pause (two bars)
+on the left; Attach (a paper clip), Open working folder (a folder) and
+Terminal on the right, which shows the Terminal pane with the
+session's shell in its folder, as <kbd>Ctrl+\`</kbd> does, on whatever host the
+session runs ([Hosts](help:hosts)). Each is always there, dimmed when
+it can do nothing, so none moves as a turn begins or ends. While the
+agent works, Send becomes Steer (a curved arrow). The status line
+above the box begins with the session's mode, model, effort and shell,
+each a list to switch it. Effort is how much the model thinks: Default
+is its own, as its settings say, and a level picked holds from the next
+request (changing it can cost a cache miss). What you send while it works waits at the end of
+the transcript, dimmed and marked "Next step", until the agent reads
+it at its next step (or marked "Queued", for a turn of its own, as it
+is when sent too late for this turn), and its Withdraw button takes it
+back into the box. While a plan waits for approval, a message sent
+keeps planning instead, as what to change in the plan
+([Plan mode](help:plan#approving)). Stop cancels the turn and kills any command it
+runs, and so does <kbd>Esc</kbd>, once nothing is left for it to close: from the
+prompt box, the first <kbd>Esc</kbd> leaves the box, and the second stops the
+turn.
+
+Pause holds the agent before its next model request, without ending
+the turn: a response under way stops at once (its text so far is kept,
+its reasoning is not), while a running command, a question waiting for
+you or a subagent's work goes on, and the subagents pause too. The
+status line says "paused", or "pausing" until what runs ends, and Pause
+becomes Resume (a play arrow with a bar), which goes on from there. A
+steer you send meanwhile waits for it. The pause outlasts quitting and
+a restart, though the commands do not: opened again, the session is
+still paused, and Resume goes on in a turn of its own. Stop ends a
+pause along with the turn, and a message you send to a paused session
+that is not working ends the pause too.
+
+After a turn is cut short, by Stop, an error or the harness stopping,
+the transcript offers Continue below the note that says so: the agent
+goes on from where it was, with no message of yours, told only that its
+last response was cut off. It shows there, not beside the prompt box,
+so that a turn ending as you click never turns one button into another.
 
 The line above the prompt box says what the session is doing, and
 for how long. While a llama.cpp server reads a long prompt, a bar
@@ -136,9 +183,40 @@ tokens sent, read from the cache and received, the requests, and the
 output's rate after the first token. Once a session was opened, its
 tooltip in the sidebar gives its time too.
 
-Attach adds files to the message: drop them on the window, paste them,
-or pick them with the paper clip. Images go to a model that takes
-them, as pictures. Any other file goes as text, as `read` shows it:
+Info's Cost row estimates what the session spent, at list prices: each
+request's tokens, as the endpoint counted them, times the model's price
+per million tokens (`[model] price` in Configuration, by default
+Anthropic's own prices for its models), and Anthropic's price for each
+web search. Every request counts, whether it answered, failed,
+retried, was stopped, compacted or titled the session. Subagents' spend
+is added to their parent's and shown apart. A fork, a side chat or an
+import counts only its own requests: what the copied history cost is
+shown apart, as before the fork. It is an estimate, not a bill:
+discounts, plans and taxes are not known here, and a model with no price
+known (a ChatGPT or Copilot sign-in, which a plan pays for, or a model
+of another provider with no `price`) is counted as unpriced. The
+built-in model costs nothing. Sessions from before Prospero priced
+requests have no cost. The sidebar's tooltip gives the total too.
+
+The session bar's gauge is how much of the model's context the
+conversation takes, a tick where compaction begins, amber as it nears;
+its tooltip has the numbers. A server that does not report the window
+shows a count of tokens instead, and the session compacts only once
+the server refuses a prompt as too long. If that refusal states the
+window, the session keeps it from then on, reopened too, and compacts
+ahead of it. Set the model's `context` in Settings to compact ahead
+from the start. Set below the window a server reports, it caps that
+window, and the session compacts as it would in the smaller one.
+
+Attach adds files to the message: drop them on the window (but not on
+the Files pane, which opens them, or while Open file asks for a path,
+which takes the first), paste them, or pick them with the paper clip.
+Files dropped together are attached together or not at all: when the
+message has no room for them all, none are, and the note says why: how
+many more fit, or that ten is the most. While files are dragged over
+the window, the place they would go is outlined, with a card saying
+what a drop there does ([Dropping files](help:keys#dropping-files)).
+Images go to a model that takes them, as pictures. Any other file goes as text, as `read` shows it:
 numbered lines, the first 2000 or so, then a note to read on. The
 session keeps a copy in its own folder, so the agent can read the rest
 without asking. A PDF goes as its text, extracted, a `--- page N ---`
@@ -162,7 +240,7 @@ word after `@` lists other sessions too, by title: picked, the agent is
 given that session's id, to message it with `send_message`.
 
 A long command or subagent keeps the agent from reading what you
-send until it ends. Run in background, on its row, or Ctrl+B (also in
+send until it ends. Run in background, on its row, or <kbd>Ctrl+B</kbd> (also in
 the Session menu and as `/background`) lets it go on by itself while
 the agent goes on with you; the agent is told when it ends. See
 [Jobs, todo and subagents](help:jobs).
@@ -173,11 +251,14 @@ command alone: the agent gets what it printed so far, is told you
 stopped it, and goes on. The row says "stopped".
 
 A message starting with a command runs it instead of going to the
-agent (Tab completes the name):
+agent (<kbd>Tab</kbd> completes the name):
 
 - `/compact [focus]` summarizes older messages now, keeping what the
   focus names;
 - `/model [NAME]` switches the model, or picks one from a list;
+- `/effort [LEVEL]` sets the model's effort (`default`: its own), or
+  picks one from a list; a top-level `effort` in the configuration is
+  where new sessions start;
 - `/shell [NAME]` switches the shell, or picks one from a list;
 - `/rename TITLE` sets the title;
 - `/fork [TURN]` forks the session, or only its first turns;
@@ -187,7 +268,9 @@ agent (Tab completes the name):
 - `/export [raw]` saves the transcript as Markdown, or its raw log;
 - `/plan` and `/plan off` turn Plan mode on and off;
 - `/background` moves the running command or subagents to the
-  background, as Ctrl+B does;
+  background, as <kbd>Ctrl+B</kbd> does;
+- `/pause` pauses the agent, as Pause does, and `/continue` resumes it,
+  or goes on after a turn cut short, as Continue does;
 - `/NAME [args]` uses the skill NAME (see
   [Instructions and skills](help:instructions)).
 
@@ -214,6 +297,14 @@ Only you turn on Bypass, from this list. A subagent has its parent's
 mode. Plan mode turns on or off only while the session is idle or
 waiting on an ask.
 
+## Permissions
+
+The shield at the session bar's right end shows the Permissions pane,
+and hides it again: what the agent may read, write, or never touch
+without asking, granted ahead or taken back, in this session and its
+subagents. The Session menu's **Permissions...** shows it too. See
+[Permissions and asks](help:permissions#the-permissions-pane).
+
 ## The branch and its changes
 
 In a git repository, the session bar shows the branch the session's
@@ -235,12 +326,132 @@ repository, without taking git's locks or changing its index. It is
 [Configuration](help:config)). A session on another host has its
 host's git run there.
 
+## Files
+
+The Files pane shows files, each in a tab of the session shown (a
+subagent's are its session's), up to eight, the one opened least
+recently closing for a ninth. It stays hidden until a file opens:
+Session → Open file... (<kbd>Ctrl+O</kbd>) asks for a path on the session's
+host, this computer or [another](help:hosts), starting from the
+session's folder, which <kbd>Tab</kbd> completes. After the
+path, `:N` goes to line N and `:A-B` to lines A to B, marked with a
+band until text is selected; opening it again goes there again. A file
+dropped on the pane opens in a tab too, rather than being attached,
+and one dropped anywhere while Open file asks fills in its path; as
+files are dragged, the pane or the field is outlined where they would
+go.
+
+A file shows as text, its lines numbered and highlighted, wrapped at
+the pane's width unless Wrap is off (then scrolled sideways), or a
+Markdown file rendered, the Markdown box switching between the two at
+the same line. A file shown is read again when it changes, as far as
+anything here knows: checked as a tool, a job or a turn ends on its
+host, as a turn is rewound, as the window or the pane takes the focus
+and as its tab is picked or a link to it clicked, never by polling, at
+most once a second; the text stays at the same line. Reload (the
+circular arrow) reads it again at once, and a tab's menu closes tabs or
+copies the path. <kbd>Ctrl+W</kbd> (<kbd>Cmd+W</kbd>) closes the front tab while the pane
+has the focus, and <kbd>Ctrl+F</kbd> (<kbd>Cmd+F</kbd>) there finds in the file shown, its
+text or its Markdown as rendered (Edit → Find in file... too). <kbd>Ctrl+G</kbd>
+(<kbd>Ctrl</kbd> on macOS too) goes to a line (`N`, `N:C` or `A-B`), banded like
+a link's lines (Edit → Go to line... too). Reveal (the folder) shows
+the file in the file manager, and Open in editor opens it in your
+editor (`[ui] editor`, or
+[`[ui] editor_line`](settings:ui#editor_line) for one Prospero doesn't
+know) at the line last gone to (a link's first, Go to line's, or the
+current find match's, with its column), else the band's first line,
+else the line at the top, without waiting for it. Reveal works for a
+file on this computer, in a container's folder mounted here, or, on
+Windows, in a WSL distro; for another host's it says why not. Open in
+editor opens another host's file in a Terminal tab there, in that
+host's editor, unless your editor reaches an ssh remote's file itself
+(`gvim`'s `scp://`, Emacs's `/ssh:`, or `[ui] editor_remote`), which
+then opens here ([Hosts](help:hosts#sessions-on-a-remote)); a file in a
+container's folder mounted here, or in a WSL distro, still opens here
+when the editor has a window of its own. A binary file says
+so, with Show as text anyway; past 4 MiB or 100,000 lines only the
+start shows.
+
+The tabs last across a restart, kept with the window's layout: each
+session's, in their order, with the one in front (another host's, once
+it is connected: [Hosts](help:hosts#sessions-on-a-remote)), and the
+window's own, shown when no session is. Each keeps its place in the
+file and its band, Markdown or text, Wrap, Fit and Show as text anyway,
+and Wrap's last choice holds for new tabs. A tab is read again only
+once shown, so a restart reads just the file in front. A session deleted or put in the
+Trash takes its tabs with it.
+
+A file on this computer is read off to the side, as one on another
+host is, so the window carries on meanwhile: "Reading..." shows if
+that takes more than a moment, and Open file says "Checking..." while
+it looks for the path. A file on a share or mount that stops answering
+says "The file system is not responding" after ten seconds; other
+files still open, and that file, or the rest of its network share, is
+refused at once until it answers again, when Retry reads it. Folders
+are listed off to the side as well, for Open file's <kbd>Tab</kbd>, the new
+session's folder field and the folders of an '@' mention: "Listing..."
+shows if that takes more than a moment, and a <kbd>Tab</kbd> pressed meanwhile
+completes once the listing comes.
+
+An editor that runs in a terminal (`vim`, `nvim`, `nano`, `hx`,
+`emacs -nw`), as `[ui] editor`, `$VISUAL` or `$EDITOR` names it, opens
+a file of this computer in a Terminal tab of its session instead, at
+the same line and column, with the keyboard. On Linux and macOS your
+login shell starts it, so your profile's `$PATH` applies
+([Settings](help:config)); on Windows it is found on PATH and runs
+through cmd.exe. On
+Linux with no editor set at all, the tab runs the login shell's
+`$VISUAL` or `$EDITOR`, else `vi`. The tab is named for the editor and
+the file, as `vim notes.txt`. When the editor exits with status 0, as
+after `:wq`, its tab closes and Files shows the file again, read
+again, with the focus. Any other exit (`:cq`) leaves the tab with a
+banner saying how it ended, and its Restart (or <kbd>Enter</kbd>) runs the editor
+on the file again. Open in editor on a file already open in a tab
+shows that tab. Drafts, plans and the configuration file still need an
+editor with a window of its own.
+
+An image file (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` or `.bmp`)
+shows as the image, up to 32 MiB and 16 million pixels, its size in
+pixels above it. Fit, on in each new tab, scales it to the pane, larger
+or smaller; off, it shows at its own size, scrolled. Reload, Reveal and
+Open in editor work as for text, and a line in a link to it is passed
+over. One that cannot be decoded says why.
+
+A link to a file in the transcript, in the plan or in a Markdown file
+shown here opens it too, as the agent writes them:
+`[engine.cpp:42](src/engine.cpp:42)`, a range as `:40-45` or
+`#L40-L45`, a heading as `notes.md#install`, or a `file:///` URL. Its
+tooltip says which file. A session started here asks its agent, in
+its system prompt, to link the files it mentions this way; one started
+by an older version, or by `prospero run`, does not. A relative path is from the folder the
+session worked in when the link was written (a fork into another
+folder keeps its older links pointing where they were), and in a
+Markdown file from the file's own folder, where `#install` alone goes
+to that heading. A line opens the text, even of a Markdown file; a
+click again goes there again. Right-click a link for Open in Files,
+Open in editor (at its line and column) or Copy path. The path on a read, write or edit tool row is a link to
+its file as well, a read's at the lines it read and an edit's at the
+lines it changed; a click elsewhere on the row's header still folds
+it.
+
+Inline code that names a file, such as `src/engine.cpp:42`, becomes a
+link too, but only once Prospero finds that file: on its host, within
+the folder its relative links are from, and never by a network path,
+since nobody asked for that file to be looked at. It looks only at
+what is on screen, and a file not found then is looked for again only
+when shown 15 seconds later or more, and one on a share that stops
+answering just stays plain text. Code inside a link stays part of
+that link.
+
 ## The session's menu
 
 Right-click a session in the sidebar, or open the Session menu, for:
 
-- **Rename...**. A session is titled from its first prompt until you
-  rename it.
+- **Rename...**. A session is titled from its first prompt at once,
+  and after its first turn by its model, which names what the session
+  turned out to be about (a first prompt of six words or fewer stays
+  the title). Your own title replaces either, and nothing replaces
+  yours. See [Session titles](help:config#session-titles).
 - **Move to group**: an existing group, New group..., or Remove from
   group. Groups head the sidebar; a group's own menu renames,
   archives, ungroups, reorders or moves it to the Trash. Or drag the
@@ -250,7 +461,7 @@ Right-click a session in the sidebar, or open the Session menu, for:
   offers Archive, New group... (named as you drop it) and Move to Trash,
   however long the list. Hold the drag just above it, or just under the
   pane's top, to scroll the list; an arrow over the strip says there is
-  more below. Escape cancels a drag. A session never moves
+  more below. <kbd>Esc</kbd> cancels a drag. A session never moves
   to another host, and dropping it never changes the sidebar's order.
 - **Fork**: a new session with a copy of this conversation, titled
   "(fork)", which starts in Build mode. A No folder session's fork gets
@@ -269,11 +480,40 @@ Right-click a session in the sidebar, or open the Session menu, for:
 - **Switch model**: a configured model, or another typed in.
 - **Switch shell**: a `[shell]` section of your configuration, or
   `bash` or `zsh` (not on Windows), `sh`, `powershell` or `cmd` where found, as the picker beside the model's
-  offers. Commands run there from then on; the agent is told at its
-  next request, once, and again after a compaction. A subagent starts
-  in its parent's shell. If the shell's program is gone when the
-  session opens again, commands run in the default shell, and the
-  agent is told.
+  offers, or **bash (builtin)**, the bash built into Prospero, where
+  this build has it. Commands run there from then on; the agent is
+  told at its next request, once, and again after a compaction. A
+  subagent starts in its parent's shell. If the shell's program is
+  gone when the session opens again, or bash (builtin) is not in this
+  build, commands run in the default shell, and the agent is told.
+
+  In bash (builtin), each command starts in the folder the last one
+  ended in, if that one ended on its own (not stopped, cancelled,
+  timed out, moved to the background or killed by a signal) and the
+  folder is still in the session's folder or one you granted;
+  otherwise it starts in the session's folder, and the agent is
+  told. Its exports and exported functions carry too, not other
+  variables, functions or aliases, and the agent's file tools still
+  take relative paths from the session's folder. A background job
+  starts where a command would, but never moves it. Switching shells,
+  even back to bash (builtin), starts over in the session's folder, as
+  does a new session (a worktree session too) or a subagent, and a
+  rewind undoes a `cd` with the rest. A fork or a side chat starts
+  where its original's next command would, and a fork into another
+  folder in that folder. On Linux and macOS the Terminal pane's tabs
+  and Run blocks of such a session run bash (builtin) too, with line
+  editing and history, apart from the agent's commands: nothing
+  carries between them. Ctrl+Z, `jobs`, `fg` and `bg` work as in bash
+  for programs and for pipelines of programs alone, but not for
+  `( ... )`, pipelines with a builtin in them, background pipelines,
+  `( ... ) &` or coprocs. The agent's commands there are held to the
+  [permissions](help:permissions) in what they name themselves, as
+  redirections and `cd`; Terminal tabs are yours, and are not. Closing a tab hangs up what it started, as a
+  terminal's bash does: what was started with `nohup` or `disown`ed
+  lives on, but background pipelines, `( ... ) &` and coprocs end
+  with the tab. On
+  Windows they use the shell auto finds, and Open in external terminal
+  uses the terminal's own everywhere.
 - **Export**: Markdown..., with or without reasoning and tool calls, to
   a file or the clipboard; or Raw log..., the session's log as it is.
 - **Archive**: move it under Archived, at the end of the sidebar.
@@ -303,8 +543,13 @@ Right-click a session in the sidebar, or open the Session menu, for:
   `[ui] terminal`, else Terminal on macOS, Windows Terminal (or a
   console) on Windows, and elsewhere `$TERMINAL` or the first of the
   usual ones found.
-- **New terminal tab** (Ctrl+Shift+`): another shell in its folder, in
-  a tab of the Terminal pane.
+- **New terminal tab** (<kbd>Ctrl+Shift+\`</kbd>): another shell in its folder, in
+  a tab of the Terminal pane. A session has at most 8 tabs, and a host
+  16 open, an editor's tab from Files' Open in editor among them. An
+  editor's tab has a file open: quitting asks first, as for a tab
+  running a program, and says that its unsaved changes would be lost;
+  its menu's Close and Kill hang the editor up, and Restart runs it on
+  the file again.
 - **Close**: stop its background jobs and subagents, deny what it asks
   from then on, and let it go from memory in this window. Opening it
   again reads it back.
@@ -315,6 +560,124 @@ Right-click in the transcript to Copy Message, or to fork there: Fork
 before this prompt puts that prompt in the fork's box to edit and
 send, and Fork after this turn keeps the conversation up to that
 point.
+
+## The agent and your terminals
+
+The agent can read the session's Terminal pane tabs with its
+`read_terminal` tool: a list of them, newest first, each with its
+number (the tab's tooltip shows it, as "Terminal 7"), and a tab's last
+lines as its screen and history show them, up to as many as the tab
+keeps, at most 2000. It reads the tab you used last unless it names
+one. A tab whose shell ended stays readable until you close it.
+
+Where the tab's shell marks its commands (see [Shell
+integration](help:sessions#shell-integration)), the agent can read its last
+commands instead, up to 32, oldest first: each one's command line,
+folder, exit code or that it still runs, how long it took, and its
+output, a long one cut to its first 20 and last 80 lines. This is how
+it sees how something you ran went, such as a build or the tests,
+without reading past it; the list of tabs says what each one is
+running. In a shell that marks none, it gets the tab's lines.
+
+Ask it to tell you when something running in a tab is done ("when the
+tests in terminal 2 finish, tell me if they failed"), and it waits for
+that command as for a background job: it ends its turn, and the
+command's end starts a new one, with its exit code and output, so it
+can answer without you prompting again. This counts toward `[tools]
+auto_resume`, as a job's end does; past it, the agent hears at your
+next prompt. Where the shell marks no commands, it waits until no
+program but the shell has the terminal. A subagent cannot wait.
+
+To ask about something in a tab yourself, use Ask about this
+(<kbd>Ctrl+Shift+L</kbd>, or on the tab's right-click menu). It
+attaches a text file to the session's prompt, which takes the
+keyboard: the text selected in the tab, if any; else a command with
+its folder, exit code (or that it still runs), how long it took, and
+its output, its first 50 and last 200 lines if longer. The menu takes
+the command whose lines you right-clicked, the key the last one run.
+In a shell that marks no commands, it attaches the tab's last 200
+lines. It
+cannot type, and runs nothing. A subagent reads its session's
+tabs, and a side chat in the same folder its original's. The tool is
+offered to sessions you open while `[terminal] agent` is on (the
+default), and refuses once you turn it off.
+
+What you type at a password prompt is hidden from it as `[hidden]`,
+wherever it shows: a prompt with echo off, or a line that asks for a
+password, passphrase, PIN, secret or token, and a line typed just
+ahead of such a prompt. So are the values of secret settings, such as
+an endpoint's `key`. A secret of six bytes or more is hidden anywhere,
+a shorter one only as a whole word. Not hidden: a password you type
+into a shell before you ever type it at a prompt, and what a program
+prints of secrets Prospero does not know (`env`, `cat .env`). In a
+shell without a line editor, such as dash, a command typed just
+before a password prompt may be hidden too.
+
+### Running the agent's commands
+
+A code block in the agent's reply tagged with a shell (`sh`, `bash`,
+`zsh`, `ksh`, `powershell`, `pwsh`, or on Windows `cmd`) has a Run
+button beside Copy while the mouse is over it, and Run in Terminal on
+the right-click menu. It types the block at the prompt of one of the
+session's Terminal tabs, as a paste and <kbd>Enter</kbd>, so that it runs in your
+shell, and stays in its history: a tab whose shell is of the block's
+family (a POSIX shell for `sh`, `bash`, `zsh` and `ksh`, PowerShell for
+`powershell` and `pwsh`, cmd.exe for `cmd`) waiting at its prompt with
+nothing running, in the session's folder, the tab shown if it is one,
+else the right-most, which comes to the front. With none, a new tab
+opens, in the session's folder, with your shell if it is of that
+family, else one that is, and the block goes in at its first prompt. A
+tab whose shell has gone to another folder (`cd`) is passed over, since
+the agent wrote the block for the session's folder; only when no more
+tabs can open does Run take it, and its tooltip says where it is. A
+shell without [shell integration](help:sessions#shell-integration)
+doesn't say its folder, and its tab is taken wherever it is. A block whose lines are prompts
+and output, or that holds characters that would not show, has none.
+
+While the block runs, Run shows its tab and types nothing again; once
+it is over, Run types it again. A tab waits at its prompt when its
+shell has said so: zsh, bash and PowerShell, with `[terminal]
+integration` on, mark each prompt and each command they run. Another
+shell waits at its prompt when the last thing typed in it was <kbd>Enter</kbd>
+and nothing runs; a line half typed, or a quote left open (`quote>`),
+keeps a tab from taking a block. Where its shell marks its commands,
+the agent hears how the block ended, its exit code and its last lines
+(secrets hidden), with its next request; it is not woken for it. The
+agent is asked to put commands that only you can run, such as one that
+asks for your password, in such blocks.
+
+### Opening files from a tab
+
+<kbd>Ctrl</kbd>+click (<kbd>Cmd</kbd>+click on macOS) on a path a
+program printed, such as a compiler's `src/main.c:120:5: error`, shows
+that file at that line; the pointer is a hand over one it can open.
+A relative path is from the folder of the command that printed it,
+even once the shell has moved on, else the tab's folder. A web
+address opens in your browser. A link a program makes with OSC 8,
+as `ls --hyperlink` and some compilers do, opens what it links to: a
+`file://` link in Files, its host taken as the tab's, which in a
+remote session is that host.
+
+### Shell integration
+
+With `[terminal] integration` on (the default), a tab's zsh, bash or
+PowerShell runs Prospero's hooks around your own startup files. At each
+prompt they say which folder the shell is in, and they mark where the
+prompt begins and ends, each command line it runs, and that command's
+exit code. Each mark carries a secret of the tab's, so a program's
+output can't fake one. From the marks a tab keeps a record of its last
+32 commands: the line as you typed it, its folder, when it ran, its
+exit code, and where its output is in the tab's screen and history.
+Output scrolled out of the history, or cleared with it (`clear`), is
+gone from its record too. A tab whose shell ended starts again, with
+Restart, in the folder its shell was last in.
+
+The hooks go only into a shell started as itself: zsh or bash alone or
+with `-l`, PowerShell alone or with `-NoLogo`. Another shell (fish, sh,
+cmd.exe), or one given other arguments, runs as it would anywhere, and
+a tab of it knows only the folder it opened in. A shell started inside
+a tab (`bash` typed at its prompt, or `ssh`) has no hooks either: until
+it exits, the tab knows the outer shell's folder and command.
 
 ## Side chats
 
@@ -368,6 +731,10 @@ session, which can then review and merge its branch.
   be deleted before the worktree can be made there again. Unarchiving
   or restoring the session, or starting a turn in it, checks the branch
   out again at the same place.
+- **Subagents** may get worktrees of their own too, from the agent's
+  task tool (see [Subagents in worktrees](help:jobs#subagents-in-worktrees)).
+  Those go once their branches are merged, or at once if they committed
+  nothing, as well as with their session's archive.
 
 ## The Trash
 

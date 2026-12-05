@@ -78,6 +78,109 @@ gui --quit-after S --shot FILE`, SDL builds only):
 `--theme dark` takes the same shot in dark colors, as
 `docs/screenshot-dark.png`, which the itch.io page shows.
 
+## bash (builtin)
+
+The shell `builtin` is libunabashed ([Building](building.md)), run in
+a process of its own for each command, as a host bash would be: the
+reaper's program on Linux and macOS, the program in the call's job on
+Windows. That process is `prospero` itself, which runs one command and
+exits with its status:
+
+    prospero --bash [--root DIR] [--carry IN] [--state OUT] [--guard FILE] -c CMD
+
+The arguments after the options are bash's own (`-c CMD`, `-l`), with
+`$0` `bash`; `src/bashstate.cpp`'s head describes them all. `--root`,
+on Windows, is the directory of the Unix tools Prospero found for it
+(`ub_config.root`), whose install's `/`, fstab and profile the library
+then takes as its own. `--state OUT` is where a command that ended on
+its own (by `exit` or its end, not by a signal) leaves the directory
+it ended in, for the next: `out/STEM.state`, beside the command's
+output in the session's records, for foreground calls only. It is
+NUL-separated: a version line, `pwd` and `cwd` (logical and native),
+then, only once the library reports what a command itself exported,
+those exports, then `changed` and `end`; a file cut short or of
+another version reads as none. `--carry IN` names the file whose
+exports the command starts with. Its exports are those it started
+with, with the changes the library reports (`ub_exit.delta`, from
+unabashed 0.7.0) over them, and `changed` says whether there were any;
+the directory carries as the next command's working directory and
+`PWD`. By hand:
+
+    $ build/prospero --bash --state st -c 'cd /tmp; exit 3'; echo $?
+    3
+
+`--guard FILE` holds the command to the session's guard, through the
+library's access hook (`ub_config.access`): each file the script names
+itself is checked as `src/bashguard.cpp` decides, and a refusal fails
+that access with a one-line reason, as the script sees a missing
+permission. The engine writes it to `out/shell.guard` for each of the
+agent's runs, foreground and background, replaced whole each time: the
+mode (build, plan or bypass), the guard's roots and holes already
+resolved, the configuration's files, the state directory, the plan
+file and the scratch directory, NUL-separated (`bashguard.cpp`'s head
+gives the layout). A file that cannot be read, or of another version,
+exits 2 rather than run unguarded. Terminal tabs, eval's commands and
+runs by hand take none.
+
+A build without the library prints that bash (builtin) is not in it,
+and exits 126, as does a run that fails to start (2 when out of
+memory); an option without its value exits 2.
+
+A Terminal tab of a session whose shell is bash (builtin) runs, on
+Linux and macOS, an interactive one on its terminal:
+
+    prospero --bash --term [-l]
+
+with the hooks' `--init-file` after it, as for a bash tab. It carries
+nothing, so it takes no other option. It runs under `--reap-tty`, which
+makes it its terminal's session leader with its group in front, as
+the library's terminal mode (`UB_TERMINAL`, unabashed 0.9.0) requires;
+elsewhere it refuses to start and exits 2. It forwards every signal
+to the run plainly, as it comes, SIGCHLD included: that one only
+wakes the run, which on Linux then sees a foreground program's stop at
+once rather than within 16 ms. It has job control as bash's: a program
+in front, a loop's or a function's too, or a pipeline of programs
+alone, gets a group of its own and the terminal, so Ctrl+Z stops it
+(and breaks the loop, as in bash), and `jobs`, `fg`, `bg` and `%N`
+work. `( )` and pipelines with a builtin or a function in them keep
+the host's group in front and cannot stop. Background pipelines,
+`( prog )&` and coprocs stay in the host's group: `fg` and `bg` refuse
+them, and they die with the host even when disowned. A hang-up sends
+HUP to every job but those `disown -h`'d, so disowned and nohup'd jobs
+live on, and `suspend` is refused. Windows refuses `--term`: the GUI's
+executable has no console to give the library. Since shell code runs
+with the host's group in front, between programs and in `read`, a
+hooked tab is busy by the hooks' marks (from a C to its D), and without them (`[terminal] integration
+= false`) by its foreground group, as other shells' tabs. By
+hand, in a terminal of its own, on macOS and on Linux:
+
+    $ script -q /dev/null build/prospero --bash --term
+    $ script -q -c 'build/prospero --bash --term' /dev/null
+
+A command killed by a signal exits as its own bash would have, but
+for the signals that would dump core and leave a crash report naming
+`prospero`: QUIT, ILL, TRAP, ABRT, BUS, FPE, SEGV, SYS, XCPU, XFSZ,
+and EMT on macOS. For those it exits 128+n, as for a program killed by
+one, so `kill -ABRT $$` reads as exit code 134. On Windows every
+signal death exits 0xE0550000 plus 128+n, which Prospero reads back as
+signal n. A soft stop there is the named event
+`Local\prospero-stop-PID`, PID the host's own process ID, which the
+engine makes as it starts the host and sets to stop it, since a GUI
+build's host can't take CTRL_BREAK; the host sends TERM to the command
+and to every program it runs. On Linux and macOS a stop's TERM goes to
+the host, which passes it on the same way, since each program leads a
+session of its own. Either way, the library kills what its programs
+left running as soon as the command ends, so they get no stop grace of
+their own yet.
+
+On Linux and macOS, the host raises its soft limit on open files to
+1024, or the hard limit if lower, when it is below 512, and the
+programs a command runs inherit that limit. In a Debug build on Linux
+other than x86-64, whose fibers switch with `swapcontext`, ASan warns
+on standard error, once for each command, that it doesn't fully
+support `swapcontext`; the warning lands in the command's output, and
+means nothing more.
+
 ## Evals
 
 `prospero eval` measures models on a suite of tasks: how often each
@@ -142,6 +245,12 @@ llama.cpp router on this machine, and a model at Anthropic:
           -o local.jsonl tests/bench/editbench
     $ prospero eval -m anthropic/claude-haiku-5-5 -f all -t t00-operator,t09-delete \
           -o claude.jsonl tests/bench/editbench
+
+`tests/bench/starter` is six small agentic tasks (write a program,
+fix a failing test, rename across files, add a feature, answer from
+the code), each checked by a script, for tuning what small local models
+such as the built-in one are given: compare roles with a copy of the
+suite whose `suite.ini` adds `role = NAME`.
 
 `tests/pdfcorpus.py` builds a corpus of PDFs for testing PDF reading,
 from this machine's programs (TeX Live, Chrome, Quartz, Ghostscript,

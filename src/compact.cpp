@@ -16,7 +16,9 @@
 //    prunes a little less each time and never summarizes.
 // 2. Summarize: the older messages go to the compactor, a model asked
 //    for text only, which writes a summary in fixed sections; a later
-//    compaction updates the previous summary. The newest 20k tokens
+//    compaction updates the previous summary. It is given the texts,
+//    calls and results, and of the reasoning only the end of what no
+//    text of its user turn followed (transcript). The newest 20k tokens
 //    stay verbatim, cut at a message that is not a tool result, so that
 //    a call keeps its result. The summary ends with the files the calls
 //    read and wrote, kept by the harness. One over 16384 tokens, or
@@ -43,6 +45,7 @@ enum : i64 {
     COMPACT_TOOLIN   = 3 << 10,   // bytes of a tool result summarized
     COMPACT_TEXTIN   = 16 << 10,  // bytes of a message summarized
     COMPACT_ARGSIN   = 2 << 10,   // bytes of a call's arguments
+    COMPACT_THINKIN  = 2 << 10,   // bytes of reasoning, its end
     COMPACT_MINUSER  = 4096,      // tokens a compaction the user asks
                                   // for must summarize, at least
 };
@@ -217,12 +220,48 @@ static Str clip(Arena *a, Str s, iz max)
     return finish(&b);
 }
 
-// The messages h[beg, cut) as plain text for the summarizer: reasoning
-// left out, long texts clipped, and at most the newest limit bytes of
-// it (0 for no limit).
+// A text's last max bytes or so, marked as cut.
+static Str cliptail(Arena *a, Str s, iz max)
+{
+    if (s.len <= max) {
+        return s;
+    }
+    Str tail = utf8tail(s, max);
+    Buf b(a, tail.len + 64);
+    print(&b, "[... ");
+    print(&b, (i64)(s.len - tail.len));
+    print(&b, " bytes omitted ...]\n");
+    print(&b, tail);
+    return finish(&b);
+}
+
+static Str const thinkmark = "[assistant reasoning]\n";
+
+// The messages h[beg, cut) as plain text for the summarizer: long texts
+// clipped, and at most the newest limit bytes of it (0 for no limit).
+// Reasoning is left out but for what the agent never surfaced: within
+// each user turn, the reasoning after its last text, or all of it with
+// none, each block's end. A model that works in its reasoning, between
+// tool calls, can go a whole compaction without a reply (issue #41),
+// which would leave the summary its calls and results alone.
 static Str transcript(Arena *a, Arena scratch, Slice<Msg> h, iz beg, iz cut,
                       iz limit)
 {
+    // Walking back: whether a later message of the same user turn has a
+    // text, after which this one's reasoning is left out
+    b32 *later = alloc<b32>(&scratch, cut>beg ? cut-beg : 1);
+    b32  said  = 0;
+    for (iz i = cut-1; i >= beg; i--) {
+        Msg *m = &h[i];
+        later[i-beg] = said;
+        if (m->role == ROLE_USER) {
+            said = 0;
+        }
+        for (iz k = 0; k<m->blocks.len && m->role==ROLE_ASSISTANT; k++) {
+            said |= m->blocks[k].type==BLOCK_TEXT && trim(m->blocks[k].text).len;
+        }
+    }
+
     Slice<Str> parts = {};
     for (iz i = beg; i < cut; i++) {
         Msg *m = &h[i];
@@ -241,10 +280,20 @@ static Str transcript(Arena *a, Arena scratch, Slice<Msg> h, iz beg, iz cut,
             print(&b, clip(&scratch, m->text, COMPACT_TOOLIN));
             print(&b, "\n\n");
             break;
-        case ROLE_ASSISTANT:
+        case ROLE_ASSISTANT: {
+            iz lasttext = -1;
             for (iz k = 0; k < m->blocks.len; k++) {
                 Block *bk = &m->blocks[k];
-                if (bk->type==BLOCK_TEXT && trim(bk->text).len) {
+                lasttext = bk->type==BLOCK_TEXT && trim(bk->text).len ? k : lasttext;
+            }
+            for (iz k = 0; k < m->blocks.len; k++) {
+                Block *bk  = &m->blocks[k];
+                b32    raw = !later[i-beg] && k>lasttext;  // never surfaced
+                if (bk->type==BLOCK_THINK && raw && trim(bk->text).len) {
+                    print(&b, thinkmark);
+                    print(&b, cliptail(&scratch, trim(bk->text), COMPACT_THINKIN));
+                    print(&b, "\n\n");
+                } else if (bk->type==BLOCK_TEXT && trim(bk->text).len) {
                     print(&b, "[assistant]\n");
                     print(&b, clip(&scratch, bk->text, COMPACT_TEXTIN));
                     print(&b, "\n\n");
@@ -256,7 +305,7 @@ static Str transcript(Arena *a, Arena scratch, Slice<Msg> h, iz beg, iz cut,
                     print(&b, "\n\n");
                 }
             }
-            break;
+        } break;
         }
         parts = push(&scratch, parts, finish(&b));
     }
@@ -345,6 +394,12 @@ static Str summaryprompt(Arena *a, Str prev, Str convo, i64 words, Str focus,
         print(&u, prev);
         print(&u, "\n</previous-summary>\n");
     }
+    if (find(convo, thinkmark) >= 0) {
+        print(&u, "\nThe agent's reasoning, under " "[assistant reasoning]" ", is "
+                  "its own, unseen by the user: the end of each part it "
+                  "wrote no reply after. Keep its findings and decisions "
+                  "as you would a reply's.\n");
+    }
     print(&u, "\n<conversation>\n");
     print(&u, convo);
     print(&u, "</conversation>\n");
@@ -398,9 +453,11 @@ static b32 hasgoal(Str summary)
     return 0;
 }
 
-// The summarizer's request: no tools offered, text only.
+// The summarizer's request: no tools offered, text only. Unless cache,
+// cache_prompt false (the built-in model's): a prompt of its own, whose
+// sequence would be dead once the summary replaces the conversation.
 static Str encodesummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
-                         Str convo, i64 words, Str focus, i64 over)
+                         Str convo, i64 words, Str focus, i64 over, b32 cache = 1)
 {
     Str     u = summaryprompt(&scratch, prev, convo, words, focus, over);
     Buf     b(a, u.len + 1024);
@@ -430,6 +487,10 @@ static Str encodesummary(Arena *a, Arena scratch, ModelConf *mc, Str prev,
     putkey(&w, "include_usage");
     putbool(&w, 1);
     putend(&w);
+    if (!cache) {
+        putkey(&w, "cache_prompt");
+        putbool(&w, 0);
+    }
     if (mc->llamacpp) {
         putkey(&w, "return_progress");
         putbool(&w, 1);
@@ -493,6 +554,126 @@ static Str checkpoint(Arena *a, Str summary)
               "<summary>\n");
     print(&b, summary);
     print(&b, "\n</summary>\n</conversation-checkpoint>");
+    return finish(&b);
+}
+
+
+// A plan approved with a clean context (issue #109)
+//
+// The conversation that planned it gives way to a checkpoint the harness
+// writes itself, with no summarizer: the user's own messages (Msg.user)
+// verbatim, long ones cut, as much of the newest as PLANCLEAR_USER
+// holds; what the summary before had of the goal and constraints, if
+// one did; then the plan, or where it is, and what to do next. Its
+// sections are a summary's, so that a later compaction updates it as
+// one (hasgoal). The caller adds the files section (withfiles).
+
+enum {
+    PLANCLEAR_MSG  = 4 << 10,   // a user message, cut to this
+    PLANCLEAR_USER = 16 << 10,  // the user's messages in all
+    PLANCLEAR_PREV = 4 << 10,   // the earlier summary's goal and constraints
+};
+
+struct PlanClear {
+    Str  prev;      // the summary before (summarytext), or null
+    Str  plan;      // the plan as approved, or null for "read it there"
+    Str  planfile;
+    b32  todo;      // the agent has todo_write
+};
+
+static Str const planclearintro =
+    "The user approved the plan below and cleared the conversation "
+    "that planned it, so this checkpoint stands for it. The harness "
+    "wrote it, not a summarizer: the plan and the user's own words "
+    "are as they were.";
+
+// What an earlier summary keeps for a plan's checkpoint: its Goal and
+// Constraints, before its Progress, or of an earlier plan's checkpoint
+// the user's words, before its plan, which was carried out, and without
+// its intro, which this one has. Cut to PLANCLEAR_PREV.
+static Str planclearprev(Arena *a, Str prev)
+{
+    iz at = find(prev, "\n## Progress");
+    iz pl = find(prev, "\n## Approved plan");
+    at = at<0 || (pl>=0 && pl<at) ? pl : at;
+    prev = trim(at<0 ? prev : takehead(prev, at));
+    if (startswith(prev, "## Goal\n")) {
+        prev = trim(cuthead(prev, 8));
+    }
+    if (startswith(prev, planclearintro)) {
+        prev = trim(cuthead(prev, planclearintro.len));
+    }
+    return clip(a, prev, PLANCLEAR_PREV);
+}
+
+static Str planclearsummary(Arena *a, Slice<Msg> h, PlanClear *pc)
+{
+    // The newest user messages that fit, each cut, oldest first
+    Slice<Str> said = {};
+    iz         left = PLANCLEAR_USER;
+    iz         from = h.len;
+    for (iz i = h.len-1; i >= 0; i--) {
+        Msg *m = &h[i];
+        if (!m->user || m->role!=ROLE_USER) {
+            continue;
+        }
+        Str text = clip(a, trim(m->text), PLANCLEAR_MSG);
+        if (text.len > left) {
+            break;
+        }
+        left -= text.len;
+        from  = i;
+        said  = push(a, said, text);
+    }
+    iz dropped = 0;
+    for (iz i = 0; i < from; i++) {
+        dropped += h[i].user && h[i].role==ROLE_USER;
+    }
+
+    Str prev = pc->prev.len ? planclearprev(a, pc->prev) : Str{};
+
+    Buf b(a, 2048 + PLANCLEAR_USER + 64*said.len + prev.len + pc->plan.len +
+             2*pc->planfile.len);
+    print(&b, "## Goal\n");
+    print(&b, planclearintro);
+    if (prev.len) {
+        print(&b, "\n\nFrom the summary of the conversation before the plan:\n\n");
+        print(&b, prev);
+    }
+    if (said.len) {
+        print(&b, "\n\nThe user's messages, oldest first");
+        if (dropped) {
+            print(&b, " (");
+            print(&b, (i64)dropped);
+            print(&b, dropped==1 ? Str(" older one left out)") : Str(" older ones left out)"));
+        }
+        print(&b, ":");
+        for (iz i = said.len-1; i >= 0; i--) {
+            print(&b, "\n\n<user-message>\n");
+            print(&b, said[i]);
+            print(&b, "\n</user-message>");
+        }
+    }
+    print(&b, "\n\n## Approved plan\n");
+    if (pc->plan.len) {
+        print(&b, "As the user approved it, also in ");
+        print(&b, pc->planfile);
+        print(&b, ":\n\n");
+        print(&b, pc->plan);
+    } else {
+        print(&b, "In ");
+        print(&b, pc->planfile);
+        print(&b, ", too long to repeat here: read it first.");
+    }
+    print(&b, "\n\n## Next steps\n"
+              "Plan mode is off: carry out the approved plan now. What you "
+              "read while planning went with the conversation, so read again "
+              "what the work needs (the files listed below, say).");
+    if (pc->todo) {
+        print(&b, " If it has several steps, begin with a todo list of them "
+                  "(todo_write), sent with your first tool call, and keep it up "
+                  "to date.");
+    }
     return finish(&b);
 }
 
@@ -579,11 +760,12 @@ static Files addfiles(Arena *a, Files f, Slice<Msg> h, iz beg, iz end)
     return f;
 }
 
-// A summary's text with the files section after it.
+// A summary's text with the files section after it, in a even with no
+// files: the text is the attempt's, which the next request resets.
 static Str withfiles(Arena *a, Str text, Files f)
 {
     if (!f.read.len && !f.wrote.len) {
-        return text;
+        return clone(a, text);
     }
     Buf b(a, text.len + 1024);
     print(&b, text);

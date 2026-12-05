@@ -106,9 +106,12 @@ enum : i32 {
     EP_RESPONSES,  // Responses (responses.cpp)
     EP_CHATGPT,    // Responses at ChatGPT's Codex backend, signed in
     EP_COPILOT,    // GitHub Copilot, signed in: each model's own format
+    EP_BUILTIN,    // the built-in model, which the desktop window runs
 };
 
-static Str const epkinds[] = {"openai", "anthropic", "responses", "chatgpt", "copilot"};
+static Str const epkinds[] = {
+    "openai", "anthropic", "responses", "chatgpt", "copilot", "builtin",
+};
 
 // A kind by its name, openai if unknown.
 static i32 epkindof(Str name)
@@ -212,7 +215,9 @@ static Str copilotpath(i32 wire)
 // A thin engine's endpoint, whose model calls a connected computer makes
 // (relay.cpp): relay://NAME for kind openai, relay+KIND://NAME for the
 // others (relay+anthropic://NAME), NAME being the [endpoint] section it
-// offered. The URL is the endpoint's identity, the kind included.
+// offered. The URL is the endpoint's identity, the kind included. An
+// endpoint of kind builtin is relay+builtin://NAME, its own section,
+// which the desktop window offers to its own engine.
 struct RelayUrl {
     Str name;
     i32 kind;
@@ -420,6 +425,8 @@ struct MsgSess {
 struct Msg {
     i32          role;
     Str          text;    // user and tool messages
+    b32          user;    // a user message the user wrote (adduser), not
+                          // a nudge or notice
     Slice<Block> blocks;  // assistant messages
     Str          callid;  // tool messages
     Str          spill;   // tool messages: the full output, relative to
@@ -434,6 +441,8 @@ struct Msg {
                           // pages: Anthropic's document, else imgalt
     Str          pdfbad;  // why the API refused that PDF, which is
                           // then not sent (this run only)
+    Str          imgbad;  // why the endpoint refused this message's
+                          // images (refuseimage): not sent (this run only)
     Str          imgb64;  // in a request's history: the screenshot as
                           // base64, or null where it is left out,
     Str          imgalt;  // with this text in its place
@@ -461,6 +470,24 @@ struct Usage {
     i64 out;      // completion tokens
     i64 cached;   // prompt tokens served from the cache
     i64 written;  // prompt tokens written to the cache (Anthropic)
+};
+
+// What a model's tokens cost ([model] price, else price.cpp's table).
+enum : i32 {
+    PRICE_UNSET,  // left to the endpoint's kind and the table
+    PRICE_NONE,   // no price: its requests go unpriced
+    PRICE_SET,
+};
+
+struct Price {
+    i32 how;      // PRICE_*
+    f64 in;       // dollars per million tokens: prompt tokens the cache
+                  // neither read nor wrote
+    f64 out;      // output
+    f64 cached;   // read from the cache
+    f64 written;  // written to the cache
+    i64 above;    // past this many prompt tokens (all of in), every
+    f64 times;    // token costs this many times as much; 0: no limit
 };
 
 static Str blockname(i32 type)
@@ -619,6 +646,14 @@ enum : i32 {
     THINK_DEFAULT,   // not sent: the model's own default
 };
 
+// [model] inline_tools: whether tools that join mid-conversation go
+// inline on Anthropic's Messages API (anthropic.cpp)
+enum : i32 {
+    INLINE_AUTO,  // where known to work (inlineok)
+    INLINE_YES,
+    INLINE_NO,
+};
+
 struct ModelConf {
     Str          name;       // as sent in requests, the model's id
     Str          reasoning;  // field to send reasoning back in, empty: never
@@ -629,9 +664,12 @@ struct ModelConf {
     Str          effjson;    // and its value, or null (cfgeffort)
     Str          chatkw;     // kwargs for OpenAI chat, effort in them where
                              // effort_as is template.NAME
+    Str          effas;      // [model] effort_as and effort_map, for an
+    Str          effmap;     // effort picked later (effortapply)
     b32          llamacpp;   // llama.cpp extras (return_progress,
                              // reasoning_control)
     i64          ctx;        // context limit in tokens, 0 if unknown
+    i64          cfgctx;     // [model] context, 0 if unset: caps ctx
     i64          thinkmax;   // reasoning budget in tokens, 0 for none
     i32          edit;       // the edit tool's format, EDIT_* (edit.cpp)
     // Anthropic
@@ -640,6 +678,7 @@ struct ModelConf {
     i32          think;      // THINK_*
     b32          hidethink;  // thinking_display omitted, else summarized
     Str          effort;     // output_config.effort, empty: not sent
+    i32          inlinetools;  // INLINE_*: [model] inline_tools
     // The desktop tool's screenshots (desktop.cpp)
     i32          coords;     // COORDS_*: how the model gives points
     b32          novision;   // the model takes no images
@@ -647,6 +686,15 @@ struct ModelConf {
     i64          imgpixels;  // [model] image_pixels, 0 if unset
     b32          nopdf;      // [model] pdf off: read sends no PDFs
     b32          conf;       // from a [model NAME] section of its name
+    Price        price;      // [model] price, PRICE_UNSET if not set
+};
+
+// Tools that joined a session mid-conversation, after its prefix's: the
+// array of functions, as the prefix's tools are encoded, and the seq of
+// their record, which orders them among the history's messages.
+struct ToolAdd {
+    i64 seq;
+    Str tools;
 };
 
 struct ChatReq {
@@ -654,10 +702,24 @@ struct ChatReq {
     Str        system;
     Str        tools;    // the tools array, already encoded
     Slice<Msg> history;
+    // Anthropic: the tools of the prefix (tools is these and adds) and
+    // those that joined after it, each defined in the conversation where
+    // it joined if inlineok, which sets inlined if any went there
+    Str            base;
+    Slice<ToolAdd> adds;
+    b32            inlineok;
+    b32            inlined;
     i64        thinkfrom;  // reasoning of messages older than this seq
                            // is not sent back (Anthropic: compaction
                            // changed what it was bound to)
     Str        cachekey;   // the Responses API's prompt_cache_key, if any
+    b32        oneoff;     // OpenAI chat: cache_prompt false, as llama.cpp
+                           // says it, for the built-in model to keep no
+                           // cache of it
+    i64        maxtokens;  // OpenAI chat: max_tokens, over [model]'s, or 0
+    b32        warm;       // OpenAI chat: the built-in model only prefills
+                           // the prompt, up to its last (empty) user
+                           // message, for the next request (REQ_WARM)
 };
 
 // Base64 data as a JSON string, put raw (base64 needs no escapes): as
@@ -942,6 +1004,14 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
     putkey(&w, "include_usage");
     putbool(&w, 1);
     putend(&w);
+    if (r->oneoff) {
+        putkey(&w, "cache_prompt");
+        putbool(&w, 0);
+    }
+    if (r->warm) {
+        putkey(&w, "warm");
+        putbool(&w, 1);
+    }
     if (r->mc->llamacpp) {
         // Prefill progress, and the means to end reasoning early
         putkey(&w, "return_progress");
@@ -950,8 +1020,14 @@ static Str encodechat(Arena *a, Arena tmp, ChatReq *r)
         putbool(&w, 1);
     }
     for (iz i = 0; i < r->mc->extras.len; i++) {
+        if (r->maxtokens && r->mc->extras[i].key=="max_tokens") {
+            continue;  // the request's own, below
+        }
         putkey(&w, r->mc->extras[i].key);
         putraw(&w, r->mc->extras[i].json);
+    }
+    if (r->maxtokens) {
+        putintkey(&w, "max_tokens", r->maxtokens);
     }
     if (r->mc->effkey.len) {
         putkey(&w, r->mc->effkey);
@@ -1009,6 +1085,7 @@ struct Partial {
     b32              indexed;     // so numbered: parts, not think and text
     Str              finish;      // finish_reason, null until one arrives
     Str              id;          // the completion's, null until one arrives
+    Str              model;       // the model that answered, as it says
     Str              refusal;     // why the model declined, if it did
     Usage            usage;
     b32              hasusage;
@@ -1024,6 +1101,16 @@ static Partial *newpartial(Arena *a)
     p->thinkblock = -1;
     p->textblock  = -1;
     return p;
+}
+
+// The model a response says answered it (a JSON string), the first named:
+// what its tokens are priced as (pricefor).
+static void partmodel(Partial *p, Json *model)
+{
+    Str m = jsonstr(model);
+    if (m.len && !p->model.data) {
+        p->model = clone(p->a, m);
+    }
 }
 
 enum : i32 {
@@ -1112,6 +1199,7 @@ static Chunk applychunk(Partial *p, Json *j, Arena *scratch)
     if (id.len && !p->id.data) {
         p->id = clone(p->a, id);
     }
+    partmodel(p, jsonget(j, "model"));
 
     Json *pp = jsonget(j, "prompt_progress");
     if (pp->type == JSON_OBJECT) {
@@ -1419,6 +1507,7 @@ static i32 classify(i32 status, Str text)
         "reduce the length of the messages",
         "request_too_large",          // Anthropic: the body, 413
         "exceed context limit",       // Anthropic: input plus max_tokens
+        "range of input length",      // DashScope: "should be [1, N]"
     };
     if (contains(text, "failed to parse tool call arguments") ||
             contains(text, "raise_exception") ||
@@ -1493,8 +1582,8 @@ struct Overflow {
 
 // The sizes an overflow error reports: llama.cpp's n_prompt_tokens and
 // n_ctx, OpenAI's and vLLM's "maximum context length is N tokens" with
-// "(N in the messages", or Anthropic's "prompt is too long: N tokens >
-// M maximum".
+// "(N in the messages", Anthropic's "prompt is too long: N tokens >
+// M maximum", or DashScope's "Range of input length should be [1, M]".
 static Overflow overflowsizes(Arena scratch, Str body)
 {
     Overflow r = {};
@@ -1505,6 +1594,9 @@ static Overflow overflowsizes(Arena scratch, Str body)
     r.ctx    = jsonint(jsonget(e, "n_ctx"), 0);
     if (!r.ctx) {
         r.ctx = numberafter(body, "maximum context length is");
+    }
+    if (!r.ctx) {
+        r.ctx = numberafter(body, "range of input length should be [1,");
     }
     if (!r.prompt && findfold(body, "prompt is too long:")>=0) {
         r.prompt = numberafter(body, "prompt is too long:");
@@ -1561,13 +1653,14 @@ static i64 httpdate(Str s)
     i32 mon  = 0;
     for (; mon<12 && !equalfold(months[mon], f[1]); mon++) {}
     Str hms = f[3];
-    if (!day.ok || !year.ok || mon==12 || hms.len!=8) {
-        return -1;
+    if (!day.ok || !year.ok || mon==12 || hms.len!=8 ||
+            day.val<1 || day.val>31 || year.val<1970 || year.val>9999) {
+        return -1;  // nor one whose arithmetic would overflow
     }
     Int hh = parseint(takehead(hms, 2));
     Int mm = parseint(Str{hms.data+3, 2});
     Int ss = parseint(Str{hms.data+6, 2});
-    if (!hh.ok || !mm.ok || !ss.ok) {
+    if (!hh.ok || !mm.ok || !ss.ok || hh.val>23 || mm.val>59 || ss.val>60) {
         return -1;
     }
     i64 days = epochdays(year.val, mon+1, day.val);

@@ -19,7 +19,9 @@ ssh for a remote host's files and processes.
 With --host, the fake provider runs here and the harness runs on the
 Windows host over ssh, reaching the provider through a reverse tunnel;
 PATH is the prospero.exe already on that host. busybox.exe is copied next
-to it from the host's w64devkit, which is how the harness finds its shell.
+to it from the host's w64devkit, which is how the harness finds its shell;
+from a newer w64devkit, whose busybox has no shell applet, its sh.exe too,
+and the harness runs with w64devkit's bin first on PATH (see stageshell).
 
   uv run tests/scenarios.py --prospero 'C:/DOCUME~1/u/LOCALS~1/Temp/prospero.exe' \\
       --xp XPHOST [NAME ...]
@@ -49,6 +51,9 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 import zlib
 
 sys.dont_write_bytecode = True
@@ -172,9 +177,34 @@ class LocalHost:
             print(f"     kill: {e}", flush=True)
 
 
+def stageshell(host, root):
+    """Copy w64devkit's shell into the run's root, where the harness
+    finds it next to itself: busybox.exe, or, from a newer w64devkit
+    whose busybox.exe has no shell applet, its separate sh.exe beside
+    it, as in w64devkit's bin. That sh.exe finds the usual tools on
+    PATH alone, so then the bin's own path, for the harness's PATH
+    (pathenv), else None."""
+    bb = '"$HOME/w64devkit/bin/busybox.exe"'
+    ok = host.sh(f'{bb} sh -c "echo ok" 2>/dev/null || true', check=False)
+    host.sh(f"mkdir -p {root} && cp {bb} {root}/busybox.exe")
+    if ok.strip() == "ok":
+        return None
+    host.sh(f'cp "$HOME/w64devkit/bin/sh.exe" {root}/sh.exe')
+    return host.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip().replace("/", "\\")
+
+
+def pathenv(binpath, env):
+    """env, with binpath (stageshell's) first on the inherited PATH,
+    which cmd.exe expands; a PATH of env's own stays as given."""
+    if not binpath or "PATH" in (env or {}):
+        return env
+    return dict(env or {}, PATH=binpath + ";%PATH%")
+
+
 class SshHost:
     """A Windows host reached over ssh, with busybox from w64devkit."""
     windows = True
+    binpath = None  # w64devkit's bin, for PATH, as stageshell says
 
     def __init__(self, host, prospero, port, rport):
         self.host = host
@@ -190,9 +220,8 @@ class SshHost:
             self.url = f"http://127.0.0.1:{rport}"
             tmp = self.sh("echo \"$TMP\"").strip()
             self.root = f"{tmp}/prospero-scen-{random.randrange(1 << 32):08x}"
-            self.sh(f"mkdir -p {self.root} && cp $HOME/w64devkit/bin/busybox.exe "
-                    f"{self.root}/busybox.exe && cp {shlex.quote(prospero)} "
-                    f"{self.root}/prospero.exe")
+            self.binpath = stageshell(self, self.root)
+            self.sh(f"cp {shlex.quote(prospero)} {self.root}/prospero.exe")
         except BaseException:
             self.close()
             raise
@@ -283,6 +312,7 @@ class SshHost:
             return '"' + a + '"' if (" " in a or not a) else a
         win = lambda p: p.replace("/", "\\")
         # cmd.exe keeps a blank before && in the value, hence the quotes
+        env = pathenv(self.binpath, env)
         sets = "".join(f'set "{k}={v}"&& ' for k, v in (env or {}).items())
         cmd = (f"{sets}cd /d {win(cwd)} && {win(self.exe)} " +
                " ".join(q(a) for a in args))
@@ -342,9 +372,8 @@ class XpHost(SshHost):
         # A name of the run's own, which no other run's harness, nor any
         # engine of the user's, has
         self.exename = f"p-{run}.exe"
-        self.sh(f"mkdir -p {self.root} && "
-                f"cp \"$HOME/w64devkit/bin/busybox.exe\" {self.root}/busybox.exe && "
-                f"cp {shlex.quote(prospero)} {self.root}/{self.exename}")
+        self.binpath = stageshell(self, self.root)
+        self.sh(f"cp {shlex.quote(prospero)} {self.root}/{self.exename}")
         self.exe = f"{self.root}/{self.exename}"
 
     def close(self):
@@ -370,8 +399,16 @@ class XpHost(SshHost):
 
     def popen(self, args, cwd, stdin=False, env=None):
         sets = "".join(f"{k}={shlex.quote(v)} " for k, v in (env or {}).items())
+        if self.binpath and "PATH" not in (env or {}):
+            sets += f'PATH={shlex.quote(self.binpath)}";$PATH" '
         cmd = (f"cd {shlex.quote(cwd)} && {sets}{shlex.quote(self.exe)} " +
                " ".join(shlex.quote(a) for a in args))
+        if len(cmd.encode()) > 3000:
+            # skeeto/sshd cuts an exec's command line at 4 KiB, so a long
+            # one (a prompt of JSON, as read_pdf_more's) goes in a script
+            script = f"{self.root}/cmd-{random.randrange(1 << 32):08x}.sh"
+            self.write(script, cmd + "\n")
+            cmd = f"exec sh {shlex.quote(script)}"
         return subprocess.Popen(
             ["ssh", "-o", "ConnectTimeout=30", self.host, cmd],
             stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
@@ -557,7 +594,8 @@ class T:
                            "XDG_CONFIG_HOME": host.join(self.home, ".config")}
         # Endpoint settings, with "_top" settings before any section,
         # "_path" after the endpoint's URL, "_extra" as more sections,
-        # where {model} and {model2} are the scenario's model names, and
+        # where (in these and in "_top" and endpoint settings) {model}
+        # and {model2} are the scenario's model names, and
         # {nonce} its own part of a model name (evalmodel), and
         # any other "_name" as the section [name] ("_guard" in [guard],
         # "_tools" in [tools] and so on)
@@ -574,9 +612,15 @@ class T:
         ini.update(conf)
         self.serveurl = f"{host.url}/fake/serve"  # put up by fake_provider.STATE.served
         self.epurl = f"{host.url}/{path}"
-        body = "".join(f"{k} = {v}\n" for k, v in top.items())
+        def names(v):
+            # {model}, {model2} and {nonce} in a top or endpoint setting
+            for k, n in (("{model}", self.model), ("{model2}", self.model2),
+                         ("{nonce}", self.nonce)):
+                v = v.replace(k, n) if isinstance(v, str) else v
+            return v
+        body = "".join(f"{k} = {names(v)}\n" for k, v in top.items())
         body += f"[endpoint fake]\nurl = {host.url}/{path}\n" + "".join(
-            f"{k} = {v}\n" for k, v in ini.items())
+            f"{k} = {names(v)}\n" for k, v in ini.items())
         for name, settings in sections.items():
             body += f"[{name}]\n" + "".join(f"{k} = {v}\n" for k, v in settings.items())
         body += extra.format(model=self.model, model2=self.model2, nonce=self.nonce)
@@ -635,6 +679,9 @@ class T:
 
     def compactions(self):
         return fake_provider.STATE.log(self.model + "#compact")
+
+    def titles(self):
+        return fake_provider.STATE.log(self.model + "#title")
 
     def check(self, cond, msg):
         if not cond:
@@ -760,8 +807,10 @@ def compact(names):
     return out
 
 
-# The last line of a subagent's call: how long it worked.
-WORKED = re.compile(r"\n\n\[The subagent worked for [0-9][0-9. a-z]*\.\]\Z")
+# The last line of a subagent's call: how long it worked, and what its
+# context and requests came to (issue #40).
+WORKED = re.compile(r"\n\n\[The subagent worked for [0-9][0-9. a-z]*\."
+                    r"( Its context peaked at [^]\n]* requests?\.)?\]\Z")
 
 
 def report(text):
@@ -855,6 +904,46 @@ def bytewise(t):
             "a call assembled from single bytes runs")
     t.check(r.text().endswith("Every byte arrived on its own."), f"text {r.text()!r}")
     t.check(not r.all("retry"), "no retries")
+
+
+@scenario(bound=10)
+def crash_said(t):
+    """A fatal fault says what it was on standard error, which is all a
+    detached window's launch can report of it (#74), and the process
+    still dies of it. PROSPERO_TEST_CRASH faults on purpose; "detached"
+    only in a --detached window. A sanitizer's handler goes first, so it
+    is told to keep out of SIGSEGV here. Not on macOS, whose crash
+    reporter puts a dialog on the desktop for each run."""
+    if sys.platform == "darwin" and not t.host.windows:
+        raise Skip("macOS shows a crash dialog")
+    env = dict(t.tmpenv, ASAN_OPTIONS="handle_segv=0:handle_abort=0")
+
+    def run(value):
+        p = t.host.popen(["--version"], t.work, env=dict(env, PROSPERO_TEST_CRASH=value))
+        out, err = p.communicate(timeout=20)
+        return p.returncode, out, err
+    rc, out, err = run("1")
+    t.check(rc != 0, f"the process died of it: exit {rc}")
+    line = next((l for l in err.splitlines() if l.startswith("prospero: crashed with")), "")
+    t.check(line, f"it said so: {rc} {out!r} {err!r}")
+    t.check(("access violation" if t.host.windows else "SIGSEGV") in line,
+            f"named the fault: {line!r}")
+    t.check("0x44" in line, f"named the address: {line!r}")
+    if not t.host.windows:
+        # Killed by the signal, as without the note: a core or the
+        # system's crash report sees the same fault
+        t.check(rc in (-11, 128+11, 139), f"killed by SIGSEGV: {rc}")
+    rc, out, err = run("detached")
+    t.check(rc == 0 and "prospero" in out and "crashed" not in err,
+            f"not a detached window: no crash: {rc} {out!r} {err!r}")
+    if not t.host.windows:
+        # A trap, as a sanitizer's: said once, then dies of it, where
+        # SA_RESETHAND may leave SIGTRAP and SIGILL's handler in place
+        rc, out, err = run("trap")
+        said = [l for l in err.splitlines() if l.startswith("prospero: crashed with")]
+        t.check(len(said) == 1 and ("SIGTRAP" in said[0] or "SIGILL" in said[0]),
+                f"a trap said once: {said[:3]!r}")
+        t.check(rc in (-5, -4, 128+5, 128+4, 133, 132), f"killed by the trap: {rc}")
 
 
 @scenario(conf={"idle_timeout": 3, "progress_timeout": 5}, bound=20)
@@ -1175,9 +1264,14 @@ def job_notice(t):
     t.check(je.get("status") == "exited" and je.get("exit") == 0 and je.get("resume") == 1,
             f"job.end {je}")
     t.check(je.get("tail") == "done-42\n", f"its output's end, for the Jobs pane: {je}")
+    js = r.last("job.start")
+    t.check(js.get("description") == "Wait, then print", f"its name, one line: {js}")
+    notice = r.last("notice")
+    t.check(notice.get("text", "").startswith("Background job 1 (Wait, then print) ended"),
+            f"the notice names it: {notice}")
     text = r.last("notice").get("text", "")
     t.check("exited with code 0" in text and "done-42" in text, f"notice {text!r}")
-    t.check("Saw: Background job 1 ended: it exited with code 0" in r.text(),
+    t.check("Saw: Background job 1 (Wait, then print) ended: it exited" in r.text(),
             f"text {r.text()!r}")
 
 
@@ -1430,7 +1524,8 @@ def resume_cap(t):
         je = h.wait(lambda e: e.get("ev") == "job.end" and e.get("job") == 2)
         t.check(not je.get("resume"), f"the second does not: {je}")
         note = h.wait(lambda e: e.get("ev") == "note" and e.get("sid") == sid)
-        t.check("auto_resume" in note["text"], f"note {note}")
+        t.check("auto_resume" in note["text"] and "1 turns" in note["text"] and
+                "-1 for no limit" in note["text"], f"note {note}")
         time.sleep(0.3)
         t.check(len(h.all("turn", sid)) == 2, "no third turn by itself")
         h.send("prompt", sid=sid, text="what happened?")
@@ -1438,6 +1533,23 @@ def resume_cap(t):
         last = t.requests()[-1]["body"]["messages"]
         t.check("Background job 2 ended" in last[-1]["content"] and
                 last[-2]["content"] == "what happened?", f"told at the prompt: {last[-2:]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"auto_resume": -1}}, bound=15)
+def resume_unlimited(t):
+    """auto_resume = -1 sets no limit: each job's end starts a turn."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        for job, turn in ((1, 2), (2, 3)):
+            je = h.wait(lambda e: e.get("ev") == "job.end" and e.get("job") == job)
+            t.check(je.get("resume") == 1, f"job {job} resumes: {je}")
+            h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and e.get("turn") == turn)
+        t.check(not h.all("note", sid), f"no note: {h.all('note', sid)}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -1607,9 +1719,10 @@ def bgheard(t, h, sid, kid, turn):
     n = [e for e in h.all("notice", sid) if e.get("kind") == "task"]
     t.check(len(n) == 1 and n[0].get("child") == kid and
             n[0].get("child_title") == "Slow child" and
-            n[0]["text"] == f"The subagent \"Slow child\" (session {kid}), which the user "
-                            f"moved to the background, finished. Its report:\n\n"
-                            f"Child report: flagged", f"notice {n}")
+            report(n[0]["text"]) == f"The subagent \"Slow child\" (session {kid}), "
+                                    f"which the user moved to the background, "
+                                    f"finished. Its report:\n\nChild report: flagged",
+            f"notice {n}")
     last = t.requests()[-1]["body"]["messages"]
     t.check(last[-1]["role"] == "user" and "Child report: flagged" in last[-1]["content"],
             f"the agent read it: {last[-1]}")
@@ -1729,6 +1842,29 @@ def rewind_reopen(t):
         got = [(os.path.basename(f["path"]), f["result"]) for f in rr.get("files", [])]
         t.check(got == [("b.txt", "removed"), ("a.txt", "removed")], f"rewound {rr}")
         t.check(t.file("a.txt") is None and t.file("b.txt") is None, "both gone")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def cut_big(t):
+    """cut back to a turn after prompts over a MiB in all: only the
+    chosen turn's prompt is kept for the reply, not every one before it."""
+    model = t.model.replace(":cut_big:", ":plain:")
+    fake_provider.STATE.register(model, meta={"n_ctx": 4000000, "n_ctx_train": 4000000})
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=model, endpoint="fake")["sid"]
+        bigs = [" ".join(f"p{k}w{i}" for i in range(60000)) for k in range(3)]  # 500 KB
+        for n, text in enumerate(bigs + ["last"], 1):
+            r = h.call("prompt", sid=sid, text=text)
+            t.check(r.get("ok") == 1, f"prompt {n}: {str(r)[:300]}")
+            end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
+                         and e.get("turn") == n)
+            t.check(end["why"] == "done", f"turn {n}: {end}")
+        r = h.call("cut", sid=sid, turn=4)
+        t.check(r.get("ok") == 1 and r.get("next") == "last", f"cut {str(r)[:300]}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -2124,6 +2260,66 @@ def memory_scope(t):
     t.check("memory" not in names(kid) and "# Memory" not in system(kid), "no subagent's")
 
 
+@scenario(bound=20)
+def file_links(t):
+    """Only a session whose replies a frontend shows is asked to link the
+    files it mentions: one opened attended, and its subagent, but not one
+    unattended, one with only the project's instructions (as an eval's),
+    nor a run. A fork into another folder, whose prefix is built as it is
+    first opened, has it if that open is attended."""
+    ext = t.host.join(t.base, "ext")
+    t.host.mkdir(ext)
+    h = t.headless()
+    bullet = "- When you mention files in replies, link them in Markdown"
+
+    def logpre(sid):
+        pre = [e["system"] for e in logged(t, sid) if e["ev"] == "prefix"]
+        return pre[0] if len(pre) == 1 else f"{len(pre)} prefixes"
+
+    def prefix(text, **kw):
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", **kw)["sid"]
+        h.send("prompt", sid=sid, text=text)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        return sid, logpre(sid)
+
+    def moved(sid, **kw):
+        r = h.call("fork", sid=sid, cwd=ext)
+        t.check(r.get("ok") == 1, f"fork: {r}")
+        o = h.call("open", sid=r["sid"], **kw)
+        t.check(o.get("ok") == 1, f"open {o}")
+        return logpre(r["sid"])
+
+    try:
+        sid, shown = prefix("delegate", attended=1)
+        _, alone = prefix("go")
+        _, proj = prefix("go", attended=1, instructions="project")
+        forked = moved(sid, attended=1)
+        unseen = moved(sid)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    # Then the Run blocks' bullet, read_terminal being offered: not on
+    # XP, which has no terminals (no ConPTY before Windows 10 1809)
+    if isinstance(t.host, XpHost):
+        t.check(bullet in shown and "around a path with spaces.\n\nWorking directory: " in shown,
+                f"attended, no terminals: {shown[:1200]!r}")
+    else:
+        t.check(bullet in shown and "around a path with spaces.\n- When the user must run" in shown
+                and "Run everything else yourself.\n\nWorking directory: " in shown,
+                f"attended: {shown[:1200]!r}")
+    kid = fake_provider.system_of(t.requests(t.model2)[0]["body"])
+    t.check(bullet in kid, f"its subagent: {kid[:1200]!r}")
+    t.check(bullet not in alone, "unattended")
+    t.check(bullet not in proj, "the project's instructions only")
+    t.check(bullet in forked, f"a fork into another folder, opened attended: {forked[:1200]!r}")
+    t.check("Guidelines:" in unseen and bullet not in unseen, "the same, opened unattended")
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    pre = r.all("prefix")
+    t.check(len(pre) == 1 and "Guidelines:" in pre[0]["system"] and
+            bullet not in pre[0]["system"], f"a run: {pre[:1]}")
+
+
 @scenario(bound=15)
 def memory_plan(t):
     """A save in plan mode, which changes no project file."""
@@ -2306,7 +2502,10 @@ def todo(t):
     kinds = [n["kind"] for n in r.all("nudge")]
     t.check(kinds == ["todo"], f"nudges {kinds}")
     text = r.last("nudge")["text"]
-    t.check("[>] write it" in text and "[ ] test it" in text, f"nudge {text!r}")
+    # One line, not the list again (#47)
+    t.check(text.startswith("Your todo list still has 2 items not done (0 of 2 done); "
+                            "in progress: write it. Continue") and "[ ]" not in text,
+            f"nudge {text!r}")
     todos = r.all("todo")
     t.check(len(todos) == 2 and all(i["status"] == "done" for i in todos[1]["items"]),
             f"todo records {todos}")
@@ -2345,7 +2544,7 @@ def todo_ops(t):
         [("write a", "done"), ("write b", "done")],
     ], f"lists {lists}")
     ends = [(e["status"], e["text"]) for e in r.all("tool.end")]
-    t.check(ends[2] == ("ok", "Todo list, 1 of 2 done, left:\n[>] write b (in progress)\n"),
+    t.check(ends[2] == ("ok", "Todo list, 1 of 2 done; in progress: write b.\n"),
             f"after done {ends[2]!r}")
     t.check(ends[4][0] == "error" and 'no item "write z"' in ends[4][1], f"bad name {ends[4]!r}")
     t.check(ends[-1] == ("ok", "Todo list, 2 of 2 done.\n"), f"the end {ends[-1]!r}")
@@ -2355,6 +2554,41 @@ def todo_ops(t):
     t.check(ends[7][1].endswith("Next time, mark items with done and start instead "
                                 "of sending the whole list again."), f"resent {ends[7]!r}")
     t.check(not r.all("nudge"), "no nudges")
+
+
+@scenario(bound=10)
+def todo_rename(t):
+    """rename rewords an item where it is and keeps its status; a whole
+    list sent to reword one is told to use rename next time."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    lists = [[(i["content"], i["status"]) for i in x["items"]] for x in r.all("todo")]
+    t.check(lists == [
+        [("write a", "in_progress"), ("write b", "pending"), ("check", "pending")],
+        [("write a", "done"), ("write b twice", "in_progress"), ("check", "pending")],
+        [("write a", "done"), ("write b twice", "done"), ("check both", "in_progress")],
+        [("write a", "done"), ("write b twice", "done"), ("check both", "done")],
+    ], f"lists {lists}")
+    ends = [(e["status"], e["text"]) for e in r.all("tool.end")]
+    t.check(ends[2] == ("ok", "Todo list, 1 of 3 done; in progress: write b twice.\n"),
+            f"after rename {ends[2]!r}")
+    t.check(ends[4][1].endswith("Next time, reword items with rename instead of sending "
+                                "the whole list again."), f"reworded {ends[4]!r}")
+
+
+@scenario(bound=10)
+def resume_qualified(t):
+    """run --resume -m ENDPOINT/MODEL takes the endpoint from the name,
+    as a new session does, rather than sending it all as the model."""
+    r1 = t.run()
+    t.check(r1.rc == 0, f"exit {r1.rc}: {r1.stderr}")
+    sid = r1.events[0].get("sid")
+    r2 = t.run("again", resume=sid, extra=["-e", "", "-m", f"fake/{t.model}"])
+    t.check(r2.rc == 0, f"exit {r2.rc}: {r2.stderr}")
+    at = r2.last("attempt")
+    t.check(at.get("model") == t.model and at.get("endpoint") == t.epurl,
+            f"attempt {at}")
+    t.check(r2.last("turn.end").get("why") == "done", f"turn.end {r2.last('turn.end')}")
 
 
 @scenario(bound=10)
@@ -2439,7 +2673,8 @@ def rewind(t):
 def instructions(t):
     """AGENTS.md from the user and from the repository root down, with
     imports, in the system prompt; a subdirectory's when the agent
-    works there, as a note."""
+    works there, as a note, which leaves out the text of one the agent
+    read whole itself (issue 119)."""
     xdg = t.host.join(t.base, "xdg")
     t.host.mkdir(t.host.join(xdg, "prospero"))
     t.host.write(t.host.join(xdg, "prospero", "AGENTS.md"), "Global rule: be brief.\n")
@@ -2454,6 +2689,10 @@ def instructions(t):
     t.host.mkdir(t.host.join(t.work, "pkg"))
     t.put("pkg/CLAUDE.md", "Pkg rule: no globals.\n")
     t.put("pkg/x.txt", "hello\n")
+    t.host.mkdir(t.host.join(t.work, "lib"))
+    t.put("lib/AGENTS.md", "Lib rule: no macros.\n")
+    t.host.mkdir(t.host.join(t.work, "part"))
+    t.put("part/AGENTS.md", "Part rule one.\nPart rule two.\n")
 
     r = t.run(env={"XDG_CONFIG_HOME": xdg})
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
@@ -2465,8 +2704,8 @@ def instructions(t):
         t.check(unwanted not in system, f"{unwanted} not in the system prompt")
     t.check(all(m[0]["content"] == system for m in reqs), "the system prompt stays")
     ins = r.all("instructions")
-    t.check(len(ins) == 2 and ins[0]["why"] == "start" and ins[1]["why"] == "nested",
-            f"records {ins}")
+    t.check(len(ins) == 4 and ins[0]["why"] == "start" and
+            all(x["why"] == "nested" for x in ins[1:]), f"records {ins}")
     names = [os.path.basename(f["path"]) for f in ins[0]["files"]]
     t.check(names == ["AGENTS.md", "AGENTS.md", "style.md"], f"loaded {names}")
     t.check(any(s.endswith("outside.md") for s in ins[0].get("skipped", [])), "skipped")
@@ -2475,6 +2714,17 @@ def instructions(t):
     t.check(reqs[1][-1]["role"] == "user" and "Pkg rule" in reqs[1][-1]["content"],
             f"told at the next request: {reqs[1][-1]}")
     t.check(sum("Pkg rule" in (m.get("content") or "") for m in reqs[2]) == 1, "once")
+
+    # Read whole: loaded, its text only in the read's result
+    t.check([os.path.basename(os.path.dirname(f["path"])) for f in ins[2]["files"]] == ["lib"],
+            f"lib loaded {ins[2]}")
+    t.check(sum("Lib rule" in (m.get("content") or "") for m in reqs[3]) == 1,
+            f"lib once: {reqs[3][-2:]}")
+    note = reqs[3][-1].get("content") or ""
+    t.check(reqs[3][-1]["role"] == "user" and "seen in full" in note, f"lib named: {note!r}")
+    # Read in part: its text comes in the note too
+    t.check(sum("Part rule two" in (m.get("content") or "") for m in reqs[4]) == 1,
+            f"part told: {reqs[4][-2:]}")
 
 
 def skillhome(t):
@@ -2500,6 +2750,9 @@ def powershell(t):
     if not t.host.windows:
         t.note("Windows only")
         return
+    if isinstance(t.host, XpHost):
+        raise Skip("no PowerShell on XP, an optional install there (shell = powershell "
+                   "not found is as auto)")
     r = t.run(timeout=60)
     t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
     ends = [e["text"] for e in r.all("tool.end")]
@@ -2573,6 +2826,694 @@ def path_settings(t):
             f"PATH from {norm(pre)} to {norm(post)}: {line!r}")
 
 
+# Commands ([command NAME]): programs run as tools of their own
+#
+# On Windows a command runs only a .exe or .com, so there the programs
+# are w64devkit's busybox.exe, by its full path, running a script with
+# its sh, the applet and the script hidden words of the usage.
+
+def busybox(t):
+    """w64devkit's busybox.exe on a Windows host, by its full path."""
+    bb = getattr(t.host, "busybox", None)
+    if not bb:
+        if isinstance(t.host, LocalHost):
+            bb = shutil.which("busybox") or ""
+            bb = bb and os.path.join(os.path.dirname(bb), "busybox.exe").replace("\\", "/")
+        else:
+            bb = t.host.sh('cd "$HOME/w64devkit/bin" && (pwd -W 2>/dev/null || pwd)').strip() + "/busybox.exe"
+        if not bb:
+            raise RuntimeError("no busybox.exe on PATH")
+        t.host.busybox = bb
+    return bb
+
+
+def hostcopy(t, src, dst):
+    if isinstance(t.host, LocalHost):
+        shutil.copyfile(src, dst)
+    else:
+        t.host.sh(f"cp {shlex.quote(src)} {shlex.quote(dst)}")
+
+
+def hostremove(t, path):
+    if isinstance(t.host, LocalHost):
+        os.remove(path)
+    else:
+        t.host.sh(f"rm -f {shlex.quote(path)}")
+
+
+class Argv:
+    """A command's program as argvprog makes it: program, its [command]
+    program value; head, the name its usage lines may begin with; hidden,
+    the hidden words its usage lines take after the head ("{sh}
+    {SCRIPT} " on Windows, else none); pre, the argv before the call's
+    words; script, the script it runs."""
+
+    def __init__(self, program, head, hidden, pre, script):
+        self.program, self.head, self.hidden = program, head, hidden
+        self.pre, self.script = pre, script
+
+
+def argvprog(t, d, name, copy=False):
+    """A program in d that prints each of its words in brackets, a line
+    each, then the directory it runs in and its PATH: an Argv. On POSIX
+    the script itself, d/name. On Windows busybox.exe running it, by
+    sh: w64devkit's own, or with copy a copy in d named busybox-NAME.exe
+    (which busybox runs as itself, by its prefix), for a program found
+    on PATH by its name, or one in a directory of its own."""
+    t.host.mkdir(d)
+    p = t.host.join(d, name)
+    t.host.write(p, "#!/bin/sh\nfor a in \"$@\"; do printf '[%s]\\n' \"$a\"; done\n"
+                    "echo \"cwd=$(pwd -P)\"\necho \"PATH=$PATH\"\n")
+    if not t.host.windows:
+        os.chmod(p, 0o755)
+        return Argv(p, name, "", [p], p)
+    bb = busybox(t)
+    head = "busybox"
+    if copy:
+        head = "busybox-" + name
+        bb2 = t.host.join(d, head + ".exe")
+        hostcopy(t, bb, bb2)
+        bb = bb2
+    return Argv(bb, head, f"{{sh}} {{{p}}} ", [bb, "sh", p], p)
+
+
+def pathword(t, path):
+    """A path as a command's word gives it: on Windows backslashed."""
+    return path.replace("/", "\\") if t.host.windows else path
+
+
+def relword(t, rel):
+    """A relative path word led by ./ (cmdpathword)."""
+    return (".\\" + rel.replace("/", "\\")) if t.host.windows else "./" + rel
+
+
+def showline(argv):
+    """What a command runs, as its ask and record show it (cmdshowline):
+    the program's base name, then each word quoted for a POSIX shell
+    where it needs it."""
+    out = []
+    for i, w in enumerate(argv):
+        if not i:
+            w = re.split(r"[/\\]", w)[-1]
+        if w and all(c.isascii() and (c.isalnum() or c in "_-./=:,+%@") for c in w):
+            out.append(w)
+        else:
+            out.append("'" + w.replace("'", "'\\''") + "'")
+    return " ".join(out)
+
+
+def addconfig(t, text):
+    t.host.write(t.config, t.host.read(t.config) + text)
+
+
+def prefixes(t, sid):
+    return [e for e in logged(t, sid) if e["ev"] == "prefix"]
+
+
+@scenario(bound=20)
+def command_run(t):
+    """A [command] is a tool of its own: its schema shows the usage without
+    its hidden words; a call's words are matched and normalized, hidden
+    words go at their place, a command line's program name is dropped and
+    an array's only when nothing else matches; a mismatch answers with the
+    usage, a shell's syntax is refused, path words are made safe, a path
+    outside is not given, and tool.start records what ran. On Windows the
+    program is busybox's sh running the script, its usage's head busybox,
+    and path words take backslashes."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    head, hid, pre = P.head, P.hidden, P.pre
+    t.host.mkdir(t.host.join(t.work, "src"))
+    t.put("@x", "")
+    t.put("-y", "")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\ndescription = Prints its words\n"
+                 f"usage = {head} {hid}{{--hidden-word}} [-in] [-m <n:int>] [--] <pattern> "
+                 "[<path:read>...]\n"
+                 f"[command counter]\nprogram = {P.program}\nusage = counter {hid}<n:int>\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    shown = f"{head} [-in] [-m <n:int>] [--] <pattern> [<path:read>...]"
+
+    body = t.requests()[0]["body"]
+    fns = {x["function"]["name"]: x["function"] for x in body.get("tools", [])}
+    t.check("lister" in fns and "counter" in fns, f"offered {list(fns)}")
+    if "lister" in fns:
+        f = fns["lister"]
+        t.check(f.get("description") == "Prints its words\n" + shown,
+                f"described {f.get('description')!r}")
+        params = f.get("parameters", {})
+        t.check(params.get("properties", {}).get("args", {}).get("type") == "array" and
+                params.get("required") == ["args"], f"parameters {params}")
+    t.check("only with the file tools and your commands" in fake_provider.system_of(body),
+            "the prompt names commands")
+
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(len(starts) == 8 and len(ends) == 8, f"{len(ends)} calls")
+    if len(ends) < 8:
+        return
+    cwd = starts[0]["cwd"].replace("\\", "/")  # as the guard and busybox's pwd give it
+    argvs = [s.get("argv") for s in starts]
+    want = [
+        pre + ["--hidden-word", "-i", "-n", "--", "foo"],
+        pre + ["--hidden-word", "-m", "7", "--", "foo", "src"],
+        pre + ["--hidden-word", "-n", "--", head, "foo"],
+        pre + ["5"],
+        None,
+        None,
+        pre + ["--hidden-word", "--", "foo", relword(t, "@x"), relword(t, "-y")],
+        None,
+    ]
+    for i, w in enumerate(want):
+        t.check(argvs[i] == w, f"call {i}: argv {argvs[i]}, not {w}")
+        if w:
+            lines = "".join(f"[{x}]\n" for x in w[len(pre):])
+            t.check(ends[i]["status"] == "ok" and ends[i]["text"].startswith(lines) and
+                    f"cwd={cwd}\n" in ends[i]["text"], f"call {i}: {ends[i]}")
+    t.check(starts[6].get("paths") == [{"path": cwd + "/@x", "use": "read"},
+                                       {"path": cwd + "/-y", "use": "read"}],
+            f"paths {starts[6].get('paths')}")
+    t.check("args was a string, taken as a command line, and its first word, "
+            f"{head}, names the program" in ends[1].get("repair", ""),
+            f"the line's repair {ends[1].get('repair')!r}")
+    t.check("is the command's own name, which args leaves out: it was dropped"
+            in ends[3].get("repair", ""), f"the dropped name {ends[3].get('repair')!r}")
+    t.check("repair" not in ends[2], f"kept as given {ends[2]}")
+    bad = ends[4]["text"]
+    t.check(ends[4]["status"] == "error" and
+            bad.startswith('Invalid arguments for tool "lister", so it was not run:\n') and
+            "unknown option -x" in bad and f"Usage:\n{shown}\n" in bad and
+            "hidden-word" not in bad, f"mismatch {bad!r}")
+    t.check(ends[5]["status"] == "error" and "no shell here" in ends[5]["text"],
+            f"no shell {ends[5]}")
+    t.check(ends[7]["status"] == "denied", f"outside {ends[7]}")
+
+
+@scenario(bound=30)
+def command_roles(t):
+    """Commands come with roles as MCP tools do: a role naming one has it,
+    a role with no tools has every one, * -NAME takes it away, explore
+    has none, and a call to one not offered says so; the task tool lists
+    each role's commands. A list that begins with -NAME edits what a
+    role has without one: every command, or a subagent's parent's. A
+    built-in model's session with
+    no role or tools has none, though a role gives it its commands."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    addconfig(t, f"[command lister]\nprogram = {P.program}\nusage = lister {P.hidden}<word>\n"
+                 "[role named]\ndescription = Named\ntools = read lister\n"
+                 "[role nolist]\ndescription = No list\n"
+                 "[role notit]\ndescription = Not it\ntools = * -lister\n"
+                 "[role plus]\ndescription = Plus\ntools = -shell\n"
+                 "[role named2]\ndescription = No lister\ntools = read task\n"
+                 "[endpoint g]\nkind = builtin\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    t.check(sorted(k["role"] for k in kids) ==
+            ["explore", "named", "named2", "nolist", "notit", "plus", "plus"], f"kids {kids}")
+    ends = r.all("tool.end", own)
+    t.check(len(ends) == 6, f"{len(ends)} tasks")
+    if len(ends) == 6:
+        said = [report(e["text"]) or "" for e in ends]
+        t.check(said[0].startswith("yes: [hi]\n"), f"named {said[0]!r}")
+        t.check(said[1].startswith("yes: [hi]\n"), f"no list {said[1]!r}")
+        t.check(said[4].startswith("yes: [hi]\n"), f"plus {said[4]!r}")
+        t.check("no: " in said[5] and "not among" in said[5], f"nested plus {said[5]!r}")
+        for i in (2, 3):
+            t.check(said[i].startswith("no: ") and
+                    "[command lister] is not among this session's tools" in said[i],
+                    f"not offered {said[i]!r}")
+    body = t.requests()[0]["body"]
+    t.check("lister" in fake_provider.tool_names(body), "the parent has it")
+    task = [x["function"]["description"] for x in body.get("tools", [])
+            if x["function"]["name"] == "task"]
+    desc = task[0] if task else ""
+    lines = {ln.split(":")[0]: ln for ln in desc.splitlines() if ln.startswith("- ")}
+    t.check(lines.get("- named", "").endswith("Named (tools: read, lister)"),
+            f"named {lines.get('- named')!r}")
+    t.check(lines.get("- nolist", "").endswith("No list (every tool)"),
+            f"no list {lines.get('- nolist')!r}")
+    notit = lines.get("- notit", "")
+    t.check("(tools: read, write" in notit and "lister" not in notit, f"not it {notit!r}")
+    plus = lines.get("- plus", "")
+    t.check("(tools: read, write, edit, grep" in plus and plus.endswith(", lister)"),
+            f"plus {plus!r}")
+
+    h = t.headless()
+    try:
+        def offered(**kw):
+            sid = h.call("new", cwd=t.work, **kw)["sid"]
+            pre = prefixes(t, sid)[0]
+            names = [c["name"] for c in pre.get("commands", [])]
+            return names, "\"lister\"" in pre["tools"]
+        got = offered(model="gemma-4-e2b", endpoint="g")
+        t.check(got == ([], False), f"small: {got}")
+        got = offered(model="gemma-4-e2b", endpoint="g", role="named")
+        t.check(got == (["lister"], True), f"small with a role: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_listing": {"meta": {"n_ctx": 25500, "n_ctx_train": 262144}}},
+          bound=40, alone=True)
+def command_resolve(t):
+    """A command's program is found as the prefix is built and again at
+    every call: one where the agent may write is not offered, with a
+    warning, and a PATH entry there is passed over, in the search and in
+    the PATH it runs with. Reopened after the settings changed, a call
+    to one whose program is gone, whose usage changed, or whose name now
+    finds another program is refused; a compaction offers them as they
+    are, and warns of one it drops. On Windows the programs are copies
+    of busybox.exe, busybox-NAME.exe, found by NAME with no .exe."""
+    work, base = t.work, t.base
+    inwork = argvprog(t, work, "tool", copy=True)
+    argvprog(t, t.host.join(work, "bin"), "mytool", copy=True)
+    mytool = argvprog(t, t.host.join(base, "bin2"), "mytool", copy=True)
+    mover = argvprog(t, t.host.join(base, "bin2"), "mover", copy=True)
+    mover2 = argvprog(t, t.host.join(base, "bin4"), "mover", copy=True)
+    goner = argvprog(t, t.host.join(base, "bin3"), "goner", copy=True)
+    editor = argvprog(t, t.host.join(base, "bin3"), "editor", copy=True)
+    addconfig(t, f"[tools]\npath_prepend = {work}/bin\npath_append = {base}/bin2\n"
+                 f"[command inwork]\nprogram = {inwork.program}\n"
+                 f"usage = inwork {inwork.hidden}<w>\n"
+                 f"[command onpath]\nprogram = {mytool.head}\n"
+                 f"usage = {mytool.head} {mytool.hidden}<w>\n"
+                 f"[command gone]\nprogram = {goner.program}\nusage = gone {goner.hidden}<w>\n"
+                 f"[command edited]\nprogram = {editor.program}\n"
+                 f"usage = edited {editor.hidden}<w>\n"
+                 f"[command moved]\nprogram = {mover.head}\nusage = moved {mover.hidden}<w>\n")
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(any(f"[command inwork]: {inwork.program} is in a directory the agent may write "
+                "to, so the agent is not offered it" in w for w in warns), f"warned {warns}")
+    names = fake_provider.tool_names(t.requests()[0]["body"])
+    t.check([x for x in names if x in ("inwork", "onpath", "gone", "edited", "moved")] ==
+            ["onpath", "gone", "edited", "moved"], f"offered {names}")
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(len(starts) == 2 and len(ends) == 2, f"{len(ends)} calls")
+    if len(ends) == 2:
+        t.check(starts[0].get("argv") == mytool.pre + ["x"],
+                f"onpath {starts[0].get('argv')}")
+        path = next((x for x in ends[0]["text"].splitlines() if x.startswith("PATH=")), "")
+        if t.host.windows:
+            # As busybox's sh shows it, and in any case
+            path = path.replace("\\", "/").lower()
+            t.check(path and f"{work}/bin;".lower() not in path + ";" and
+                    f"{base}/bin2".lower() in path, f"its PATH {path!r}")
+        else:
+            t.check(path and f"{work}/bin" not in path and f"{base}/bin2" in path,
+                    f"its PATH {path!r}")
+        t.check(starts[1].get("argv") == mover.pre + ["x"], f"moved {starts[1].get('argv')}")
+
+    hostremove(t, goner.program)
+    goner, mover, mover2 = goner.program, mover.program, mover2.program
+    conf = t.host.read(t.config)
+    conf = conf.replace(f"usage = edited {editor.hidden}<w>\n",
+                        f"usage = edited {editor.hidden}<w> <v>\n")
+    conf = conf.replace(f"path_prepend = {work}/bin\n", f"path_prepend = {base}/bin4\n")
+    t.host.write(t.config, conf)
+    r = t.run("again", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"again: exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    want = [
+        ("denied", f"Not run: gone's program, {goner}, is gone."),
+        ("denied", "Not run: [command edited] changed in the settings since this "
+                   "session began; a new session has the new one."),
+        ("denied", f"Not run: moved's program is now {mover2}, not {mover} as when "
+                   "this session began; a new session has the new one."),
+    ]
+    t.check(len(ends) == 4, f"again: {len(ends)} calls")
+    if len(ends) == 4:
+        for i, (status, text) in enumerate(want):
+            t.check((ends[i]["status"], ends[i]["text"]) == (status, text),
+                    f"again {i}: {ends[i]}")
+        t.check(ends[3]["status"] == "ok" and ends[3]["text"].startswith("[y]\n"),
+                f"onpath still {ends[3]}")
+
+    bigfiles(t, 8, 150)
+    r = t.run("read them", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"read: exit {r.rc}: {r.stderr}")
+    t.check(len(r.all("compact")) == 1, f"compacted {r.all('compact')}")
+    warns = [n["text"] for n in r.all("note") if n.get("level") == "warn"]
+    t.check(any(f"[command gone]: {goner} is not a file" in w for w in warns),
+            f"the dropped one told {warns}")
+    pre = prefixes(t, sid)
+    t.check(len(pre) == 2, f"{len(pre)} prefixes")
+    cmds = {c["name"]: c for c in pre[-1].get("commands", [])}
+    t.check(list(cmds) == ["onpath", "edited", "moved"], f"offered then {list(cmds)}")
+    t.check(cmds.get("edited", {}).get("forms") == [f"edited {editor.hidden}<w> <v>"] and
+            cmds.get("moved", {}).get("program") == mover2, f"as they are {cmds}")
+
+
+@scenario(bound=20)
+def command_reopen(t):
+    """A session reopened offers its commands as its prefix logged them,
+    and runs them."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    prog = P.program
+    addconfig(t, f"[command lister]\nprogram = {prog}\nusage = lister {P.hidden}<word>\n")
+    r = t.run("alpha", timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    sid, _ = r.sessions()
+    ends = r.all("tool.end")
+    t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[alpha]\n"),
+            f"first {ends}")
+    r = t.run("beta", resume=sid, timeout=60)
+    t.check(r.rc == 0, f"reopened: exit {r.rc}: {r.stderr}")
+    starts = r.all("tool.start")
+    ends = r.all("tool.end")
+    t.check(starts and starts[0].get("argv") == P.pre + ["beta"], f"reopened {starts}")
+    t.check(ends and ends[0]["status"] == "ok" and ends[0]["text"].startswith("[beta]\n"),
+            f"reopened {ends}")
+    pre = prefixes(t, sid)
+    t.check(len(pre) == 1 and pre[0].get("commands") ==
+            [{"name": "lister", "program": prog, "value": prog,
+              "forms": [f"lister {P.hidden}<word>"], "timeout": 120}],
+            f"logged {[p.get('commands') for p in pre]}")
+
+
+def cmdgo(h, sid, *calls):
+    h.send("prompt", sid=sid, text=json.dumps(calls))
+
+
+@scenario(bound=40)
+def command_guard(t):
+    """A command's paths go through the guard. Attended: a read outside
+    asks, saying what would run, and always grants it; several outside
+    paths in one call ask one after another, ID/ask then ID/ask.2, the
+    same path once, and a stale answer is refused; a path holding a deny
+    is refused unasked, for a read and for a write, and so is one holding
+    other sessions' worktrees while one exists, and on Windows a call
+    while the working directory holds a DLL; a write word is absolute; the
+    configuration's file, and a directory holding it, are asked about
+    every time, with no always; turning on Bypass mid-ask
+    runs the command, and Bypass refuses a write over the state
+    directory and a denied path. Unattended, an outside path is denied."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    pw = lambda p: pathword(t, p)
+    out = t.host.join(t.base, "out")
+    for d in "abcde":
+        t.host.mkdir(t.host.join(out, d))
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n"
+                 f"[command writer]\nprogram = {P.program}\n"
+                 f"usage = writer {P.hidden}-o <out:write> [<src:read>...]\n")
+    a, b, c, d, e = (t.host.join(out, x) for x in "abcde")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        r = h.call("grant", sid=sid, path=sec, access="deny")
+        t.check(r.get("ok") == 1, f"denied: {r}")
+
+        # A read outside, allowed for good
+        cmdgo(h, sid, ["lister", {"args": [a]}])
+        ask = nextask(h, sid)
+        t.check(ask["req"].endswith("/ask") and ask["tool"] == "lister" and
+                ask.get("use") == "read" and ask["kind"] == "path" and
+                ask["path"] == a and ask.get("always") == a and
+                ask.get("access") == "read", f"the ask {ask}")
+        t.check(ask["detail"].startswith(f"lister's read of {a} is outside the "
+                                         "working directory ") and
+                ask["detail"].endswith("\nIt would run: " + showline(P.pre + [pw(a)])),
+                f"its detail {ask['detail']!r}")
+        h.call("answer", sid=sid, req=ask["req"], decision="always")
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith(f"[{pw(a)}]\n"),
+                f"ran {end}")
+        g = [x for x in logged(t, sid) if x["ev"] == "grant" and x.get("path") == a]
+        t.check(g and not g[0].get("write"), f"granted {g}")
+        logask = [x for x in logged(t, sid) if x["ev"] == "ask"]
+        t.check(logask and logask[0].get("use") == "read", f"logged {logask}")
+
+        # Chained asks, one path twice, a stale answer
+        seen = len(h.all("ask", sid))
+        cmdgo(h, sid, ["lister", {"args": [a, b, c, b]}])
+        one = nextask(h, sid, ask["seq"])
+        t.check(one["path"] == b and one["req"].endswith("/ask"), f"first {one}")
+        h.call("answer", sid=sid, req=one["req"], decision="allow")
+        two = nextask(h, sid, one["seq"])
+        t.check(two["path"] == c and two["req"] == one["req"] + ".2", f"second {two}")
+        r = h.call("answer", sid=sid, req=one["req"], decision="allow")
+        t.check(r.get("ok") == 0 and "no such request" in r.get("err", ""), f"stale {r}")
+        h.call("answer", sid=sid, req=two["req"], decision="allow")
+        ended(h, sid, 2)
+        t.check(len(h.all("ask", sid)) == seen + 2, f"asks {h.all('ask', sid)[seen:]}")
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and
+                end["text"].startswith(f"[{pw(a)}]\n[{pw(b)}]\n[{pw(c)}]\n[{pw(b)}]\n"),
+                f"ran {end}")
+
+        # Refused unasked: a deny under the path, a read's and a write's;
+        # a write inside runs, its word absolute
+        seen = len(h.all("ask", sid))
+        cmdgo(h, sid, ["lister", {"args": ["."]}], ["writer", {"args": ["-o", "."]}],
+              ["writer", {"args": ["-o", "new.txt"]}])
+        ended(h, sid, 3)
+        t.check(len(h.all("ask", sid)) == seen, "nothing asked")
+        ends = h.all("tool.end", sid)[-3:]
+        starts = h.all("tool.start", sid)[-3:]
+        for i, x in enumerate(ends[:2]):
+            t.check(x["status"] == "denied" and x["text"].startswith("Not run: ") and
+                    f" (args[{i}]) holds " in x["text"] and
+                    "/secret, which the user denied, and" in x["text"], f"deny {i}: {x}")
+        cwd = starts[2]["cwd"].replace("\\", "/")  # as the guard gives it
+        t.check(starts[2].get("argv") == P.pre + ["-o", pw(cwd + "/new.txt")] and
+                starts[2].get("paths") == [{"path": cwd + "/new.txt", "use": "write"}],
+                f"absolute {starts[2]}")
+        t.check(ends[2]["status"] == "ok", f"wrote {ends[2]}")
+
+        # The configuration: asked each time, with no always (the deny,
+        # which the directory holding it holds too, gone for now)
+        h.call("grant", sid=sid, path=sec, access="none")
+        last = h.all("ask", sid)[-1]["seq"]
+        cmdgo(h, sid, ["writer", {"args": ["-o", t.config]}],
+              ["writer", {"args": ["-o", t.config]}], ["writer", {"args": ["-o", t.base]}])
+        k1 = nextask(h, sid, last)
+        t.check(k1["path"] == t.config and "always" not in k1 and k1.get("use") == "write"
+                and "Prospero's own configuration" in k1["detail"], f"config {k1}")
+        r = h.call("answer", sid=sid, req=k1["req"], decision="always")
+        t.check(r.get("ok") == 0, f"no always {r}")
+        h.call("answer", sid=sid, req=k1["req"], decision="allow")
+        k2 = nextask(h, sid, k1["seq"])
+        t.check(k2["path"] == t.config and "always" not in k2, f"again {k2}")
+        h.call("answer", sid=sid, req=k2["req"], decision="deny")
+        k3 = nextask(h, sid, k2["seq"])
+        t.check(k3["path"] == t.base and "always" not in k3 and
+                "Prospero's own configuration" in k3["detail"], f"holding it {k3}")
+        h.call("answer", sid=sid, req=k3["req"], decision="deny")
+        ended(h, sid, 4)
+        st = [x["status"] for x in h.all("tool.end", sid)[-3:]]
+        t.check(st == ["ok", "denied", "denied"], f"statuses {st}")
+
+        # Refused unasked: a path holding other sessions' worktrees, but
+        # only while one is there: an empty directory gives nothing away
+        wts = t.host.join(t.work, ".prospero", "worktrees")
+        t.host.mkdir(wts)
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 5)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok", f"empty worktrees {end}")
+        t.host.mkdir(t.host.join(wts, "other"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 6)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "denied" and end["text"].startswith("Not run: ") and
+                "/.prospero/worktrees, other sessions' worktrees, and lister would be "
+                "given all of it." in end["text"], f"worktrees {end}")
+        rmtree(t, t.host.join(t.work, ".prospero"))
+
+        # On Windows refused unasked while the working directory holds a
+        # DLL, which the program could load (on POSIX it runs)
+        t.put("x.DLL", "")
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 7)
+        end = h.all("tool.end", sid)[-1]
+        if t.host.windows:
+            t.check(end["status"] == "denied" and end["text"] ==
+                    "Not run: the working directory holds x.DLL, which lister could load "
+                    "in place of a library of its own; on Windows a command runs only "
+                    "where its working directory holds no DLL.", f"a DLL {end}")
+        else:
+            t.check(end["status"] == "ok", f"a .DLL on POSIX {end}")
+        hostremove(t, t.host.join(t.work, "x.DLL"))
+        cmdgo(h, sid, ["lister", {"args": ["."]}])
+        ended(h, sid, 8)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok", f"the DLL gone {end}")
+
+        # Bypass mid-ask runs it; then it refuses the state directory's
+        # holder, and a denied path
+        last = k3["seq"]
+        cmdgo(h, sid, ["lister", {"args": [d]}], ["writer", {"args": ["-o", t.base]}])
+        k4 = nextask(h, sid, last)
+        t.check(k4["path"] == d, f"asked {k4}")
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        ended(h, sid, 9)
+        ends = h.all("tool.end", sid)[-2:]
+        t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith(f"[{pw(d)}]\n"),
+                f"ran {ends[0]}")
+        t.check(ends[1]["status"] == "denied" and
+                "would write anywhere in it, and it holds the harness's state directory"
+                in ends[1]["text"], f"state {ends[1]}")
+        h.call("grant", sid=sid, path=sec, access="deny")
+        cmdgo(h, sid, ["lister", {"args": [sec]}])
+        ended(h, sid, 10)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "denied" and "Permissions pane" in end["text"],
+                f"denied path {end}")
+        t.check(h.all("ask", sid)[-1]["seq"] == k4["seq"], "no more asks")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    r = t.run(json.dumps([["lister", {"args": [e]}]]), timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    end = r.all("tool.end")
+    t.check(end and end[0]["status"] == "denied" and "non-interactive" in end[0]["text"]
+            and end[0]["text"].startswith(f"Permission denied: lister's read of {e}"),
+            f"unattended {end}")
+
+
+@scenario(bound=20)
+def command_plan(t):
+    """In plan mode a command's read runs, a write value outside what plan
+    mode allows is refused, and one in the session's scratch runs; a form
+    whose words go as given (any) is refused, and outside plan mode runs
+    them as given. readonly = yes lets plan mode run one's any form, and
+    readonly = no keeps a command with no write placeholder out of it."""
+    P = argvprog(t, t.host.join(t.base, "bin"), "printargs")
+    t.host.mkdir(t.host.join(t.work, "src"))
+    addconfig(t, f"[command lister]\nprogram = {P.program}\n"
+                 f"usage = lister {P.hidden}[<path:read>...]\n"
+                 f"[command writer]\nprogram = {P.program}\n"
+                 f"usage = writer {P.hidden}-o <out:write>\n"
+                 f"[command loose]\nprogram = {P.program}\n"
+                 f"usage = loose {P.hidden}[<words:any>...]\n"
+                 f"[command trusted]\nprogram = {P.program}\nreadonly = yes\n"
+                 f"usage = trusted {P.hidden}[<words:any>...]\n"
+                 f"[command maker]\nprogram = {P.program}\nreadonly = no\n"
+                 f"usage = maker {P.hidden}[<target>]\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        scratch = logged(t, sid)[0]["scratch"]
+        notes = scratch + "/notes.txt"
+        cmdgo(h, sid, ["lister", {"args": ["src"]}], ["writer", {"args": ["-o", "out.txt"]}],
+              ["writer", {"args": ["-o", notes]}], ["loose", {"args": ["-x"]}],
+              ["trusted", {"args": ["-x", "y"]}], ["maker", {"args": ["all"]}])
+        ended(h, sid, 1)
+        ends = h.all("tool.end", sid)
+        st = [x["status"] for x in ends]
+        t.check(st == ["ok", "denied", "ok", "denied", "ok", "denied"],
+                f"statuses {st}: {ends}")
+        if len(ends) == 6:
+            t.check("as given" in ends[3]["text"] and "plan mode" in ends[3]["text"] and
+                    "readonly = yes in [command loose]" in ends[3]["text"],
+                    f"loose {ends[3]}")
+            t.check(ends[4]["text"].startswith("[-x]\n[y]\n"), f"trusted {ends[4]}")
+            t.check("sets readonly = no" in ends[5]["text"] and
+                    "readonly = yes" not in ends[5]["text"], f"maker {ends[5]}")
+            t.check(ends[0]["text"].startswith("[src]\n"), f"read {ends[0]}")
+            t.check("plan mode" in ends[1]["text"].lower(), f"why {ends[1]}")
+            t.check(ends[2]["text"].startswith(f"[-o]\n[{pathword(t, notes)}]\n"),
+                    f"scratch {ends[2]}")
+        t.check(not h.all("ask", sid), f"nothing asked {h.all('ask', sid)}")
+
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        cmdgo(h, sid, ["loose", {"args": ["-x", "--", "../y"]}])
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"].startswith("[-x]\n[--]\n[../y]\n"),
+                f"as given {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def command_job(t):
+    """A command still running at its timeout becomes a job where the
+    session has the job tools, its end told; where it has none, it is
+    killed, with the command's own text. The user moves one to the
+    background (with no job tools too, then told without them), stops
+    one, and cancels a turn running one. On Windows the program is
+    busybox.exe, its sleep applet a hidden word."""
+    if t.host.windows:
+        sleep, hid = busybox(t), "{sleep} "
+    else:
+        sleep, hid = "/bin/sleep", ""
+    addconfig(t, f"[command nap]\nprogram = {sleep}\nusage = nap {hid}<secs:int>\ntimeout = 1\n"
+                 f"[command doze]\nprogram = {sleep}\nusage = doze {hid}<secs:int>\n"
+                 "[role nojobs]\ndescription = No jobs\ntools = read nap doze\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmdgo(h, sid, ["nap", {"args": ["3"]}])
+        ended(h, sid, 1)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "background" and end.get("job") == 1 and
+                "job_output" in end["text"] and end["ms"] < 2500, f"a job {end}")
+        je = h.wait(lambda x: x.get("ev") == "job.end" and x.get("sid") == sid)
+        t.check(je["status"] == "exited" and je.get("exit") == 0, f"job.end {je}")
+        ended(h, sid, 2)
+        t.check(h.all("notice", sid)[-1]["kind"] == "job", "told of its end")
+
+        cmdgo(h, sid, ["doze", {"args": ["30"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == sid and
+                       x.get("name") == "doze")
+        time.sleep(0.5)
+        r = h.call("call.stop", sid=sid, call=start["call"])
+        t.check(r.get("ok") == 1, f"stopped {r}")
+        ended(h, sid, 3)
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "stopped" and "job" not in end, f"stopped {end}")
+
+        cmdgo(h, sid, ["doze", {"args": ["30"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == sid and
+                       x["seq"] > start["seq"])
+        time.sleep(0.5)
+        h.call("cancel", sid=sid)
+        te = ended(h, sid, 4)
+        t.check(te["why"] == "cancel", f"cancelled {te}")
+        end = h.all("tool.end", sid)[-1]
+        t.check(end["status"] == "cancelled", f"its call {end}")
+
+        nj = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="nojobs")["sid"]
+        cmdgo(h, nj, ["nap", {"args": ["3"]}])
+        ended(h, nj, 1)
+        end = h.all("tool.end", nj)[-1]
+        t.check(end["status"] == "timeout" and "job" not in end and
+                "[timed out after 1 seconds: the command was killed. Give it less to do "
+                "at once, as fewer or narrower paths]" in end["text"], f"killed {end}")
+        t.check(not h.all("job.start", nj), "no job")
+
+        cmdgo(h, nj, ["doze", {"args": ["2"]}])
+        start = h.wait(lambda x: x.get("ev") == "tool.start" and x.get("sid") == nj and
+                       x.get("name") == "doze")
+        time.sleep(0.5)
+        r = h.call("background", sid=nj, call=start["call"])
+        t.check(r.get("ok") == 1, f"moved {r}")
+        end = h.wait(lambda x: x.get("ev") == "tool.end" and x.get("sid") == nj and
+                     x["seq"] > start["seq"])
+        t.check(end["status"] == "background" and end.get("job") == 1 and
+                "job_output" not in end["text"] and "job_kill" not in end["text"],
+                f"moved, no job tools {end}")
+        ended(h, nj, 2)
+        je = h.wait(lambda x: x.get("ev") == "job.end" and x.get("sid") == nj)
+        t.check(je["status"] == "exited", f"job.end {je}")
+        ended(h, nj, 3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(bound=20)
 def shell_profile(t):
     """[tools] shell names a [shell] section: commands find programs in
@@ -2608,6 +3549,17 @@ def shell_profile(t):
     t.check("The profile's own words." in tools, "the shell tool has its description")
     t.check(not any("[tools] shell" in n.get("text", "") for n in r.all("note")),
             "no warning for a shell found")
+
+    if not t.host.windows:
+        # A shell by a path in the home directory, ~/
+        hbin = t.host.join(t.home, "bin")
+        t.host.mkdir(hbin)
+        shutil.copy("/bin/sh", t.host.join(hbin, "mysh"))
+        t.host.write(t.config, base + "[tools]\nshell = ~/bin/mysh\n")
+        r = t.run(timeout=60)
+        t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+        warns = [n.get("text", "") for n in r.all("note") if "[tools] shell" in n.get("text", "")]
+        t.check(not warns, f"~/bin/mysh found: {warns}")
 
     t.host.write(t.config, base + "[tools]\nshell = prospero-no-such-shell\n")
     r = t.run(timeout=60)
@@ -2900,6 +3852,600 @@ def shell_list(t):
             break
         time.sleep(0.1)
     t.check("WHICH=other" in (t.host.read(job) or ""), f"the job's shell: {t.host.read(job)!r}")
+
+
+def narrow(t):
+    """Whether the harness is a 32-bit program (XP's, or 32-bit Arm's),
+    whose limits are smaller (sizeof(iz) == 4), from its ELF or PE
+    header. Mach-O is 64-bit only."""
+    h = t.host
+    if not hasattr(h, "narrowbits"):
+        if isinstance(h, LocalHost):
+            with open(h.prospero, "rb") as f:
+                head = f.read(1024)
+        else:
+            out = h.sh(f"head -c 1024 {shlex.quote(h.prospero)} | base64")
+            head = base64.b64decode("".join(out.split()))
+        if head[:4] == b"\x7fELF":
+            h.narrowbits = head[4] == 1  # ELFCLASS32
+        elif head[:2] == b"MZ":
+            pe = int.from_bytes(head[0x3c:0x40], "little")
+            h.narrowbits = int.from_bytes(head[pe+4:pe+6], "little") == 0x14c  # i386
+        else:
+            h.narrowbits = False
+    return h.narrowbits
+
+
+def builtinconf(t, extra=""):
+    """bash (builtin) as the session's shell, with more sections."""
+    t.host.write(t.config, t.host.read(t.config) + "[tools]\nshell = builtin\n" + extra)
+
+
+def builtinon(h):
+    """bash (builtin) in the shells reply, or the scenario is skipped."""
+    r = h.call("shells")
+    sh = next((x for x in r.get("shells", []) if x.get("name") == "bash (builtin)"), None)
+    if not sh or not sh.get("ok"):
+        raise Skip("bash (builtin) is not in this build")
+    return sh
+
+
+def bish(t, h, sid, cmd, timeout=30):
+    """A turn of one shell call, as sc_builtin_say makes of "sh: CMD"
+    (CMD a dict: the call's arguments), and that call's tool.end."""
+    done = len(h.all("turn.end", sid))
+    calls = len(h.all("tool.end", sid))
+    text = cmd if isinstance(cmd, str) else json.dumps(cmd)
+    h.send("prompt", sid=sid, text="sh: " + text)
+    h.wait(lambda e: len(h.all("turn.end", sid)) > done, timeout)
+    ends = h.all("tool.end", sid)
+    t.check(len(ends) == calls + 1, f"one call for {text!r}: {ends[calls:]}")
+    return ends[-1]
+
+
+WHERE = 'echo "PWD=$PWD"'
+
+
+def bipwd(text):
+    """The directory WHERE printed, with forward slashes, or None."""
+    m = re.search(r"^PWD=(.*)$", text, re.M)
+    return m.group(1).replace("\\", "/") if m else None
+
+
+def biat(t, text, rel):
+    """Whether WHERE ran in this directory of the work directory ("" for
+    the work directory itself); by its tail, as PWD may be logical (a
+    link of the system's temporary directory) or not."""
+    want = "/" + os.path.basename(t.work) + ("/" + rel if rel else "")
+    got = bipwd(text)
+    return got is not None and got.rstrip("/").endswith(want)
+
+
+@scenario(bound=20)
+def builtin_carry(t):
+    """bash (builtin): bash 5.3 in this executable, and a command starts
+    in the directory the last one that ended on its own left off, the
+    result saying so, with its exports and exported functions, and an
+    unset too, when the library reports them (unabashed 0.7.0 on), never
+    other variables or functions; a directory outside the workspace
+    resets to it, with a note, though its exports still carry; a command
+    killed by a signal carries nothing, and an exit code passes through."""
+    builtinconf(t)
+    h = t.headless()
+    try:
+        builtinon(h)
+    finally:
+        h.close()
+    r = t.run(timeout=60)
+    ends = [e["text"] for e in r.all("tool.end")]
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(len(ends) == 6, f"{len(ends)} shell calls: {ends}")
+    t.check("V=5.3" in ends[0], f"bash 5.3: {ends[0]!r}")
+    t.check("[the next command starts in " in ends[0] and "sub]" in ends[0],
+            f"said where: {ends[0]!r}")
+    exports = "X=1" in ends[1]
+    t.check(biat(t, ends[1], "sub"), f"carried cd: {ends[1]!r}")
+    t.check(("X=1 Y=2" if exports else "X=unset Y=unset") in ends[1], f"exports: {ends[1]!r}")
+    t.check("Z=unset" in ends[1], f"no unexported variables: {ends[1]!r}")
+    t.check("F=none" in ends[1], f"no functions: {ends[1]!r}")
+    if exports:
+        t.check("G=gee" in ends[1], f"exported functions: {ends[1]!r}")
+        t.check("X=1 Y=unset" in ends[3], f"exports after a reset, and an unset: {ends[3]!r}")
+    else:
+        t.note("exports do not carry with this library")
+    t.check("[the next command starts in the working directory: / is gone or "
+            "outside your workspace]" in ends[2], f"reset note: {ends[2]!r}")
+    t.check(biat(t, ends[3], ""), f"reset to the workspace: {ends[3]!r}")
+    t.check("143" in ends[4] or "signal" in ends[4], f"killed: {ends[4]!r}")
+    t.check(biat(t, ends[5], "") and "W=unset" in ends[5] and
+            "[exit code 3, after " in ends[5], f"nothing carried: {ends[5]!r}")
+
+
+@scenario(bound=15, posix=True)
+def builtin_login(t):
+    """bash (builtin) as a login shell ([shell NAME] program = builtin,
+    login = true): each command reads the profile anew, and what the
+    profile exports is not carried as the command's own, so a PATH it
+    prepends to, or a variable it appends to, never compounds, while
+    the command's own exports still carry."""
+    home = t.host.join(t.base, "loginhome")
+    t.host.mkdir(home)
+    t.host.write(t.host.join(home, ".bash_profile"),
+                 'export PATH="/loginbin:$PATH"\nexport LOGINS="x$LOGINS"\n')
+    t.host.write(t.config, t.host.read(t.config) +
+                 "[tools]\nshell = login\n"
+                 f"[shell login]\nprogram = builtin\nlogin = true\nenv.HOME = {home}\n")
+    h = t.headless()
+    try:
+        exports = builtinon(h).get("exports")
+    finally:
+        h.close()
+    if not exports:
+        raise Skip("exports do not carry with this library")
+    r = t.run(timeout=60)
+    ends = [e["text"] for e in r.all("tool.end")]
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(len(ends) == 3, f"{len(ends)} shell calls: {ends}")
+    if len(ends) == 3:
+        t.check("N=1 L=x A=unset" in ends[0], f"the profile read: {ends[0]!r}")
+        t.check("N=1 L=x A=1" in ends[1], f"once, its own export carried: {ends[1]!r}")
+        t.check("N=1 L=x A=1" in ends[2], f"still once: {ends[2]!r}")
+
+
+@scenario(bound=10)
+def builtin_basic(t):
+    """bash (builtin): the shells reply lists it, as a builtin, with
+    whether exports carry; the shell tool says it is bash 5.3, which
+    $BASH_VERSION bears out; an exit code passes through, and so does a
+    program's death by TERM, as bash reports it (143); a background job
+    started after a cd starts there."""
+    builtinconf(t)
+    h = t.headless()
+    try:
+        sh = builtinon(h)
+        t.check(sh.get("kind") == "builtin" and isinstance(sh.get("exports"), bool),
+                f"listed: {sh}")
+        names = [x.get("name") for x in h.call("shells").get("shells", [])]
+        t.check(names.count("bash (builtin)") == 1, f"listed once: {names}")
+    finally:
+        h.close()
+    r = t.run(timeout=60)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = [e["text"] for e in r.all("tool.end")]
+    t.check(len(ends) == 4, f"{len(ends)} shell calls: {ends}")
+    desc = (tooldef(t.requests()[0]["body"], "shell") or {}).get("description", "")
+    t.check("Run a command with bash (builtin), Prospero's own bash 5.3" in desc,
+            f"described: {desc[:200]!r}")
+    t.check("V=5.3" in ends[0] and "[exit code 3, after " in ends[0], f"bash 5.3: {ends[0]!r}")
+    if t.host.windows:
+        # busybox-w32's kill ends its own shell with 0, as it does alone
+        t.check("[exit code " in ends[1], f"TERM: {ends[1]!r}")
+    else:
+        t.check("[exit code 143, after " in ends[1], f"TERM: {ends[1]!r}")
+    t.check("[the next command starts in " in ends[2], f"the cd: {ends[2]!r}")
+    job = t.host.join(t.work, "sub", "job.txt")
+    for _ in range(50):
+        if t.host.read(job):
+            break
+        time.sleep(0.1)
+    t.check(biat(t, t.host.read(job) or "", "sub"), f"the job in sub: {t.host.read(job)!r}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=60)
+def builtin_guard(t):
+    """bash (builtin) holds what a command names itself to the guard
+    (the access hook): a write inside the workspace goes, one outside,
+    through a link out, or in a read grant fails with a reason that
+    sends the agent to the file tools, and one in a write grant goes;
+    /dev/null is no file; a deny holds reads, tests, globs and cd too;
+    a background job is held as well; a program the command runs is
+    not; plan mode writes nothing in the workspace; Bypass writes
+    outside, but never in a deny."""
+    builtinconf(t)
+    out = t.host.join(t.base, "outside")
+    t.host.mkdir(out)
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    t.host.write(t.host.join(sec, "key"), "hush-7f3a\n")
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    q = lambda p: shlex.quote(p.replace("\\", "/"))
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+
+        def run(cmd):
+            return bish(t, h, sid, cmd)["text"]
+
+        why = "outside your workspace; write it with the file tools"
+        got = run("echo in >sub/in.txt; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(t.work, "sub", "in.txt")) == "in\n",
+                f"a write inside: {got!r}")
+        got = run(f"echo x >{q(out)}/f; echo rc=$?")
+        t.check("rc=1" in got and why in got and t.host.read(t.host.join(out, "f")) is None,
+                f"a write outside: {got!r}")
+        got = run(f"echo x >>{q(out)}/f; mv sub/in.txt {q(out)}/moved; echo rc=$?")
+        t.check(why in got, f"an append outside: {got!r}")
+        t.check(t.host.read(t.host.join(out, "moved")) is not None,
+                "a program (mv) is not held")
+        got = run("echo x >/dev/null; echo rc=$?")
+        t.check("rc=0" in got, f"/dev/null: {got!r}")
+        if not t.host.windows:
+            os.symlink(out, os.path.join(t.work, "away"))
+            got = run("echo x >away/g; echo rc=$?")
+            t.check("rc=1" in got and why in got, f"a write through a link out: {got!r}")
+
+        # Grants: for reads only, then for writes
+        t.check(h.call("grant", sid=sid, path=out, access="read").get("ok") == 1, "read grant")
+        got = run(f"echo x >{q(out)}/r; echo rc=$?")
+        t.check("rc=1" in got and why in got, f"a write in a read grant: {got!r}")
+        t.check(h.call("grant", sid=sid, path=out, access="write").get("ok") == 1, "write grant")
+        got = run(f"echo x >{q(out)}/w; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(out, "w")) == "x\n",
+                f"a write in a write grant: {got!r}")
+        h.call("grant", sid=sid, path=out, access="none")
+
+        # A background job is held too
+        got = run({"command": f"echo x >{q(out)}/job; echo job-rc=$? >sub/job.rc",
+                   "background": True})
+        for _ in range(50):
+            if t.host.read(t.host.join(t.work, "sub", "job.rc")):
+                break
+            time.sleep(0.1)
+        t.check((t.host.read(t.host.join(t.work, "sub", "job.rc")) or "").strip() == "job-rc=1"
+                and t.host.read(t.host.join(out, "job")) is None, f"a job: {got!r}")
+
+        # A deny holds what the command names, reads too
+        t.check(h.call("grant", sid=sid, path=sec, access="deny").get("ok") == 1, "deny")
+        got = run("cat <secret/key; echo rc=$?")
+        t.check("hush-7f3a" not in got and "denied by the user" in got,
+                f"a read in a deny: {got!r}")
+        got = run("test -e secret/key && echo yes || echo no")
+        t.check("no" in got, f"a test in a deny: {got!r}")
+        got = run("echo secret/*")
+        t.check("secret/*" in got and "secret/key" not in got, f"a glob in a deny: {got!r}")
+        got = run(f"cd secret; echo rc=$?; {WHERE}")
+        t.check("rc=1" in got and not biat(t, got, "secret"), f"cd into a deny: {got!r}")
+        got = run("cat <<EOF\nheredoc-ok\nEOF")
+        t.check("heredoc-ok" in got, f"a here-document: {got!r}")
+
+        # Plan mode writes nothing in the workspace
+        t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
+        got = run("echo x >sub/plan.txt; echo rc=$?")
+        t.check("rc=1" in got and "plan mode is on" in got and
+                t.host.read(t.host.join(t.work, "sub", "plan.txt")) is None,
+                f"a write in plan mode: {got!r}")
+
+        # Bypass writes outside, never in a deny
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        got = run(f"echo x >{q(out)}/b; echo rc=$?")
+        t.check("rc=0" in got and t.host.read(t.host.join(out, "b")) == "x\n",
+                f"bypass outside: {got!r}")
+        got = run("echo x >secret/b; echo rc=$?")
+        t.check("rc=1" in got and "denied by the user" in got, f"bypass in a deny: {got!r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
+def builtin_nocarry(t):
+    """bash (builtin): a command that did not end on its own carries
+    nothing, the directory staying where the last one left it: one the
+    user stopped, one moved to a job at its timeout, and one dead of
+    TERM or ABRT. ABRT, a core-dumping signal, reads as exit code 134 on
+    POSIX, as the host exits 128+n rather than dump core."""
+    builtinconf(t)
+    t.host.mkdir(t.host.join(t.work, "sub", "deep"))
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        bish(t, h, sid, "cd sub")
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "sub"), "carried to sub")
+
+        # Stopped by the user
+        done = len(h.all("turn.end", sid))
+        calls = len(h.all("tool.start", sid))
+        h.send("prompt", sid=sid, text="sh: " + json.dumps(
+            {"command": "cd deep; echo $$ > stoppid; echo started; sleep 30", "timeout": 60}))
+        h.wait(lambda e: len(h.all("tool.start", sid)) > calls)
+        start = h.all("tool.start", sid)[-1]
+        t.check(waitpids(t, "sub/deep/stoppid"), "the command started")
+        r = h.call("call.stop", sid=sid, call=start["call"])
+        t.check(r.get("ok") == 1, f"stopped: {r}")
+        h.wait(lambda e: len(h.all("turn.end", sid)) > done)
+        t.check(h.all("tool.end", sid)[-1]["status"] == "stopped", "its status")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], "sub"), f"after the stop: {end['text']!r}")
+
+        # Timed out: a job, which never changes the carry
+        end = bish(t, h, sid, {"command": "cd deep; sleep 2", "timeout": 1})
+        t.check(end["status"] == "background", f"a job: {end}")
+        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid, 10)
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], "sub"), f"after the timeout: {end['text']!r}")
+
+        # Dead of a signal
+        end = bish(t, h, sid, "cd deep; kill -TERM $$")
+        t.check("[killed by signal 15" in end["text"] or "[exit code 143" in end["text"],
+                f"TERM: {end['text']!r}")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], "sub"), f"after TERM: {end['text']!r}")
+        end = bish(t, h, sid, "cd deep; kill -ABRT $$")
+        if t.host.windows:
+            t.check("[killed by signal 6" in end["text"], f"ABRT: {end['text']!r}")
+        else:
+            t.check("[exit code 134, after " in end["text"], f"ABRT: {end['text']!r}")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], "sub"), f"after ABRT: {end['text']!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    if isinstance(t.host, LocalHost):
+        cores = [os.path.join(d, f) for d, _, fs in os.walk(t.work) for f in fs
+                 if f == "core" or f.startswith("core.")]
+        t.check(not cores, f"no core files: {cores}")
+
+
+@scenario(conf={"_tools": {"auto_resume": 0}}, bound=20)
+def builtin_carry_reset(t):
+    """bash (builtin): a carried directory that is gone, or (POSIX) can't
+    be entered, starts the next command back in the working directory,
+    whose result says why; a cd out of the workspace does the same at
+    once. A reset at the start of a call that then timed out, as a job,
+    is in its tool.end record, so a cut after it and a reopen keep it,
+    though the directory is back by then."""
+    builtinconf(t)
+    reset = "[this command started in the working directory: where the last one ended, "
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        end = bish(t, h, sid, "mkdir -p sub; cd sub")
+        t.check("[the next command starts in " in end["text"], f"carried: {end['text']!r}")
+        rmtree(t, t.host.join(t.work, "sub"))
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], "") and reset in end["text"] and
+                "sub is gone or outside your workspace]" in end["text"],
+                f"removed: {end['text']!r}")
+
+        end = bish(t, h, sid, "cd /")
+        t.check("[the next command starts in the working directory: / is gone or "
+                "outside your workspace]" in end["text"], f"out of it: {end['text']!r}")
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "back in the workspace")
+
+        if not t.host.windows:
+            locked = t.host.join(t.work, "locked")
+            bish(t, h, sid, "mkdir -p locked; cd locked")
+            os.chmod(locked, 0)
+            try:
+                end = bish(t, h, sid, WHERE)
+            finally:
+                os.chmod(locked, 0o755)
+            t.check(biat(t, end["text"], "") and reset in end["text"] and
+                    "locked is gone or outside your workspace]" in end["text"],
+                    f"can't be entered: {end['text']!r}")
+
+        # The reset on a call that times out
+        bish(t, h, sid, "mkdir -p sub; cd sub")
+        rmtree(t, t.host.join(t.work, "sub"))
+        end = bish(t, h, sid, {"command": "sleep 2", "timeout": 1})
+        t.check(end["status"] == "background", f"a job: {end}")
+        h.wait(lambda e: e.get("ev") == "job.end" and e.get("sid") == sid, 10)
+        recs = [x for x in logged(t, sid) if x.get("ev") == "tool.end"]
+        t.check(recs[-1].get("shell_cwd") == "", f"recorded: {recs[-1]}")
+        t.host.mkdir(t.host.join(t.work, "sub"))
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "the reset kept")
+        turn = h.all("turn.end", sid)[-1]["turn"]
+        r = h.call("cut", sid=sid, turn=turn)
+        t.check(r.get("ok") == 1, f"cut: {r}")
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "after the cut")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], ""), f"after the reopen: {end['text']!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=15)
+def builtin_rewind(t):
+    """bash (builtin): a cut back past the turn of a cd undoes it, as the
+    carry is replayed from the log; uncut brings it back; and a session
+    opened again starts where its log says."""
+    builtinconf(t)
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], ""), "the workspace first")
+        bish(t, h, sid, "cd sub")
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "sub"), "carried to sub")
+        r = h.call("cut", sid=sid, turn=2)
+        t.check(r.get("ok") == 1, f"cut: {r}")
+        r = h.call("uncut", sid=sid)
+        t.check(r.get("ok") == 1, f"uncut: {r}")
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "sub"), "back after uncut")
+        r = h.call("cut", sid=sid, turn=2)
+        t.check(r.get("ok") == 1, f"cut again: {r}")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], ""), f"undone: {end['text']!r}")
+        bish(t, h, sid, "cd sub")
+        turn = h.all("turn.end", sid)[-1]["turn"]
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], "sub"), f"after the reopen: {end['text']!r}")
+        r = h.call("cut", sid=sid, turn=turn)
+        t.check(r.get("ok") == 1, f"cut after the reopen: {r}")
+        end = bish(t, h, sid, WHERE)
+        t.check(biat(t, end["text"], ""), f"undone after the reopen: {end['text']!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=15)
+def builtin_switch(t):
+    """bash (builtin): a switch to another shell drops the carried
+    directory, the notice saying cd no longer carries, and a switch back
+    starts fresh, the notice pointing to the shell tool, whose
+    description says that cd carries."""
+    builtinconf(t, "[shell other]\nprogram = sh\nenv.WHICH = other\n")
+    t.host.mkdir(t.host.join(t.work, "sub"))
+
+    def told(sid):
+        return [x.get("text", "") for x in logged(t, sid)
+                if x.get("ev") == "notice" and x.get("kind") == "shell"]
+
+    show = 'echo "PWD=$PWD"; echo "WHICH=${WHICH-builtin}"'
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        bish(t, h, sid, "cd sub")
+        t.check(biat(t, bish(t, h, sid, show)["text"], "sub"), "carried to sub")
+        r = h.call("shell", sid=sid, shell="other")
+        t.check(r.get("ok") == 1, f"to other: {r}")
+        end = bish(t, h, sid, show)
+        t.check("WHICH=other" in end["text"] and biat(t, end["text"], ""),
+                f"in other: {end['text']!r}")
+        n = told(sid)
+        t.check(len(n) == 1 and "Each command starts in the working directory: cd does "
+                "not carry over." in n[0], f"the notice: {n}")
+        r = h.call("shell", sid=sid, shell="bash (builtin)")
+        t.check(r.get("ok") == 1, f"back: {r}")
+        end = bish(t, h, sid, show)
+        t.check("WHICH=builtin" in end["text"] and biat(t, end["text"], ""),
+                f"fresh: {end['text']!r}")
+        n = told(sid)
+        t.check(len(n) == 2 and "the one the shell tool names, from now on" in n[1],
+                f"the notice back: {n[-1:]}")
+        desc = (tooldef(t.requests()[-1]["body"], "shell") or {}).get("description", "")
+        t.check("Each command starts in the directory the last one ended in" in desc,
+                f"which says that cd carries: {desc[:200]!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def builtin_fork(t):
+    """bash (builtin): a fork keeps the carried directory; a fork into
+    another folder starts in that folder, with no reset note, as the
+    carry is dropped rather than found outside; a side chat in a
+    worktree (with git) starts at the same subdirectory of the
+    worktree."""
+    git = shutil.which("git") and isinstance(t.host, LocalHost)
+    env = gitrepo(t) if git else None
+    if not git:
+        t.host.mkdir(t.host.join(t.work, "src"))
+        t.note("no git here: the worktree side chat is left out")
+    builtinconf(t)
+    ext = t.host.join(t.base, "ext")
+    t.host.mkdir(ext)
+    hostenv = {k: env[k] for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")} if git else None
+    h = t.headless(env=hostenv)
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        bish(t, h, sid, "cd src")
+        t.check(biat(t, bish(t, h, sid, WHERE)["text"], "src"), "carried to src")
+
+        r = h.call("fork", sid=sid)
+        t.check(r.get("ok") == 1, f"fork: {r}")
+        h.call("open", sid=r["sid"])
+        end = bish(t, h, r["sid"], WHERE)
+        t.check(biat(t, end["text"], "src"), f"the fork: {end['text']!r}")
+
+        r = h.call("fork", sid=sid, cwd=ext)
+        t.check(r.get("ok") == 1, f"fork into ext: {r}")
+        h.call("open", sid=r["sid"])
+        end = bish(t, h, r["sid"], WHERE)
+        got = bipwd(end["text"]) or ""
+        t.check(got.rstrip("/").endswith("/ext") and "is gone or outside" not in end["text"],
+                f"the fork into ext: {end['text']!r}")
+
+        if git:
+            r = h.call("fork", sid=sid, side=1, worktree={"name": "side-bi"})
+            t.check(r.get("ok") == 1, f"side chat: {r}")
+            path = r["worktree"]["path"]
+            h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == path, 60)
+            h.call("open", sid=r["sid"])
+            end = bish(t, h, r["sid"], WHERE)
+            got = (bipwd(end["text"]) or "").rstrip("/")
+            want = "/.prospero/worktrees/side-bi/src"
+            t.check(got.endswith(want) and "is gone or outside" not in end["text"],
+                    f"the side chat: {end['text']!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_tools": {"stop_grace": 2}}, bound=15, posix=True)
+def builtin_stop(t):
+    """bash (builtin): cancelling a command asks it to stop, which ends it
+    and the programs it started long before the kill would; programs
+    that ignore TERM, or take a while to clean up on it, are gone by the
+    end of the grace period. The host gives them a second (unabashed's
+    linger) after the TERM before its teardown kills them, so a TERM
+    handler that takes half a second finishes."""
+    builtinconf(t)
+    t.put("ignore.sh", "trap '' TERM\necho $$ >> gracepids\nwhile :; do sleep 0.1; done\n")
+    t.put("clean.sh", "trap 'sleep 0.5; echo cleaned > cleaned; exit 0' TERM\n"
+                      "echo $$ >> gracepids\nwhile :; do sleep 0.1; done\n")
+    h = t.headless()
+    left = []
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        cmd = ("echo $$ >> softpids; sleep 30 & echo $! >> softpids; "
+               "sh -c 'echo $$ >> softpids; sleep 30' & wait")
+        h.send("prompt", sid=sid, text="sh: " + json.dumps({"command": cmd, "timeout": 60}))
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        pids = waitpids(t, "softpids", 3)
+        left = pids
+        t.check(len(pids) == 3, f"started: {pids}")
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        h.call("cancel", sid=sid)
+        end = ended(h, sid, 1)
+        t.check(end["why"] == "cancel", f"cancelled: {end}")
+        t.check(t.gone(pids, within=1.5), f"gone before the kill: {pids}")
+        dt = time.monotonic() - t0
+        t.check(dt < 1.8, f"by the soft stop: {dt:.1f} s")
+
+        cmd = "sh ignore.sh & sh clean.sh & wait"
+        h.send("prompt", sid=sid, text="sh: " + json.dumps({"command": cmd, "timeout": 60}))
+        h.wait(lambda e: len(h.all("tool.start", sid)) == 2)
+        pids = waitpids(t, "gracepids", 2)
+        left = pids
+        t.check(len(pids) == 2, f"started: {pids}")
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        h.call("cancel", sid=sid)
+        t.check(t.gone(pids, within=5.0), f"gone by the grace: {pids}")
+        dt = time.monotonic() - t0
+        t.check(dt < 4.5, f"by the end of the grace: {dt:.1f} s")
+        t.check(dt >= 0.5, f"given time before the kill: {dt:.1f} s")
+        t.check(t.file("cleaned") is not None, "a TERM handler had time to clean up")
+        left = []
+    finally:
+        rc = h.close()
+        for p in left:
+            if t.host.alive(p):
+                t.host.killpid(p)
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 def skillput(t, parent, name, text):
@@ -3319,6 +4865,289 @@ def cancel(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def cutoff(msgs):
+    """Whether the request tells the agent to go on from a response cut off."""
+    return any(m.get("role") == "user" and "cut off" in str(m.get("content", ""))
+               for m in msgs)
+
+
+@scenario(bound=20)
+def pause(t):
+    """Pause lets a streaming response finish and its call run, then holds
+    the turn (live "paused") with no request; a steer then ends the pause,
+    and the agent reads it at its next step, in the same turn."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        t.check(h.call("pause", sid=sid).get("ok") == 0, "nothing to pause while idle")
+        t.check(h.call("continue", sid=sid).get("ok") == 0, "nothing to continue yet")
+        h.send("prompt", sid=sid, text="stream")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        time.sleep(0.5)
+        t.check(h.call("continue", sid=sid).get("ok") == 0, "a running turn is no continue's")
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == sid and
+               e.get("on") == 1)
+        te = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == sid)
+        t.check(te.get("status") == "ok" and "ran" in te.get("text", ""),
+                f"the call ran: {te}")
+        a = h.all("assistant", sid)
+        t.check(a and a[-1]["finish"] != "paused" and "word29" in str(a[-1]["blocks"]),
+                f"the whole response is kept: {a}")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "paused")
+        time.sleep(1)
+        t.check(len(t.requests()) == 1, f"no request while paused: {len(t.requests())}")
+        t.check(not h.all("turn.end", sid), "the turn waits")
+        h.send("steer", sid=sid, text="also this")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check(len(h.all("turn", sid)) == 1, "the same turn")
+        p = h.all("pause", sid)
+        t.check(p[-1].get("on") == 0, f"the steer ended the pause: {p}")
+        msgs = t.requests()[-1]["body"]["messages"]
+        t.check(not cutoff(msgs), f"no note: nothing was cut: {msgs[-3:]}")
+        t.check(any("also this" in str(m.get("content", "")) for m in msgs),
+                f"with the steer: {msgs[-3:]}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") == "Resumed.",
+                "the answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_end(t):
+    """Paused as it streams a response that ends the turn, with a todo item
+    open: the turn ends done, with no reminder, and the pause stays.
+    Continue then only ends the pause; a prompt goes."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == sid)
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               "final" in e.get("text", ""))
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check("final19" in str(h.all("assistant", sid)[-1]["blocks"]), "the whole answer")
+        time.sleep(1)
+        t.check(len(t.requests()) == 2, f"no reminder: {len(t.requests())} requests")
+        t.check(not h.all("nudge", sid), f"no nudge: {h.all('nudge', sid)}")
+        p = h.all("pause", sid)
+        t.check(p and p[-1].get("on") == 1, f"the pause stays: {p}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == sid and
+               e.get("on") == 0)
+        time.sleep(0.5)
+        t.check(len(h.all("turn", sid)) == 1, "continue began no turn")
+        t.check(len(t.requests()) == 2, "nor a request")
+        h.send("prompt", sid=sid, text="next")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                     e.get("turn") == 2)
+        t.check(end["why"] == "done", f"the next turn: {end}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") == "Next answer.",
+                "its answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_queue(t):
+    """A prompt queued while a pause waits is the user's own: when the
+    turn ends on its own, it ends the pause and goes."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid and
+               "final" in e.get("text", ""))
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        t.check(h.call("prompt", sid=sid, text="next").get("ok") == 1, "queued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                     e.get("turn") == 2)
+        t.check(end["why"] == "done", f"the queued prompt's turn: {end}")
+        p = h.all("pause", sid)
+        t.check(p and p[-1].get("on") == 0, f"its prompt ended the pause: {p}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") == "Next answer.",
+                "its answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_retry(t):
+    """A request that fails after a pause, with nothing shown, is not
+    retried until continue."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.wait(lambda e: e.get("ev") == "retry" and e.get("sid") == sid)
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "paused", timeout=15)
+        time.sleep(1)
+        t.check(len(t.requests()) == 1, f"no retry while paused: {len(t.requests())}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check(len(t.requests()) == 2, f"retried once: {len(t.requests())}")
+        t.check(h.all("assistant", sid)[-1]["blocks"][-1].get("text") ==
+                "Retried after the pause.", "the answer")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def pause_tool(t):
+    """Pause during a command lets it finish, then holds the next request;
+    continue sends it, with no note: the conversation ends with the result."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        te = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == sid)
+        t.check(te.get("status") == "ok" and "slept" in te.get("text", ""),
+                f"the command finished: {te}")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "paused")
+        time.sleep(0.5)
+        t.check(len(t.requests()) == 1, "no request while paused")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check(not cutoff(t.requests()[-1]["body"]["messages"]), "no note")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def pause_restart(t):
+    """A quit while a pause waits for the response cuts it, ends the turn
+    as "paused" and keeps the pause: opened again, continue begins a turn
+    of its own (via "continue") that goes on from the cut, and ends the
+    pause."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="stream")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        time.sleep(0.3)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == sid and
+               e.get("on") == 1)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    log = t.host.read(t.host.join(t.state, "sessions", sid, "events.jsonl"))
+    recs = [json.loads(x) for x in log.splitlines() if x.strip()]
+    ends = [r for r in recs if r.get("ev") == "turn.end"]
+    t.check(ends and ends[-1].get("why") == "paused", f"ended paused: {ends}")
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        r = h.call("fork", sid=sid)
+        t.check(r.get("ok") == 1, f"forked: {r}")
+        pauses = [e.get("on") for e in logged(t, r["sid"]) if e.get("ev") == "pause"]
+        t.check(pauses and pauses[-1] == 0, f"a fork is not paused: {pauses}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        turn = h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+                      e.get("n", 0) >= 2)
+        t.check(turn.get("via") == "continue", f"via continue: {turn}")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                     e.get("turn") == turn.get("n"))
+        t.check(end["why"] == "done", f"done: {end}")
+        p = h.all("pause", sid)
+        t.check(p and p[-1].get("on") == 0, f"the pause ended: {p}")
+        t.check(cutoff(t.requests()[-1]["body"]["messages"]), "told to go on")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def continue_stop(t):
+    """Continue after Stop: a turn with no message that goes on from the
+    text Stop kept; Stop also ends a pause, and cuts the response a pause
+    waits for."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="stream")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        time.sleep(0.3)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        h.call("cancel", sid=sid)
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "cancel", f"cancelled: {end}")
+        p = h.all("pause", sid)
+        t.check(p and p[-1].get("on") == 0, f"Stop ended the pause: {p}")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid and
+                     e.get("why") == "done")
+        turns = h.all("turn", sid)
+        t.check(len(turns) == 2 and turns[-1].get("via") == "continue", f"turns: {turns}")
+        t.check(not [e for e in h.all("user", sid) if e.get("seq", 0) > turns[0].get("seq", 0)],
+                "no message of the user's")
+        t.check(cutoff(t.requests()[-1]["body"]["messages"]), "told to go on")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def pause_task(t):
+    """Pausing the parent pauses its subagent too: the subagent finishes
+    its response, reports and ends its pause, and the parent holds after
+    the call; continue goes on, with the report."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == sid)["sid"]
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == kid)
+        time.sleep(0.3)
+        t.check(h.call("pause", sid=sid).get("ok") == 1, "paused")
+        kend = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid)
+        t.check(kend["why"] == "done", f"the subagent finished: {kend}")
+        h.wait(lambda e: e.get("ev") == "pause" and e.get("sid") == kid and
+               e.get("on") == 0)
+        t.check([e.get("on") for e in h.all("pause", kid)] == [1, 0],
+                "the subagent paused, and its pause ended with its task")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "paused")
+        kb = fake_provider_second(t.model)
+        t.check(len(t.requests(kb)) == 1, "one request of the subagent's")
+        n = len(t.requests())
+        time.sleep(1)
+        t.check(len(t.requests()) == n, "no request of the parent's while paused")
+        t.check(h.call("continue", sid=sid).get("ok") == 1, "continued")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "done", f"done: {end}")
+        last = h.all("assistant", sid)[-1]["blocks"][-1].get("text", "")
+        t.check("Parent heard:" in last and "kid29" in last, f"the report: {last!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def fake_provider_second(model):
+    """The model of the same run for scenario NAME_b."""
+    parts = model.split(":")
+    parts[1] += "_b"
+    return ":".join(parts)
+
+
 def asked(t, h, prompt="write outside"):
     """An attended session whose agent asks to write outside: (sid, ask)."""
     sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
@@ -3680,6 +5509,51 @@ def readonly(t):
             t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=20)
+def readonly_tail(t):
+    """A session open read-only follows what its holder logs (#115): the
+    holder's next turn reaches the reader, each record once and in order,
+    without a command. Once the holder lets go, a released record comes,
+    after what it logged last, and an open then takes it over."""
+    a = t.headless()
+    b = None
+    try:
+        sid = a.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        a.send("prompt", sid=sid, text="first")
+        a.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        b = t.headless()
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 1, f"read-only: {r}")
+
+        def seqs(h):
+            return [e["seq"] for e in h.events if e.get("sid") == sid and e.get("seq")]
+
+        a.send("prompt", sid=sid, text="second")
+        b.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
+               and e.get("turn") == 2, timeout=10)
+        t.check(seqs(b) == seqs(a), f"the reader has the log: {seqs(b)} vs {seqs(a)}")
+        t.check(not b.all("released", sid), "not released while held")
+
+        t.check(a.close() == 0, "the holder exits")
+        rel = b.wait(lambda e: e.get("ev") == "released" and e.get("sid") == sid,
+                     timeout=10)
+        t.check(rel.get("seq", 0) == 0, f"transient: {rel}")
+        t.check(seqs(b) == seqs(a), f"all of it before: {seqs(b)} vs {seqs(a)}")
+        r = b.call("open", sid=sid)
+        t.check(r.get("ok") == 1 and r.get("readonly") == 0, f"taken over: {r}")
+        r = b.call("prompt", sid=sid, text="third")
+        t.check(r.get("ok") == 1, f"prompt accepted: {r}")
+        b.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
+               and e.get("turn") == 3)
+        n = len(b.all("released", sid))
+        t.check(n == 1, f"released once: {n}")
+    finally:
+        a.close()
+        if b:
+            rc = b.close()
+            t.check(rc == 0, f"headless exit {rc}")
+
+
 def keptlog(sid, kept):
     """A container subagent's log as ctrkeep leaves it: Linux's paths, a
     relayed endpoint, its parent on this host, and kept if marked."""
@@ -3761,7 +5635,10 @@ def hello_caps(t):
                                                    "approve", "endpoint.auth",
                                                    "endpoint.logout", "term.open",
                                                    "term.input", "term.resize",
-                                                   "term.ack", "term.close"]
+                                                   "term.ack", "term.close",
+                                                   "fs.read", "fs.stat",
+                                                   "pause", "continue", "skill.fetch",
+                                                   "grants", "grant", "effort"]
         t.check(cmds == want, f"cmds: {cmds}")
         caps = hello.get("caps", [])
         t.check(isinstance(caps, list) and all(isinstance(c, str) for c in caps) and
@@ -3772,7 +5649,8 @@ def hello_caps(t):
                  "message", "bypass", "nofolder", "dir", "config.create", "side", "background", "models",
                  "mcp", "mcp.auth", "task.remote", "task.host", "memory", "shell",
                  "git", "answer.trust", "trash", "cut", "endpoint.auth",
-                 "endpoint.copilot", "term", "ask.hold"} <= set(caps)
+                 "endpoint.copilot", "term", "ask.hold", "fs", "pause", "skill.fetch",
+                 "term.edit", "term.run", "grants", "effort", "new.group"} <= set(caps)
                 and "host" not in caps,
                 f"caps: {caps}")
         want = 0 if isinstance(t.host, XpHost) else 1  # ConPTY, from 10 1809
@@ -4396,6 +6274,23 @@ SMALL = {"_listing": {"meta": {"n_ctx": 25500, "n_ctx_train": 262144}}}
 
 
 @scenario(conf=SMALL, bound=25, alone=True)
+def compact_reasoning(t):
+    """A model that reasons between its calls and never replies: the
+    summarizer is given that reasoning, as nothing else says it (#41)."""
+    bigfiles(t, 8, 150)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    cps = r.all("compact")
+    t.check(len(cps) == 1 and cps[0]["kind"] == "summary", f"one summary: {cps}")
+    asks = t.compactions()
+    t.check(asks, "the summarizer was asked")
+    ask = str(asks[0]["body"]["messages"][-1]["content"]) if asks else ""
+    t.check("[assistant reasoning]\nClue 0: the bug is near line 0." in ask,
+            f"the reasoning given: {ask[-2000:]!r}")
+    t.check("unseen by the user" in ask, "and said what it is")
+
+
+@scenario(conf=SMALL, bound=25, alone=True)
 def compaction(t):
     """A small window: the older reads are summarized, the newest stay
     verbatim, the turn carries on, and a resumed session replays the
@@ -4430,6 +6325,13 @@ def compaction(t):
     t.check(f"<summary>\n{cp['summary']}\n</summary>" in post[1]["content"],
             "the checkpoint holds the summary")
     tail = post[2:]
+    # Last, after them, the agent told of the summary (#57)
+    t.check(tail and tail[-1]["role"] == "user" and
+            str(tail[-1]["content"]).startswith("Your conversation was just summarized. "
+                                                "If your instructions say what to do after "
+                                                "a compaction"),
+            f"told of the summary: {tail[-1:]}")
+    tail = tail[:-1]
     t.check(len(tail) >= 4 and tail[0]["role"] == "assistant" and
             tail[-1]["role"] == "tool", f"cut at a call: {[m['role'] for m in tail]}")
     t.check(tail[:-2] == prev[len(prev) - len(tail) + 2:], "kept verbatim")
@@ -4446,6 +6348,47 @@ def compaction(t):
     t.check(again[len(last):] == [{"role": "assistant", "content": "All files read."},
                                   {"role": "user", "content": "again"}],
             f"then the rest: {again[len(last):]}")
+
+
+def compactor_check(t, by):
+    """sc_compaction's run, its one summary asked of model by."""
+    bigfiles(t, 8, 150)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(r.text() == "All files read.", f"text {r.text()!r}")
+    cps = r.all("compact")
+    t.check(len(cps) == 1 and cps[0]["kind"] == "summary", f"one summary: {cps}")
+    other = t.model2 if by == t.model else t.model
+    asked = fake_provider.STATE.log(by + "#compact")
+    never = fake_provider.STATE.log(other + "#compact")
+    t.check(len(asked) == 1 and not never,
+            f"summaries by {by}: {len(asked)}, by {other}: {len(never)}")
+    t.check(not t.requests(t.model2), "the second model chats not at all")
+
+
+@scenario(conf={**SMALL, "_top": {"compactor": "{model2}"}}, bound=25, alone=True)
+def compactor_general(t):
+    """The general compactor, a bare MODEL at the default endpoint,
+    summarizes for a model that names none (issue #120)."""
+    compactor_check(t, t.model2)
+
+
+@scenario(conf={**SMALL, "_top": {"compactor": "fake/{model}"},
+                "compactor": "{model2}"}, bound=25, alone=True)
+def compactor_endpoint(t):
+    """An [endpoint] compactor, MODEL at that endpoint, wins over the
+    general one."""
+    compactor_check(t, t.model2)
+
+
+@scenario(conf={**SMALL, "_top": {"compactor": "fake/{model2}"},
+                "compactor": "{model2}",
+                "_extra": "[model {model}]\ncompactor = own\n"},
+          bound=25, alone=True)
+def compactor_own(t):
+    """A model's compactor = own keeps its summaries on itself, over its
+    endpoint's and the general compactor."""
+    compactor_check(t, t.model)
 
 
 @scenario(conf=SMALL, bound=20, alone=True)
@@ -4592,6 +6535,35 @@ def overflow_compact(t):
     t.check(r.text() == "Fits now.", f"text {r.text()!r}")
 
 
+# A server that tells no window: no n_ctx, nor --ctx-size
+NOWINDOW = {"_listing": {"meta": {}, "status": {"value": "loaded",
+                                                "args": ["llama-server"]}}}
+
+
+@scenario(conf=NOWINDOW, bound=30, alone=True)
+def overflow_learned(t):
+    """The window a server gave in refusing a prompt holds for the rest
+    of the session, reopened too: it compacts ahead of it, at the
+    threshold, where the server reports no window of its own."""
+    bigfiles(t, 8, 100)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check([c["why"] for c in r.all("compact")] == ["overflow"],
+            f"compacted for the refusal: {r.all('compact')}")
+    tries = r.all("attempt")
+    t.check(tries and "ctx" not in tries[0], f"no window at first: {tries[:1]}")
+    sid = r.events[0].get("sid")
+    ends = r.all("turn.end")
+    t.check(ends and ends[-1].get("overflow_ctx", 0) > 0 and
+            ends[-1].get("ctx") == ends[-1]["overflow_ctx"],
+            f"the window learned, logged: {ends[-1:]}")
+    r2 = t.run("again", resume=sid)
+    t.check(r2.rc == 0, f"resume exit {r2.rc}: {r2.stderr}")
+    t.check([c["why"] for c in r2.all("compact")] == ["threshold"],
+            f"reopened, compacted ahead of it: {r2.all('compact')}")
+    t.check(r2.text() == "Read four more.", f"text {r2.text()!r}")
+
+
 @scenario(conf={"_path": "router1/"}, bound=20)
 def queue(t):
     """A router with --models-max 1: a session on another model waits its
@@ -4715,6 +6687,48 @@ def effort_chat(t):
     t.check("reasoning_effort" not in said and
             said.get("chat_template_kwargs") == {"thinking": True, "reasoning_effort": "max"},
             f"set by hand, it wins: {said}")
+
+
+@scenario(conf={"_extra": (
+    "[model {model}]\n"
+    "effort_as = template.reasoning_effort\n"
+    "effort_map = low:25 high:100\n"
+    "[model said-{nonce}]\n"
+    "like = {model}\n"
+    "template.reasoning_effort = max\n")}, bound=20)
+def effort_pick_chat(t):
+    """A pick on an OpenAI-compatible chat endpoint goes where effort_as
+    says, as effort_map turns it, with effort_map's words the levels;
+    none is sent until one is picked; and where a template argument set by
+    hand says it, there is nothing to pick."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(rec.get("levels") == "low high" and rec.get("default") == "",
+                f"the first record {rec}")
+        for pick in ["", "low"]:
+            if pick:
+                t.check(h.call("effort", sid=sid, effort=pick).get("ok") == 1, "picked")
+            n = len(h.all("turn.end", sid))
+            h.call("prompt", sid=sid, text="go")
+            h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "turn.end" and
+                   len(h.all("turn.end", sid)) > n)
+        a, b = [x["body"] for x in t.requests()][-2:]
+        t.check("reasoning_effort" not in a and
+                "reasoning_effort" not in a.get("chat_template_kwargs", {}),
+                f"none sent at first: {a}")
+        t.check(b.get("chat_template_kwargs", {}).get("reasoning_effort") == 25,
+                f"the pick, mapped: {b}")
+        said = h.call("new", cwd=t.work, model=f"said-{t.nonce}", endpoint="fake")["sid"]
+        rec = h.wait(lambda e: e.get("sid") == said and e.get("ev") == "effort")
+        t.check(rec.get("levels") == "" and "by hand" in rec.get("off", ""),
+                f"nothing to pick: {rec}")
+        r = h.call("effort", sid=said, effort="low")
+        t.check(r.get("ok") == 0 and "no effort to pick" in r.get("err", ""), f"refused {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 MINUTE = {"PROSPERO_TEST_MINUTE_MS": "60"}  # a minute in 60 ms
@@ -5064,6 +7078,10 @@ tools = default desktop
 tools = * -shell, -job_kill
 [role odd]
 tools = read -bogus
+[role planner]
+tools = default exit_plan_mode
+[role asker]
+tools = read ask_user
 """
 
 
@@ -5072,17 +7090,20 @@ def role_words(t):
     """A role's tools read left to right: * is every tool, default those
     of a role that names none, and -NAME takes one away. config.get lists
     the roles, built-in ones first, with the tools each gives, and a new
-    session takes one."""
+    session takes one. Plan mode's tools come only by name, and then the
+    session may plan; ask_user too, and then an attended session may ask
+    questions."""
     h = t.headless(env=deskenv(t))
     try:
         h.call("hello", proto=0, client="scenarios")
         cfg = h.call("config.get")
         roles = {r["name"]: r for r in cfg.get("roles", [])}
-        t.check(list(roles) == ["explore", "general", "every", "gui", "lean", "odd"],
+        t.check(list(roles) == ["explore", "general", "every", "gui", "lean", "odd", "planner",
+                                "asker"],
                 f"roles {list(roles)}")
         default = ["read", "write", "edit", "shell", "grep", "glob", "todo_write", "jobs",
                    "job_output", "job_kill", "task", "skill", "sessions", "send_message",
-                   "memory", "web_search", "web_fetch"]
+                   "memory", "web_search", "web_fetch", "read_terminal", "open_mcp_server"]
         every = default[:11] + ["desktop"] + default[11:]
         t.check(roles["general"]["tools"] == default, f"general {roles['general']}")
         t.check(roles["every"]["tools"] == every, f"* {roles['every']}")
@@ -5092,9 +7113,35 @@ def role_words(t):
         t.check(roles["lean"]["tools"] == [x for x in every if x not in ("shell", "job_kill")],
                 f"* -shell, -job_kill {roles['lean']}")
         t.check(roles["odd"]["tools"] == ["read"], f"read -bogus {roles['odd']}")
+        t.check(roles["planner"]["tools"] == default[:12] + ["exit_plan_mode"] + default[12:],
+                f"default exit_plan_mode {roles['planner']}")
+        t.check(roles["asker"]["tools"] == ["read", "ask_user"], f"read ask_user {roles['asker']}")
         diags = [d["message"] for d in cfg.get("diags", [])]
         t.check(any('unknown value "-bogus"' in d for d in diags) and
-                not any("-shell" in d or "-job_kill" in d for d in diags), f"diags {diags}")
+                not any("-shell" in d or "-job_kill" in d or '"exit_plan_mode",' in d or
+                        '"ask_user",' in d for d in diags), f"diags {diags}")
+
+        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="every", plan=1)
+        t.check(r.get("ok") == 0 and "exit_plan_mode" in r.get("err", ""),
+                f"* has no plan mode: {r}")
+        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="planner", plan=1)
+        t.check(r.get("ok") == 1, f"planner plans: {r}")
+        rec = h.all("session", r["sid"])[0]
+        t.check("exit_plan_mode" in rec["tools"] and "enter_plan_mode" not in rec["tools"],
+                f"planner's session {rec}")
+        # Questions: attended, only in a role that names ask_user
+        asks = {}
+        for role, attended in [("planner", 1), ("asker", 1), ("asker", 0)]:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role=role,
+                         attended=attended)["sid"]
+            asks[role, attended] = h.all("session", sid)[0].get("questions", 0)
+        t.check(asks == {("planner", 1): 0, ("asker", 1): 1, ("asker", 0): 0},
+                f"questions {asks}")
+        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                   tools="read ask_user")
+        rec = h.all("session", r["sid"])[0]
+        t.check(rec.get("questions") == 1 and rec.get("tools") == ["read"],
+                f"a tool list naming ask_user {r} {rec}")
 
         r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="gui")
         t.check("sid" in r, f"new {r}")
@@ -5162,6 +7209,56 @@ def role_tools(t):
             f"nope {ends[2]}")
 
 
+@scenario(conf={"_top": {"role": "reader"}, "_extra": ROLES}, bound=10)
+def role_default(t):
+    """The configuration's role is a run's without -r, and -r '' is none;
+    -r names another."""
+    for extra, want in (((), "reader"), (("-r", ""), None), (("-r", "explore"), "explore")):
+        r = t.run(extra=extra)
+        t.check(r.rc == 0, f"{extra}: exit {r.rc}: {r.stderr}")
+        own, _ = r.sessions()
+        rec = r.all("session", own)[0]
+        t.check((rec.get("role") or None) == want, f"{extra}: role {rec.get('role')!r}")
+
+
+SMALLMODEL = """[endpoint g]
+kind = builtin
+[role peek]
+tools = read glob
+"""
+
+
+@scenario(conf={"_extra": SMALLMODEL}, bound=15)
+def builtin_small(t):
+    """A session on the built-in model, with no role or tools of its own,
+    gets the small model's tools and is told to test its work, as the
+    starter evals measured; a role keeps its own tools, and a session
+    elsewhere neither. No window is needed for the session to open."""
+    h = t.headless()
+    try:
+        def opened(**kw):
+            sid = h.call("new", cwd=t.work, **kw)["sid"]
+            recs = logged(t, sid)
+            rec  = [e for e in recs if e["ev"] == "session"][0]
+            pre  = [e for e in recs if e["ev"] == "prefix"][0]
+            return rec, pre["system"]
+
+        rec, system = opened(model="gemma-4-e2b", endpoint="g")
+        t.check(rec.get("tools") == ["read", "write", "edit", "shell", "grep", "glob"],
+                f"small tools {rec}")
+        t.check("# Testing" in system and "character by character" in system,
+                "told to test")
+        rec, system = opened(model="gemma-4-e2b", endpoint="g", role="peek")
+        t.check(rec.get("tools") == ["read", "glob"], f"the role's tools {rec}")
+        t.check("# Testing" in system, "told to test with a role too")
+        rec, system = opened(model=t.model, endpoint="fake")
+        t.check("todo_write" in rec.get("tools", ["todo_write"]) and
+                "# Testing" not in system, f"elsewhere {rec}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 PROMPTFILES = """[role filed]
 prompt = Inline first. INLINE-MARK
 prompt_file = roles/filed.md
@@ -5199,6 +7296,82 @@ def role_prompt_file(t):
     rec = r.all("session", own)[0]
     t.check(rec["prompt"] == "Inline first. INLINE-MARK\n\nChanged. NEW-MARK",
             f"read again {rec}")
+
+
+LOADSKILLS = """[skills]
+load = every notes
+[role reviewer]
+prompt = Review. ROLE-MARK
+skills = review missing, review -every
+[role lone]
+description = Only a skill
+skills = -notes
+"""
+
+
+@scenario(conf={"_extra": LOADSKILLS}, bound=20)
+def load_skills(t):
+    """[skills] load, then a role's skills read left to right (-NAME
+    takes one away), go in the system prompt after the role's prompt, a
+    hidden one too, as skill blocks, the session recording their names;
+    the agent reads in a loaded skill's directory without asking,
+    granted where outside its roots; one not found is left out with a
+    warning; a subagent loads its own role's; a session with no role
+    loads [skills] load's."""
+    env = skillhome(t)
+    t.host.mkdir(t.host.join(t.work, ".git"))
+    proj = t.host.join(t.work, ".claude", "skills")
+    review = skillput(t, proj, "review", "---\nname: review\ndescription: Review\n"
+                      "disable-model-invocation: true\n---\nREVIEW-BODY\n")
+    t.host.write(t.host.join(review, "ref.txt"), "reference text\n")
+    user = t.host.join(env["XDG_CONFIG_HOME"], "prospero", "skills")
+    skillput(t, user, "notes", "---\ndescription: Take notes\n---\nNOTES-BODY\n")
+    skillput(t, user, "every", "---\ndescription: Everywhere\n---\nEVERY-BODY\n")
+
+    r = t.run(env=env, extra=["-r", "reviewer"])
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    rec = r.all("session", own)[0]
+    t.check(rec.get("load_skills") == "notes missing review" and
+            rec.get("prompt") == "Review. ROLE-MARK", f"record {rec}")
+    sysps = [fake_provider.system_of(q["body"]) for q in t.requests()]
+    parent = [x for x in sysps if "# Your role: reviewer" in x]
+    t.check(parent and all(x == parent[0] for x in parent), "the parent's prompt stays")
+    p = parent[0] if parent else ""
+    marks = [p.find(x) for x in ("ROLE-MARK", "# Loaded skills", '<skill name="notes" dir="',
+                                 "NOTES-BODY", '<skill name="review" dir="', "REVIEW-BODY",
+                                 "# Skills")]
+    t.check(-1 not in marks and marks == sorted(marks), f"in order {marks}")
+    t.check(p.count('<skill name="review"') == 1 and "EVERY-BODY" not in p, "loaded once, less every")
+    t.check("- notes: Take notes (loaded above)" in p and "- every: Everywhere\n" in p + "\n" and
+            "- review:" not in p, "the skills list")
+    ends = r.all("tool.end")
+    t.check(ends and ends[0]["status"] == "ok" and "reference text" in ends[0]["text"],
+            f"read {ends}")
+    t.check(not r.all("ask"), "no ask for the skill's directory")
+    grants = [g for g in r.all("grant") if g.get("by") == "skill" and g["sid"] == own]
+    t.check(sorted(g["path"].replace("\\", "/").rsplit("/", 1)[1] for g in grants) ==
+            ["notes"], f"grants, none inside the roots {grants}")
+    warns = [n["text"] for n in r.all("note")
+             if n.get("level") == "warn" and "Skills not loaded" in n["text"] and
+             n["sid"] == own]
+    t.check(len(warns) == 1 and warns[0] == "Skills not loaded: missing, as no skill has "
+            "that name", f"warned {warns}")
+
+    t.check(len(kids) == 1 and kids[0]["role"] == "lone", f"kids {kids}")
+    child = [x for x in sysps if "# Subagent" in x]
+    t.check(child and "EVERY-BODY" in child[0] and "NOTES-BODY" not in child[0] and
+            "REVIEW-BODY" not in child[0], "the child's prompt")
+
+    n = len(t.requests())
+    r = t.run(env=env)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    plain = fake_provider.system_of(t.requests()[n]["body"])
+    t.check("# Your role" not in plain and "# Loaded skills" in plain and
+            plain.find("EVERY-BODY") < plain.find("NOTES-BODY") and "REVIEW-BODY" not in plain,
+            "no role: [skills] load's")
+    own, _ = r.sessions()
+    t.check(r.all("session", own)[0].get("load_skills") == "every notes", "recorded")
 
 
 PARK = {"PROSPERO_TEST_MINUTE_MS": "20"}  # parked after 140 ms idle
@@ -5282,6 +7455,10 @@ def task_ask(t):
         t.check(outside_file(t) == "from the child\n", "written outside")
         te = h.all("tool.end", sid)
         t.check(te and report(te[0]["text"]) == "The child wrote it.", f"report {te}")
+        # What it spent, for the parent to size its next task by (#40)
+        t.check(re.search(r"Its context peaked at [0-9.]+k of 66k tokens \([0-9]+%\), "
+                          r"over 2 requests\.\]\Z", te[0]["text"]),
+                f"what it spent: {te[0]['text']!r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -5500,6 +7677,9 @@ def task_remote(t):
         rep = farreport(h, sid)
         t.check(rep["status"] == "ok" and
                 rep["text"] == "Remote report (wsl): Do the thing.", f"report {rep}")
+        t.check(re.fullmatch(r"Its context peaked at \S+ of \S+ tokens \([0-9]+%\), "
+                             r"over [0-9]+ requests?\.", rep.get("spent", "")),
+                f"and what it spent, apart: {rep}")
         ses = h.all("session", sid)[0]
         want = {"parent": FARPARENT, "call": "call_7_0", "depth": 1, "remote": 1,
                 "via": "wsl", "distro": "Ubuntu", "role": "general"}
@@ -5727,6 +7907,92 @@ def kv_full(t):
             f"{n} requests; ends {[(e['why'], e.get('err', '')[:60]) for e in ends]}")
     notes = [x["text"] for x in h.all("note") if "memory for contexts" in x.get("text", "")]
     t.check(len(notes) == 1 and "1 request at once" in notes[0], f"noted once: {notes}")
+
+
+@scenario(conf=SMALL, bound=30, alone=True)
+def compact_steer(t):
+    """Steers sent while a compaction in the middle of a turn summarizes
+    go in the request right after it, not a step later, nor, after a
+    Stop, as turns of their own (#76)."""
+    bigfiles(t, 8, 150)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "live" and e.get("sid") == sid and
+               e.get("state") == "compacting", timeout=20)
+        for text in ("steer one", "steer two"):
+            t.check(h.call("steer", sid=sid, text=text).get("ok") == 1, text)
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid,
+                     timeout=20)
+        t.check(end["why"] == "done", f"the turn ends done: {end}")
+        cp = [e for e in h.all("compact", sid) if e["kind"] == "summary"]
+        steers = [e for e in h.all("user", sid) if e.get("via") == "steer"]
+        t.check(len(cp) == 1 and [e["text"] for e in steers] == ["steer one", "steer two"]
+                and all(e["seq"] > cp[0]["seq"] for e in steers),
+                f"taken in after the summary: {cp} {steers}")
+        t.check(not [e for e in h.all("user", sid) if e.get("via") == "queue"],
+                "no turn of their own")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    reqs = t.requests()
+    k = next((i for i, x in enumerate(reqs) if checkpointed(chat(x))), None)
+    t.check(k is not None, "a request after the summary")
+    if k is not None:
+        said = [str(m.get("content")) for m in chat(reqs[k]) if m["role"] == "user"]
+        t.check("steer one" in said and "steer two" in said,
+                f"the first request after it has them: {said[-3:]}")
+
+
+@scenario(bound=20)
+def stop_queue(t):
+    """Stop ends the turn and starts nothing: prompts and steers waiting
+    stay queued, withdrawable, and go after the next turn (#76)."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("ev") == "delta" and e.get("sid") == sid)
+        sent = [("prompt", "first prompt"), ("prompt", "second prompt"),
+                ("steer", "a steer")]
+        for cmd, text in sent:
+            t.check(h.call(cmd, sid=sid, text=text).get("ok") == 1, f"{cmd} {text}")
+        t.check(h.call("cancel", sid=sid).get("ok") == 1, "stopped")
+        end = h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        t.check(end["why"] == "cancel", f"cancelled: {end}")
+        time.sleep(1)
+        t.check(len(h.all("turn", sid)) == 1, f"no turn begun: {h.all('turn', sid)}")
+        items = h.all("queue", sid)[-1]["items"]
+        t.check([i["text"] for i in items] == ["first prompt", "second prompt", "a steer"],
+                f"still queued: {items}")
+
+        # Withdrawn while idle, whole
+        ids = {i["text"]: i["id"] for i in items}
+        r = h.call("unqueue", sid=sid, item=ids["second prompt"])
+        t.check(r.get("ok") == 1 and r.get("text") == "second prompt", f"unqueue: {r}")
+
+        # Opened again: the queue as it is
+        n = len(h.all("queue", sid))
+        t.check(h.call("open", sid=sid, **{"from": 1 << 40}).get("ok") == 1, "reopened")
+        deadline = time.monotonic() + 5
+        while len(h.all("queue", sid)) <= n and time.monotonic() < deadline:
+            time.sleep(0.02)
+        left = [i["text"] for i in h.all("queue", sid)[-1]["items"]]
+        t.check(left == ["first prompt", "a steer"], f"on open: {left}")
+
+        # A new prompt goes at once, then the queue, a turn each
+        t.check(h.call("prompt", sid=sid, text="new prompt").get("ok") == 1, "prompted")
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid
+               and e.get("turn") == 4, timeout=10)
+        users = [(e["text"], e.get("via")) for e in h.all("user", sid)]
+        t.check(users == [("go", "prompt"), ("new prompt", "prompt"),
+                          ("first prompt", "queue"), ("a steer", "queue")],
+                f"messages: {users}")
+        t.check(h.all("queue", sid)[-1]["items"] == [], "the queue ends empty")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(conf=SMALL, bound=30, alone=True)
@@ -6238,6 +8504,102 @@ def an_plain(t):
             u.get("in", 0) > u["written"] and u.get("out") == 10, f"usage {u}")
 
 
+@scenario(conf={**AN, "_extra": "[model {model}]\neffort = high\n"}, bound=20)
+def effort_pick(t):
+    """The session's effort, picked (effort): its record lists Anthropic's
+    levels and the model's own default; a pick goes in output_config from
+    the next request, marked as the user's; "" is the model's own again;
+    a level the model does not take is refused; and a pick outlives the
+    engine."""
+    def turn(h, sid):
+        n = len(h.all("turn.end", sid))
+        h.call("prompt", sid=sid, text="go")
+        h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "turn.end" and
+               len(h.all("turn.end", sid)) > n)
+        reqs = t.requests()
+        t.check(reqs, f"a request: {h.all('turn.end', sid)[-1]}")
+        return reqs[-1]["body"].get("output_config")
+
+    h = t.headless(env=ANENV)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(rec.get("effort") == "" and rec.get("default") == "high" and
+                rec.get("levels") == "low medium high xhigh max" and "by" not in rec,
+                f"the first record {rec}")
+        t.check(turn(h, sid) == {"effort": "high"}, "the model's own, configured")
+        r = h.call("effort", sid=sid, effort="max")
+        t.check(r.get("ok") == 1 and r.get("effort") == "max", f"picked {r}")
+        recs = h.all("effort", sid)
+        t.check(recs[-1].get("effort") == "max" and recs[-1].get("by") == "user",
+                f"the user's record {recs[-1]}")
+        t.check(turn(h, sid) == {"effort": "max"}, "the pick carried")
+        r = h.call("effort", sid=sid, effort="minimal")
+        t.check(r.get("ok") == 0 and "not an effort this model takes" in r.get("err", ""),
+                f"refused {r}")
+        r = h.call("effort", sid=sid, effort="")
+        t.check(r.get("ok") == 1 and r.get("effort") == "", f"the model's own {r}")
+        t.check(turn(h, sid) == {"effort": "high"}, "the model's own again")
+        h.call("effort", sid=sid, effort="low")
+        n = len(h.all("effort", sid))
+        turn(h, sid)
+        t.check(len(h.all("effort", sid)) == n, "no record while nothing changed")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    h = t.headless(env=ANENV)
+    try:
+        h.call("open", sid=sid)
+        t.check(turn(h, sid) == {"effort": "low"}, "the pick, after a restart")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**AN, "_top": {"effort": "xhigh"},
+                "_extra": "[model {model}]\neffort = high\n"}, bound=20)
+def effort_top(t):
+    """Defaults' effort is where a new session starts, as if picked but
+    not marked as the user's, the model's own still its Default."""
+    h = t.headless(env=ANENV)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(rec.get("effort") == "xhigh" and rec.get("default") == "high" and
+                "by" not in rec, f"the first record {rec}")
+        h.call("prompt", sid=sid, text="go")
+        te = ended(h, sid, 1)
+        t.check(t.requests(), f"a request: {te} {h.all('note', sid)}")
+        body = t.requests()[-1]["body"]
+        t.check(body.get("output_config") == {"effort": "xhigh"},
+                f"output_config {body.get('output_config')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**AN, "_top": {"effort": "minimal"},
+                "_extra": "[model {model}]\neffort = high\n"}, bound=20)
+def effort_top_untaken(t):
+    """Defaults' effort that the model does not take (minimal, on
+    Anthropic) starts a new session at the model's own."""
+    h = t.headless(env=ANENV)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        rec = h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(rec.get("effort") == "" and rec.get("default") == "high",
+                f"the first record {rec}")
+        h.call("prompt", sid=sid, text="go")
+        te = ended(h, sid, 1)
+        t.check(t.requests(), f"a request: {te} {h.all('note', sid)}")
+        body = t.requests()[-1]["body"]
+        t.check(body.get("output_config") == {"effort": "high"},
+                f"output_config {body.get('output_config')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf=AN, bound=10)
 def an_attach(t):
     """Images attached to a prompt go before its text as image blocks, of
@@ -6374,6 +8736,175 @@ def an_midstream(t):
             f"the partial went back without its reasoning: {second[1]}")
 
 
+# Costs (price.cpp): each request's usage priced as it is logged, in
+# whole microusd, at [model] price here (the table is for Anthropic's
+# ids, which these fake models are not)
+
+PRICE = (3, 15, 0.3, 3.75)  # input, output, cache read, cache write
+
+
+def priceconf(base=None, models=("{model}",), price="3 15 0.3 3.75"):
+    conf = dict(base or {})
+    conf["_extra"] = conf.get("_extra", "") + "".join(
+        f"[model {m}]\nprice = {price}\n" for m in models)
+    return conf
+
+
+def microusd(u, p=PRICE):
+    """A usage object's cost, as costof works it out."""
+    plain = max(0, u["in"] - u.get("cached", 0) - u.get("written", 0))
+    c = (float(plain)*p[0] + float(u.get("written", 0))*p[3] +
+         float(u.get("cached", 0))*p[2] + float(u["out"])*p[1])
+    return int(c + 0.5)
+
+
+def priced(r, sid=None):
+    """Each record with usage, of a session if given."""
+    return [e for e in r.events if isinstance(e.get("usage"), dict) and
+            e.get("ev") not in ("task.report",) and (sid is None or e.get("sid") == sid)]
+
+
+def costcheck(t, r, sid=None):
+    """Every record with usage priced as PRICE has it. Their sum."""
+    recs = priced(r, sid)
+    t.check(recs, "records with usage")
+    bad = [e for e in recs if e["usage"].get("microusd") != microusd(e["usage"])]
+    t.check(not bad, f"priced as the setting: {bad}")
+    return sum(e["usage"].get("microusd", 0) for e in recs)
+
+
+@scenario(conf=priceconf(), bound=5)
+def cost_plain(t):
+    """The answer's record carries its cost, at the configured price."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    costcheck(t, r)
+    u = r.last("assistant")["usage"]
+    t.check(u["microusd"] > 0, f"a cost: {u}")
+
+
+@scenario(bound=5)
+def cost_unpriced(t):
+    """A model with no price: its usage, but no cost."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    recs = priced(r)
+    t.check(recs and all("microusd" not in e["usage"] for e in recs), f"unpriced: {recs}")
+
+
+@scenario(conf=priceconf(price="0"), bound=5)
+def cost_free(t):
+    """price = 0: free, which is a price."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    recs = priced(r)
+    t.check(recs and all(e["usage"].get("microusd") == 0 for e in recs), f"free: {recs}")
+
+
+@scenario(conf=priceconf(models=("{model}", "{model2}")), bound=20)
+def cost_task(t):
+    """A subagent's spend reaches its parent's tool.end, its own
+    subagent's included, to the microusd."""
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    own, kids = r.sessions()
+    one = [k for k in kids if k["depth"] == 1][0]["sid"]
+    two = [k for k in kids if k["depth"] == 2][0]["sid"]
+    s2 = costcheck(t, r, two)
+    s1 = costcheck(t, r, one)
+    costcheck(t, r, own)
+    end1 = [e for e in r.all("tool.end", one) if e.get("child") == two]
+    end0 = [e for e in r.all("tool.end", own) if e.get("child") == one]
+    t.check(end1 and end1[0].get("child_microusd") == s2 and end1[0].get("child_unpriced") == 0,
+            f"depth 1 heard {s2}: {end1}")
+    t.check(end0 and end0[0].get("child_microusd") == s1 + s2 and
+            end0[0].get("child_unpriced") == 0, f"the parent heard {s1} + {s2}: {end0}")
+
+
+@scenario(conf=priceconf(SMALL), bound=20, alone=True)
+def cost_compaction(t):
+    """The summary request's cost, on its compact record."""
+    bigfiles(t, 8, 150)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    costcheck(t, r)
+    cps = r.all("compact")
+    t.check(len(cps) == 1 and cps[0].get("usage", {}).get("microusd", 0) > 0,
+            f"the summary's cost: {cps}")
+
+
+@scenario(conf=priceconf(AN), bound=8)
+def cost_an_midstream(t):
+    """A response cut off by an error still cost what it read, and at
+    least a token for each chunk it streamed."""
+    r = t.run(env=ANENV)
+    anok(t, r)
+    costcheck(t, r)
+    cut = r.all("assistant")[0]
+    t.check(cut["finish"] == "interrupted" and cut["usage"]["out"] >= 2 and
+            cut["usage"]["in"] > 0, f"the cut one's usage: {cut}")
+
+
+@scenario(conf=priceconf(), bound=20)
+def cost_title_rename(t):
+    """A title the user's rename overtook: its request was spent all the
+    same, in a usage record of its own."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        t.check(h.call("rename", sid=sid, title="Mine").get("ok") == 1, "renamed")
+        got = h.wait(lambda e: e.get("ev") == "usage" and e.get("sid") == sid)
+        t.check(got.get("purpose") == "title" and
+                got["usage"].get("microusd") == microusd(got["usage"]) > 0,
+                f"the title's usage: {got}")
+        t.check(not [e for e in h.all("title", sid) if e.get("by") == "model"],
+                "no model's title")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=priceconf(models=("{model}", "{model2}")), bound=25)
+def cost_bg_task(t):
+    """A subagent in the background: its spend comes with its notice,
+    none on the call it left."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        kid = bgtask(t, h, sid)
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == sid)
+        bgheard(t, h, sid, kid, 2)
+        spent = [e["usage"]["microusd"] for e in h.events
+                 if e.get("sid") == kid and isinstance(e.get("usage"), dict)]
+        t.check(spent and all(isinstance(x, int) for x in spent), f"the child's: {spent}")
+        n = [e for e in h.all("notice", sid) if e.get("kind") == "task"]
+        t.check(n and n[0].get("child_microusd") == sum(spent) and
+                n[0].get("child_unpriced") == 0, f"the notice heard {sum(spent)}: {n}")
+        end = [e for e in h.all("tool.end", sid) if e.get("status") == "background"]
+        t.check(end and "child_microusd" not in end[0], f"none on the call: {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=priceconf(models=("{model}", "an/fake:websearch")), bound=15)
+def cost_web_anthropic(t):
+    """Anthropic's search: the search model's tokens at its price, and
+    $0.01 a search, on each call's tool.end; a reply without a search,
+    refused, cost its tokens."""
+    t.host.write(t.config, t.host.read(t.config) + AN_WEB.format(url=t.host.url))
+    webconf(t, search="anthropic", url=None, model="an/fake:websearch", ask="false")
+    r = t.run(env=webenv(t, **ANENV))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ends = r.all("tool.end")
+    us = [e.get("usage", {}) for e in ends]
+    # Each reply read 100 and wrote 20: 100*3 + 20*15 = 600 microusd
+    t.check([(u.get("in"), u.get("out"), u.get("microusd")) for u in us] ==
+            [(100, 20, 10600), (200, 40, 21200), (100, 20, 600)], f"usage {us}")
+
+
 @scenario(conf=AN, bound=8)
 def an_max_tokens(t):
     """The output limit cuts a call's input short: the call fails, saying
@@ -6382,8 +8913,11 @@ def an_max_tokens(t):
     anok(t, r)
     end = r.all("tool.end")
     t.check(len(end) == 1 and end[0]["status"] == "error" and
-            "length limit" in end[0]["text"], f"tool.end {end}")
+            end[0]["text"].startswith("Your response hit the length limit")
+            and "JSON" not in end[0]["text"], f"tool.end {end}")
     t.check(r.all("assistant")[0]["finish"] == "length", "finish length")
+    t.check(t.requests()[0]["body"]["max_tokens"] == 16000,
+            "max_tokens is the model's listed limit")
     t.check(t.file("big.txt") is None, "nothing written")
     res = anblocks(t.requests()[1]["body"]["messages"][2], "tool_result")
     t.check(len(res) == 1 and res[0].get("is_error") is True, f"result {res}")
@@ -6712,6 +9246,7 @@ def eval_formats(t):
     t.check(rc == 0, f"exit {rc}: {err[-2000:]}")
     system = fake_provider.system_of(t.requests(good)[0]["body"])
     t.check("- prospero:" not in system, f"no built-in skill in an eval: {system!r}")
+    t.check("link them in Markdown" not in system, f"no file links in an eval: {system!r}")
     t.check(len(recs) == 48 and not any("error" in r for r in recs),
             f"{len(recs)} records: {[r for r in recs if 'error' in r][:2]}")
     t.check({(r["task"], r["rep"]) for r in recs} ==
@@ -7193,9 +9728,39 @@ def cgenv(t):
 
 
 def cgfiles(t):
-    d = os.path.join(t.state, "endpoints", "auth")
-    names = sorted(os.listdir(d)) if os.path.isdir(d) else []
-    return [os.path.join(d, n) for n in names]
+    d = t.host.join(t.state, "endpoints", "auth")
+    if isinstance(t.host, LocalHost):
+        names = sorted(os.listdir(d)) if os.path.isdir(d) else []
+    else:
+        q = shlex.quote(d)
+        names = sorted(t.host.sh(f"if [ -d {q} ]; then ls -A {q}; fi").split())
+    return [t.host.join(d, n) for n in names]
+
+
+def cgkept(t, path):
+    return json.loads(t.host.read(path))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kw):
+        return None
+
+
+def hostcallback(t, url):
+    """A browser's visit to url, which redirects to the harness's loopback
+    callback, from a remote host: the redirect read here, and the callback
+    asked for over there, where its address leads, by busybox's nc (its
+    wget hangs on XP)."""
+    try:
+        urllib.request.build_opener(NoRedirect).open(url, timeout=10).read()
+        t.check(False, f"no redirect from {url}")
+        return
+    except urllib.error.HTTPError as e:
+        loc = e.headers.get("Location", "")
+    u = urllib.parse.urlsplit(loc)
+    get = shlex.quote(f"GET {u.path}?{u.query} HTTP/1.0")
+    t.host.sh(f"printf '%s\\r\\nHost: %s\\r\\n\\r\\n' {get} {shlex.quote(u.netloc)} | "
+              f"timeout 20 nc {shlex.quote(u.hostname)} {u.port} >/dev/null", check=False)
 
 
 def cgsignin(t):
@@ -7211,8 +9776,11 @@ def cgsignin(t):
         for line in p.stdout:
             out.append(line)
             m = re.search(r"(https?://\S+/oauth/authorize\?\S+)", line)
-            if m:
+            if m and isinstance(t.host, LocalHost):
                 urllib.request.urlopen(m.group(1), timeout=10).read()
+                break
+            elif m:
+                hostcallback(t, m.group(1))
                 break
         rest, err = p.communicate()
     finally:
@@ -7232,11 +9800,10 @@ def cgcalls(t):
                 if "_call" in e and e.get("model") == t.model]
 
 
-def cgedit(path, **kv):
-    keep = json.loads(open(path).read())
+def cgedit(t, path, **kv):
+    keep = cgkept(t, path)
     keep.update(kv)
-    with open(path, "w") as f:
-        f.write(json.dumps(keep))
+    t.host.write(path, json.dumps(keep))
     return keep
 
 
@@ -7248,10 +9815,10 @@ def cg_signin(t):
     Codex headers, and the backend's listing read; signed out, a turn
     ends before any request, saying how to sign in."""
     path = cgsignin(t)
-    if os.name != "nt":
+    if isinstance(t.host, LocalHost) and not t.host.windows:
         mode = os.stat(path).st_mode & 0o777
         t.check(mode == 0o600, f"privately: {oct(mode)}")
-    keep = json.loads(open(path).read())
+    keep = cgkept(t, path)
     t.check(keep.get("account_id") == "acct-fake" and keep.get("email") == "me@example.com" and
             keep.get("plan") == "plus" and keep.get("refresh_token", "").startswith("rt-") and
             keep.get("expires_at", 0) > time.time(), f"kept {keep}")
@@ -7299,12 +9866,12 @@ def cg_refresh(t):
     no cost, once; the refresh tokens rotate, and the file keeps the
     account a refresh did not name again."""
     path = cgsignin(t)
-    first = cgedit(path, expires_at=int(time.time()) - 10)
+    first = cgedit(t, path, expires_at=int(time.time()) - 10)
     r = t.run(env=cgenv(t))
     t.check(r.rc == 0 and r.text() == "Hello! This is a plain answer.",
             f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
     t.check(not r.all("retry"), f"no retries {r.all('retry')}")
-    second = json.loads(open(path).read())
+    second = cgkept(t, path)
     t.check(second["access_token"] != first["access_token"] and
             second["refresh_token"] != first["refresh_token"] and
             second.get("account_id") == "acct-fake" and second.get("email") == "me@example.com",
@@ -7323,7 +9890,7 @@ def cg_refresh(t):
             f"exit {r.rc}: {r.last('turn.end')} {r.stderr}")
     rt = r.all("retry")
     t.check(len(rt) == 1 and "refreshed" in rt[0].get("msg", ""), f"one retry {rt}")
-    third = json.loads(open(path).read())
+    third = cgkept(t, path)
     t.check(third["access_token"] != second["access_token"], "refreshed again")
     calls = cgcalls(t)
     t.check([c["auth"] is None for c in calls[-2:]] == [False, True], f"calls {calls[-2:]}")
@@ -7334,7 +9901,7 @@ def cg_refused(t):
     """A refresh the issuer refuses forgets the tokens, and the turn ends
     saying to sign in again, with no model call made."""
     path = cgsignin(t)
-    keep = cgedit(path, expires_at=int(time.time()) - 10)
+    keep = cgedit(t, path, expires_at=int(time.time()) - 10)
     fake_provider.cg_revoke(access=keep["access_token"], refresh=keep["refresh_token"])
     n = len(cgcalls(t))
     r = t.run(env=cgenv(t))
@@ -7411,10 +9978,10 @@ def cp_signin(t):
     the account's API; signed out, a turn ends before any request."""
     out, path = cpsignin(t)
     t.check("visit this in any browser" in out and "FAKE-" in out, f"told {out}")
-    if os.name != "nt":
+    if isinstance(t.host, LocalHost) and not t.host.windows:
         mode = os.stat(path).st_mode & 0o777
         t.check(mode == 0o600, f"privately: {oct(mode)}")
-    keep = json.loads(open(path).read())
+    keep = cgkept(t, path)
     t.check(keep.get("login") == "me" and keep.get("plan") == "individual" and
             keep.get("client_id") == fake_provider.CP_CLIENT and
             keep.get("api") == "https://api.example.invalid" and
@@ -7457,6 +10024,30 @@ def cp_signin(t):
     t.check(end.get("why") == "error" and "not signed in to GitHub Copilot" in end.get("err", "") and
             "prospero endpoint auth fake" in end.get("err", ""), f"ended {end}")
     t.check(len(cplog(t, "_call", t.model)) == 1, "no request made")
+
+
+@scenario(conf=CP, bound=40)
+def cp_wire_reload(t):
+    """A model Copilot lists as Responses stays at /responses after the
+    configuration is reloaded: what discovery learned is kept."""
+    cpsignin(t)
+    model = t.model + "+rs"
+    fake_provider.STATE.register(model)
+    h = t.headless(env=cpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="first")
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn ends")
+        r = h.call("config.set", kind="skills", key="hidden", value="x")
+        t.check(r.get("ok") == 1, f"config.set {r}")
+        h.send("prompt", sid=sid, text="second")
+        t.check(ended(h, sid, 2)["why"] == "done", "the second turn ends")
+        calls = [c["_call"] for c in cplog(t, "_call", model)]
+        t.check(len(calls) == 2 and all(c == "/responses" for c in calls),
+                f"each at /responses: {calls}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(conf=CP, bound=40)
@@ -7507,7 +10098,7 @@ def cp_clientid(t):
     kept apart: without it, the endpoint is not signed in. [endpoint]
     integration_id goes with each request, the listing's too."""
     out, path = cpsignin(t)
-    keep = json.loads(open(path).read())
+    keep = cgkept(t, path)
     dev = [e for e in cplog(t, "_device")
            if e.get("device_code") == keep.get("access_token", "")[4:]]
     t.check(dev and dev[-1].get("client_id") == fake_provider.CP_OTHER, f"asked as {dev[-1:]}")
@@ -7555,6 +10146,287 @@ def ended(h, sid, turn):
 def sidms(sid):
     """When a session was made, as its id says: epoch ms, to the second."""
     return calendar.timegm(time.strptime(sid[:15], "%Y%m%d-%H%M%S")) * 1000
+
+
+LONG_PROMPT = "please find out why the parser crashes on an empty file and fix it"
+
+
+def titled(h, sid, by="model", timeout=20):
+    return h.wait(lambda e: e.get("ev") == "title" and e.get("sid") == sid and
+                  e.get("by") == by, timeout)
+
+
+@scenario(bound=20)
+def title_fork(t):
+    """After the first turn, the session's own model titles it on the
+    conversation as it stands: the turn's own request, its reply, then
+    the ask, so that a prompt cache serves it. The title comes cleaned
+    of a label, markdown and a period, by "model", with its usage, and
+    the listing has it; the session is never busy for it, and no later
+    turn asks again."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        ev = titled(h, sid)
+        t.check(ev.get("text") == "Fix the parser's crash", f"the title {ev}")
+        t.check(ev.get("usage", {}).get("in", 0) > 0, f"its usage {ev}")
+        with h.cond:
+            evs = [e for e in h.events if e.get("sid") == sid]
+        at = next(i for i, e in enumerate(evs) if e.get("ev") == "turn.end")
+        after = [e.get("state") for e in evs[at:] if e.get("ev") == "live"]
+        t.check(all(st == "idle" for st in after), f"idle all along {after}")
+        reqs, asks = t.requests(), t.titles()
+        t.check(len(reqs) == 1 and len(asks) == 1, f"requests {len(reqs)}, {len(asks)}")
+        chat, ask = reqs[0]["body"], asks[0]["body"]
+        t.check(ask["messages"][:len(chat["messages"])] == chat["messages"],
+                "the turn's messages, as they went")
+        t.check(ask.get("tools") == chat.get("tools"), "the same tools")
+        t.check(ask["messages"][-2].get("role") == "assistant" and
+                ask["messages"][-1]["content"].startswith("Name this session"),
+                f"its reply, then the ask: {ask['messages'][-2:]}")
+        h.call("list")
+        listed = [s for s in h.all("sessions")[-1]["list"] if s["sid"] == sid]
+        t.check(listed and listed[0].get("title") == "Fix the parser's crash",
+                f"listed {listed}")
+
+        h.send("prompt", sid=sid, text=LONG_PROMPT + " again")
+        ended(h, sid, 2)
+        time.sleep(0.5)
+        t.check(len(t.titles()) == 1, "asked once")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # Opened again, its title stands: no turn asks for another
+    h = t.headless()
+    try:
+        h.call("open", sid=sid)
+        h.send("prompt", sid=sid, text=LONG_PROMPT + " once more")
+        ended(h, sid, 3)
+        time.sleep(0.5)
+        t.check(len(t.titles()) == 1, "never asked again")
+    finally:
+        h.close()
+
+
+@scenario(bound=20)
+def title_fork_effort(t):
+    """The fork carries the session's pick of effort, as the turn's
+    requests did: else its prompt differs from theirs (the built-in
+    model's template puts thinking in its system turn) and no cached
+    prefix serves it."""
+    h = t.headless()
+    try:
+        model = "fake:title_fork:" + t.nonce  # its script
+        sid = h.call("new", cwd=t.work, model=model, endpoint="fake")["sid"]
+        h.wait(lambda e: e.get("sid") == sid and e.get("ev") == "effort")
+        t.check(h.call("effort", sid=sid, effort="low").get("ok") == 1, "picked")
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        titled(h, sid)
+        chat = t.requests(model)[0]["body"]
+        ask  = t.requests(model + "#title")[0]["body"]
+        t.check(chat.get("reasoning_effort") == "low" and
+                ask.get("reasoning_effort") == "low",
+                f"the pick in both: {chat.get('reasoning_effort')}, "
+                f"{ask.get('reasoning_effort')}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=AN, bound=20)
+def an_title(t):
+    """The fork's title over the Messages API: the turn's system prompt,
+    tools and first message as they went, breakpoints included, so that
+    its cached prefix serves the title's request."""
+    h = t.headless(env=ANENV)
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        t.check(titled(h, sid).get("text") == "Fix the parser", "titled")
+        chat, ask = t.requests()[0]["body"], t.titles()[0]["body"]
+        t.check(ask["system"] == chat["system"] and ask["tools"] == chat["tools"],
+                "the same system prompt and tools, breakpoints included")
+        t.check(ask["messages"][0] == chat["messages"][0], "the first message as it went")
+        t.check([m["role"] for m in ask["messages"]] == ["user", "assistant", "user"],
+                f"its reply, then the ask {ask['messages']}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_extra": "[model {model}]\ntitler = fake:title_small:{nonce}\n"},
+          bound=20)
+def title_titler(t):
+    """[model] titler: a request of its own to that model, without tools,
+    from the first prompt and the reply."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        ev = titled(h, sid)
+        t.check(ev.get("text") == "Add a dark theme", f"the title {ev}")
+        model = "fake:title_small:" + t.nonce
+        asks = fake_provider.STATE.log(model + "#title")
+        t.check(len(asks) == 1 and not t.titles(), "asked of the titler alone")
+        body = asks[0]["body"]
+        t.check("tools" not in body, "no tools")
+        t.check("cache_prompt" not in body, "cache_prompt only for the built-in model")
+        user = body["messages"][-1]["content"]
+        t.check(body["messages"][0]["content"].startswith("You name coding sessions") and
+                LONG_PROMPT in user and "Done 0." in user, f"its request {body}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"_extra": "[model {model}]\ntitler = none\n"}, bound=20)
+def title_none(t):
+    """titler = none, and a first prompt short enough to be a title: the
+    prompt's title stays, and nothing is asked."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        sid2 = h.call("new", cwd=t.work, model="fake:title_fork:" + t.nonce,
+                      endpoint="fake")["sid"]
+        h.send("prompt", sid=sid2, text="fix the parser")
+        ended(h, sid2, 1)
+        time.sleep(0.5)
+        t.check(not t.titles() and
+                not fake_provider.STATE.log("fake:title_fork:" + t.nonce + "#title"),
+                "nothing asked")
+        t.check(not [e for e in h.all("title") if e.get("by") == "model"], "no title")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def title_slow(t):
+    """A prompt while the title's request runs: the turn goes at once, the
+    request given up, and the title asked for again after that turn."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        deadline = time.monotonic() + 10
+        while not t.titles() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(t.titles(), "asked")
+        start = time.monotonic()
+        h.send("prompt", sid=sid, text="and the empty line case")
+        t.check(ended(h, sid, 2)["why"] == "done", "the next turn")
+        t.check(time.monotonic() - start < 10, "without waiting for the title")
+        ev = titled(h, sid)
+        t.check(ev.get("text") == "Titled at last" and len(t.titles()) == 2,
+                f"asked again {ev}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={"max_concurrent": 1}, bound=40)
+def title_yield(t):
+    """Where requests go one at a time, another session's prompt while a
+    title's request runs goes at once, the title stopped and put back in
+    line, then asked again once the endpoint is quiet."""
+    h = t.headless()
+    try:
+        a = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=a, text=LONG_PROMPT)
+        ended(h, a, 1)
+        deadline = time.monotonic() + 10
+        while not t.titles() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(t.titles(), "asked")
+        start = time.monotonic()
+        b = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=b, text="go on")
+        t.check(ended(h, b, 1)["why"] == "done", "b's turn")
+        t.check(time.monotonic() - start < 10, "without waiting for a's title")
+        ev = titled(h, a)
+        t.check(ev.get("text") == "Titled at last" and len(t.titles()) == 2,
+                f"asked again {ev}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def title_rename(t):
+    """Renamed while its title is asked for: the user's title stays."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text=LONG_PROMPT)
+        ended(h, sid, 1)
+        t.check(h.call("rename", sid=sid, title="Mine").get("ok") == 1, "renamed")
+        time.sleep(3)
+        t.check(not [e for e in h.all("title", sid) if e.get("by") == "model"],
+                "no model's title")
+        h.call("list")
+        listed = [s for s in h.all("sessions")[-1]["list"] if s["sid"] == sid]
+        t.check(listed and listed[0].get("title") == "Mine", f"listed {listed}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario()
+def sessions_root(t):
+    """The listing's root, the project folder the Sessions pane's Folders
+    view groups by: the git root above a session's folder, or for a
+    linked worktree its main checkout; a submodule is a project of its
+    own, and a folder in no repository is its own. Given as its real
+    path, and sent only when that differs from the cwd."""
+    host = t.host
+    main = os.path.join(t.work, "main")
+    host.mkdir(os.path.join(main, ".git", "worktrees", "wt"))
+    host.mkdir(os.path.join(main, ".git", "modules", "sub"))
+    host.mkdir(os.path.join(main, "src", "deep"))
+    host.write(os.path.join(main, ".git", "worktrees", "wt", "commondir"), "../..\n")
+    wt = os.path.join(t.work, "linked")
+    host.mkdir(os.path.join(wt, "lib"))
+    host.write(os.path.join(wt, ".git"),
+               "gitdir: " + os.path.join(main, ".git", "worktrees", "wt") + "\n")
+    sub = os.path.join(main, "sub")
+    host.mkdir(sub)
+    host.write(os.path.join(sub, ".git"), "gitdir: ../.git/modules/sub\n")
+    plain = os.path.join(t.work, "plain")
+    host.mkdir(plain)
+    h = t.headless()
+    try:
+        want = {}
+        for cwd, root in ((main, main), (os.path.join(main, "src", "deep"), main),
+                          (os.path.join(wt, "lib"), main), (sub, sub), (plain, plain)):
+            sid = h.call("new", cwd=cwd, model=t.model, endpoint="fake")["sid"]
+            want[sid] = (cwd, os.path.realpath(root) if isinstance(host, LocalHost) else root)
+        # The folder each groups under, its root or else its cwd, one
+        # spelling for one project: on Windows a cwd given with mixed
+        # separators is still the folder its subfolders' sessions name.
+        # Over ssh its real path is the engine's alone (on XP, with long
+        # names for the TMP's short ones), so its end within the run's.
+        for sid, (cwd, root) in want.items():
+            en = listentry(h, sid)
+            got = en and (en.get("root") or en.get("cwd"))
+            if isinstance(host, LocalHost):
+                t.check(got == root, f"{cwd}: folder {got}, want {root}")
+            else:
+                end = root[len(t.base):].lower()
+                t.check(got and got.replace("\\", "/").lower().endswith(end),
+                        f"{cwd}: folder {got}, want {root}")
+            t.check(not en or en.get("root") != en.get("cwd"), f"{cwd}: root sent as its cwd")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=20)
@@ -7605,7 +10477,8 @@ def session_ops(t):
     """rename, archive and group: a title from the user, also while a turn
     runs, and sidecars the list shows, written by whoever holds the
     session, refused while another process does, and on a closed session
-    for the moment, which stays closed."""
+    for the moment, which stays closed. new {group}: a session that
+    begins in a group, listed there from the first."""
     a = t.headless()
     b = None
     try:
@@ -7658,6 +10531,18 @@ def session_ops(t):
         t.check(r.get("ok") == 1, f"unarchived {r}")
         r = b.call("group", sid=sid, name=None)
         t.check(r.get("ok") == 1, f"ungrouped {r}")
+        r = b.call("new", cwd=t.work, model=t.model, endpoint="fake", group="  Fresh ")
+        t.check(r.get("ok") == 1, f"new in a group {r}")
+        if r.get("ok") == 1:
+            en = listentry(b, r["sid"])
+            t.check(en.get("group") == "Fresh" and sidecar(t, r["sid"], "group") == "Fresh",
+                    f"begun in its group {en}")
+        r = b.call("new", cwd=t.work, model=t.model, endpoint="fake", group=None)
+        t.check(r.get("ok") == 1 and "group" not in listentry(b, r["sid"]),
+                f"new in no group {r}")
+        for name in ("a\nb", "x" * 121, 5):
+            r = b.call("new", cwd=t.work, model=t.model, endpoint="fake", group=name)
+            t.check(r.get("ok") == 0 and r.get("err"), f"new in group {name!r}: {r}")
         en = listentry(b, sid)
         t.check(en["state"] == "closed" and en["locked"] == 0 and
                 en["title"] == "Closed rename" and "archived" not in en and
@@ -7765,6 +10650,42 @@ def gauge(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(conf={"_listing": {"meta": {"n_ctx": 1000000, "n_ctx_train": 1000000}},
+                "_extra": "[model {model}]\ncontext = 262144\n"
+                          "[model {model2}]\ncontext = 2000000\n"}, bound=20)
+def context_cap(t):
+    """A configured context caps the window a server reports (issue
+    #88): smaller, it wins, and so after the setting changes; larger,
+    the server's stands."""
+    h = t.headless()
+    try:
+        def window(sid, turn):
+            h.send("prompt", sid=sid, text="measure")
+            ended(h, sid, turn)
+            at = h.all("attempt", sid)[-1]
+            return at.get("ctx"), at.get("compact_at")
+
+        a = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        b = h.call("new", cwd=t.work, model=t.model2, endpoint="fake")["sid"]
+        got = window(a, 1)
+        t.check(got == (262144, 222823), f"capped at 256k: {got}")
+        got = window(b, 1)
+        t.check(got == (1000000, 850000), f"the server's under a larger one: {got}")
+
+        r = h.call("config.set", kind="model", name=t.model, key="context",
+                   value="131072")
+        t.check(r.get("ok") == 1, f"config.set {r}")
+        got = window(a, 2)
+        t.check(got == (131072, 111412), f"capped anew: {got}")
+        r = h.call("config.set", kind="model", name=t.model, key="context", value="")
+        t.check(r.get("ok") == 1, f"config.set {r}")
+        got = window(a, 3)
+        t.check(got == (1000000, 850000), f"the server's once unset: {got}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 @scenario(conf={"_extra": "[model {model2}]\nedit_format = patch\n"}, bound=20)
 def model_switch(t):
     """model: another model from the next request on, while idle, kept
@@ -7861,6 +10782,35 @@ def an_model_switch(t):
 BIG = {"_listing": {"meta": {"n_ctx": 262144, "n_ctx_train": 262144}}}
 
 
+@scenario(conf=BIG, bound=40, alone=True)
+def todo_compact(t):
+    """The end-of-turn todo nudge is one line while the agent has the list
+    in its history, and lists the open items once a compaction took
+    every message that gave it the list (#47); then one line again."""
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 1)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        ended(h, sid, 2)
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    nudges = [e for e in logged(t, sid) if e.get("ev") == "nudge"]
+    texts = [e["text"] for e in nudges]
+    t.check([e["kind"] for e in nudges] == ["todo"] * 6, f"nudges {texts}")
+    line = "1 item not done (1 of 2 done); in progress: sum them."
+    t.check(all(line in x and "[" not in x for x in texts[:3]), f"before {texts[:3]}")
+    t.check("not done:\n[>] sum them\n" in texts[3] and "read the files" not in texts[3],
+            f"after the compaction {texts[3]!r}")
+    t.check(all(line in x for x in texts[4:]), f"then {texts[4:]}")
+
+
 @scenario(conf=BIG, bound=25, alone=True)
 def compact_manual(t):
     """compact: refused with too little to summarize, logging nothing;
@@ -7889,6 +10839,8 @@ def compact_manual(t):
         t.check(len(cps) == 1 and cps[0]["kind"] == "summary" and cps[0]["why"] == "manual"
                 and cps[0].get("focus") == "the numbers in f3.txt" and
                 cps[0]["after"] < cps[0]["before"], f"compacted {cps}")
+        t.check(cps[0].get("rebuilt") == 1 and cps[0].get("changed") == [],
+                f"its card: the prompt rebuilt, nothing new {cps}")
         sreq = t.compactions()
         t.check(len(sreq) == 1, f"one summary {len(sreq)}")
         user = sreq[0]["body"]["messages"][1]["content"]
@@ -7900,6 +10852,150 @@ def compact_manual(t):
         reqs = t.requests()
         t.check(len(reqs) == chats + 1 and checkpointed(chat(reqs[-1])),
                 "the next request has the checkpoint")
+        # And the agent is told of the summary, once, after the prompt,
+        # as other notices are: the newest message (#57)
+        msgs = chat(reqs[-1])
+        told = [i for i, m in enumerate(msgs) if m.get("role") == "user" and
+                str(m.get("content")).startswith("Your conversation was just summarized.")]
+        t.check(told == [len(msgs) - 1] and msgs[-2].get("content") == "again",
+                f"told of the summary once, last: {told}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=25)
+def compact_manual_park(t):
+    """compact by hand, then idle: the session parks, though the notices
+    of its summary wait for the next prompt (#124: it never parked), its
+    instructions' too, changed before it; and that prompt, reviving it,
+    carries each once, the summary's last."""
+    bigfiles(t, 8, 256)
+    t.put("AGENTS.md", "Rule one.\n")
+    h = t.headless(env=PARK)
+    summ  = "Your conversation was just summarized."
+    instr = "Instruction files changed since you read them."
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        end = ended(h, sid, 1)
+        t.check(end["why"] == "done", f"the reads {end}")
+        t.put("AGENTS.md", "Rule two, longer.\n")
+        t.host.touch(t.host.join(t.work, "AGENTS.md"), time.time() + 10)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        t.check(ended(h, sid, 2)["why"] == "done", "compacted")
+
+        def entry():
+            h.call("list")
+            return [e for e in h.all("sessions")[-1]["list"] if e["sid"] == sid][0]
+        deadline = time.monotonic() + 5
+        while not entry().get("parked") and time.monotonic() < deadline:
+            time.sleep(0.2)
+        t.check(entry().get("parked") == 1, f"parked: {entry()}")
+
+        h.send("prompt", sid=sid, text="again")
+        t.check(ended(h, sid, 3)["why"] == "done", "revived")
+        req = t.requests()[-1]
+        users = [str(m.get("content")) for m in chat(req) if m.get("role") == "user"]
+        said  = [p for u in users for p in (instr, summ) if u.startswith(p)]
+        t.check(said == [instr, summ],
+                f"told of the instructions, then the summary, once each: {said}")
+        t.check("Rule two" in json.dumps(req["body"]), "the new instructions")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=25, alone=True)
+def compact_manual_cut(t):
+    """compact, then a prompt, which carries the notice of the summary;
+    rewound and sent again, it carries it again, as the notices waiting
+    before it come back (#85); an instruction file changed in the turn
+    rewound, which its own check told, is told once, by the check made
+    again; and an undo of the rewind takes the notice back, since the
+    turn it restores has it."""
+    bigfiles(t, 8, 256)
+    t.put("AGENTS.md", "Rule one.\n")
+    h = t.headless()
+
+    def told(req, start):
+        return [m for m in chat(req) if m.get("role") == "user" and
+                str(m.get("content")).startswith(start)]
+    summ  = "Your conversation was just summarized."
+    instr = "Instruction files changed since you read them."
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the reads")
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        t.check(ended(h, sid, 2)["why"] == "done", "compacted")
+        t.put("AGENTS.md", "Rule two, longer.\n")
+        t.host.touch(t.host.join(t.work, "AGENTS.md"), time.time() + 10)
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 3)
+        req = t.requests()[-1]
+        t.check(len(told(req, summ)) == 1 and len(told(req, instr)) == 1,
+                "told of the summary and the instructions")
+
+        r = h.call("cut", sid=sid, turn=3)
+        t.check(r.get("ok") == 1 and r.get("next") == "again", f"cut {r}")
+        h.send("prompt", sid=sid, text="again")
+        ended(h, sid, 4)
+        after = t.requests()[-1]
+        t.check(chat(after)[:2] == chat(req)[:2] and
+                after["body"].get("tools") == req["body"].get("tools"),
+                "the same system prompt, checkpoint and tools")
+        t.check(len(told(after, summ)) == 1, f"told of the summary again: "
+                f"{[str(m.get('content'))[:40] for m in chat(after)[-4:]]}")
+        t.check(len(told(after, instr)) == 1, "told of the instructions once")
+        t.check(chat(after)[-1]["content"].startswith(summ) or
+                chat(after)[-1]["content"].startswith(instr),
+                "after the prompt, as before")
+
+        # Rewound again, then undone: the turn back has the notice, so
+        # the next prompt is not told it a second time
+        r = h.call("cut", sid=sid, turn=4)
+        t.check(r.get("ok") == 1, f"cut again {r}")
+        r = h.call("uncut", sid=sid)
+        t.check(r.get("ok") == 1, f"uncut {r}")
+        h.send("prompt", sid=sid, text="once more")
+        ended(h, sid, 5)
+        last = t.requests()[-1]
+        t.check(len(told(last, summ)) == 1 and chat(last)[-1]["content"] == "once more",
+                f"told once, in the turn restored: {len(told(last, summ))}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=40, alone=True)
+def compact_chat(t):
+    """compact twice over chat alone, no files to list: the second
+    summarizer is given the first summary to update, as it was written,
+    though requests between the two reset the arena it was read into."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        turns = 0
+        for round in range(2):
+            for i in range(3):
+                h.send("prompt", sid=sid, text=f"say more {round} {i}")
+                turns += 1
+                end = ended(h, sid, turns)
+                t.check(end["why"] == "done", f"turn {turns}: {end}")
+            r = h.call("compact", sid=sid)
+            t.check(r.get("ok") == 1, f"compact {round}: {r}")
+            turns += 1
+            t.check(ended(h, sid, turns)["why"] == "done", f"compacted {round}")
+        sreq = t.compactions()
+        t.check(len(sreq) == 2, f"two summaries {len(sreq)}")
+        first = h.all("compact", sid)[0]["summary"]
+        t.check("SUMMARY-0" in first and "## Files" not in first, f"first {first[:200]}")
+        user = sreq[1]["body"]["messages"][1]["content"]
+        t.check(f"<previous-summary>\n{first}\n</previous-summary>" in user,
+                f"the previous summary as written: {user[:400]!r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -7908,8 +11004,8 @@ def compact_manual(t):
 @scenario(conf=SMALL, bound=40, alone=True)
 def compact_heed_now(t):
     """A summary at the threshold, mid-turn and in Build mode: the step
-    right after it already has the notices of what it may have left out,
-    rather than learning them a step late."""
+    right after it already has what changed since the session began, in
+    its rebuilt system prompt, rather than learning it a step late."""
     t.host.mkdir(t.host.join(t.work, ".git"))
     t.put("AGENTS.md", "Rule one.\n")
     bigfiles(t, 8, 150)
@@ -7931,19 +11027,22 @@ def compact_heed_now(t):
               (not checkpointed(reqs[k-1]) or reqs[k][1] != reqs[k-1][1])]
     t.check(len(starts) >= 2, f"summarized in both turns: {starts}")
     first = reqs[starts[-1]]
+    system = first[0]["content"]
+    t.check("Rule two, longer." in system and "Rule one." not in system,
+            "in the system prompt at once")
     told = [str(m.get("content")) for m in first[2:] if m.get("role") == "user" and
             str(m.get("content")).startswith("Your conversation was summarized")]
-    t.check(told and "Rule two, longer." in told[0],
-            f"told at once: {[str(m.get('content'))[:60] for m in first[2:]]}")
+    t.check(not told, f"no notice for it: {told}")
 
 
 @scenario(conf=BIG, bound=60, alone=True)
 def compact_heed(t):
-    """A summary may leave out the notices since the system prompt, so
-    the agent is told again what differs from it: a changed instruction
-    file, one loaded for a subdirectory, and its memory, saved by itself.
-    Against the prompt, so a session opened again and summarized again
-    is told again; the prompt stays as it was."""
+    """A summary begins the conversation again, and the system prompt
+    with it (#57): rebuilt as a new session's, with the changed
+    instruction file and the memory saved since. What a new prompt
+    leaves out, an instruction file loaded for a subdirectory, the agent
+    is told again. Opened again, the session sends the rebuilt prompt,
+    and summarized again, the same prompt byte for byte."""
     t.host.mkdir(t.host.join(t.work, ".git"))
     t.put("AGENTS.md", "Rule one.\n")
     t.host.mkdir(t.host.join(t.work, "sub"))
@@ -7975,19 +11074,20 @@ def compact_heed(t):
     t.check(rc == 0, f"headless exit {rc}")
     reqs = [chat(x) for x in t.requests()]
     system = reqs[0][0]["content"]
-    t.check(all(m[0]["content"] == system for m in reqs), "the system prompt stays")
+    before = [m for m in reqs if not checkpointed(m)]
+    t.check(all(m[0]["content"] == system for m in before), "the system prompt stays until then")
     t.check("Rule one." in system and "Sub rule." not in system and
             system.endswith("MEMORY.md:\n\n(empty: no memories yet)"), "the prompt as it began")
     last = reqs[-1]
     t.check(checkpointed(last), "summarized")
+    rebuilt = last[0]["content"]
+    t.check("Rule two, longer." in rebuilt and "Rule one." not in rebuilt and
+            "Sub rule." not in rebuilt and rebuilt.endswith(line), "the prompt rebuilt")
     notes = told(last)
-    t.check(len(notes) == 2, f"two notices: {notes}")
+    t.check(len(notes) == 1, f"one notice: {notes}")
     ins = [x for x in notes if "instructions you were given" in x]
-    t.check(ins and "AGENTS.md (new version)\n\nRule two, longer." in ins[0] and
-            "sub/AGENTS.md (for the files under sub)\n\nSub rule." in ins[0].replace("\\", "/")
-            and "Rule one." not in ins[0], f"the instructions: {ins}")
-    mem = [x for x in notes if "MEMORY.md now reads" in x]
-    t.check(mem and mem[0].endswith("MEMORY.md now reads:\n\n" + line), f"the memory: {mem}")
+    t.check(ins and "sub/AGENTS.md (for the files under sub)\n\nSub rule." in ins[0].replace("\\", "/")
+            and "Rule two" not in ins[0], f"the instructions: {ins}")
 
     # Opened again: told nothing more until summarized again, then the same
     h = t.headless()
@@ -7996,7 +11096,8 @@ def compact_heed(t):
         h.send("prompt", sid=sid, text="read them")
         ended(h, sid, 5)
         n = len(t.requests())
-        t.check(len(told(chat(t.requests()[-1]))) == 2, "nothing new before")
+        t.check(len(told(chat(t.requests()[-1]))) == 1, "nothing new before")
+        t.check(chat(t.requests()[-1])[0]["content"] == rebuilt, "the rebuilt prompt, replayed")
         t.check(h.call("compact", sid=sid).get("ok") == 1, "compact again")
         ended(h, sid, 6)
         h.send("prompt", sid=sid, text="later")
@@ -8005,10 +11106,136 @@ def compact_heed(t):
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
     again = told(chat(t.requests()[-1]))
-    t.check(len(t.requests()) > n and len(again) == 2 and
-            sorted(x.split(".")[0] for x in again) == sorted(x.split(".")[0] for x in notes),
-            f"told again: {again}")
-    t.check([x for x in again if "MEMORY.md now reads" in x][0].endswith(line), "the same memory")
+    t.check(len(t.requests()) > n and again == notes, f"told again: {again}")
+    t.check(chat(t.requests()[-1])[0]["content"] == rebuilt, "the same prompt, byte for byte")
+    # Its cards: what each rebuilt prompt had new
+    cards = [(x.get("rebuilt"), x.get("changed")) for x in logged(t, sid)
+             if x.get("ev") == "compact" and x.get("kind") == "summary"]
+    t.check(cards == [(1, ["instructions", "memory"]), (1, [])], f"the cards: {cards}")
+
+
+@scenario(conf=BIG, bound=40, alone=True)
+def compact_shell(t):
+    """The prefix rebuilt by a summary (#57) describes the shell the
+    user switched to, not the configured default, and the agent hears
+    of the switch no more after it, also once the session is opened
+    again."""
+    if t.host.windows:
+        raise Skip("a POSIX shell script")
+    other = t.host.join(t.base, "other-sh")
+    t.host.write(other, '#!/bin/sh\nexec /bin/sh "$@"\n')
+    os.chmod(other, 0o755)
+    t.host.write(t.config, t.host.read(t.config) + f"[shell other]\nprogram = {other}\n")
+    bigfiles(t, 8, 256)
+
+    def shelldesc(req):
+        return (tooldef(req, "shell") or {}).get("description", "")
+
+    def toldafter(sid):
+        evs = logged(t, sid)
+        at = max(i for i, x in enumerate(evs) if x.get("ev") == "compact")
+        return [x for x in evs[at:] if x.get("ev") == "notice" and x.get("kind") == "shell"]
+
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 1)
+        t.check(other not in shelldesc(t.requests()[0]["body"]), "the default shell first")
+        r = h.call("shell", sid=sid, shell="other")
+        t.check(r.get("ok") == 1, f"switched {r}")
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
+        ended(h, sid, 2)
+        h.send("prompt", sid=sid, text="after")
+        ended(h, sid, 3)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    last = t.requests()[-1]["body"]
+    t.check(checkpointed(chat(t.requests()[-1])), "summarized")
+    t.check(other in shelldesc(last), f"the switched shell: {shelldesc(last)[:120]}")
+    t.check(not toldafter(sid), f"not told again: {toldafter(sid)}")
+
+    h = t.headless()
+    try:
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        h.send("prompt", sid=sid, text="later")
+        ended(h, sid, 4)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    again = t.requests()[-1]["body"]
+    t.check(again["tools"] == last["tools"], "the same tools, replayed")
+    t.check(not toldafter(sid), f"not told after opening: {toldafter(sid)}")
+
+
+@scenario(conf=BIG, bound=25, alone=True)
+def builtin_compact(t):
+    """bash (builtin): after a compaction, which may have summarized away
+    the cd, the agent is told where the next command starts."""
+    builtinconf(t)
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        bish(t, h, sid, "cd sub")
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 2)
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
+        ended(h, sid, 3)
+        h.send("prompt", sid=sid, text="after")
+        ended(h, sid, 4)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    msgs = chat(t.requests()[-1])
+    t.check(checkpointed(msgs), "summarized")
+    told = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
+            str(m.get("content")).startswith("In bash (builtin), the next command starts in ")]
+    t.check(len(told) == 1 and "/sub, where the last one that ended on its own left off." in
+            told[0].replace("\\", "/"), f"told where: {told}")
+
+
+@scenario(conf=BIG, bound=25, alone=True)
+def builtin_compact_park(t):
+    """builtin_compact's, parked between the compaction and the next
+    prompt (#124): its revival tells where the next command starts, as
+    the summary's notices wait, then the summary."""
+    builtinconf(t)
+    t.host.mkdir(t.host.join(t.work, "sub"))
+    bigfiles(t, 8, 256)
+    h = t.headless(env=PARK)
+    try:
+        builtinon(h)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        bish(t, h, sid, "cd sub")
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 2)
+        t.check(h.call("compact", sid=sid).get("ok") == 1, "compact")
+        ended(h, sid, 3)
+
+        def parked():
+            h.call("list")
+            return [e for e in h.all("sessions")[-1]["list"] if e["sid"] == sid][0].get("parked")
+        deadline = time.monotonic() + 5
+        while not parked() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        t.check(parked() == 1, "parked")
+        h.send("prompt", sid=sid, text="after")
+        ended(h, sid, 4)
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+    msgs = chat(t.requests()[-1])
+    told = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
+            str(m.get("content")).startswith("In bash (builtin), the next command starts in ")]
+    t.check(len(told) == 1 and "/sub, where the last one that ended on its own left off." in
+            told[0].replace("\\", "/"), f"told where: {told}")
+    summ = [str(m.get("content")) for m in msgs if m.get("role") == "user" and
+            str(m.get("content")).startswith("Your conversation was just summarized.")]
+    t.check(len(summ) == 1, f"told of the summary once: {len(summ)}")
 
 
 @scenario(conf=BIG, bound=25, alone=True)
@@ -8175,6 +11402,312 @@ def always(t):
         if a:
             a.close()
         rc = b.close() if b else 0
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+# The Permissions pane (grants, grant): grants and denies given ahead
+# of the agent's calls, and its notices of them
+
+def grantnotices(h, sid):
+    return [e for e in h.all("notice", sid) if e.get("kind") == "grants"]
+
+
+def permsgo(h, sid, *calls):
+    h.send("prompt", sid=sid, text=json.dumps(calls))
+
+
+@scenario(bound=40)
+def perms_pane(t):
+    """A write grant given in the pane lets a write outside go unasked,
+    and one notice tells the agent; downgraded to read, a write asks;
+    taken back, a read asks. Changes made together tell the agent once,
+    and a change undone tells it nothing. Opened again in another
+    process, the agent is not told again. Paths that may not be granted
+    are refused."""
+    ext = t.host.join(t.base, "pext")
+    t.host.mkdir(ext)
+    t.host.write(t.host.join(ext, "a.txt"), "a\n")
+    a = t.headless()
+    b = None
+    try:
+        sid = a.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        r = a.call("grant", sid=sid, path=ext, access="write")
+        t.check(r.get("ok") == 1, f"granted: {r}")
+        g = a.all("grant", sid)[-1]
+        t.check(g.get("path") == ext and g.get("access") == "write" and
+                g.get("pane") == 1 and g.get("by") == "user", f"the record: {g}")
+        lst = a.call("grants", sid=sid)
+        t.check(any(x.get("path") == ext and x.get("access") == "write" and x.get("pane")
+                    for x in lst.get("grants", [])), f"listed: {lst}")
+        t.check(any(x.get("why") == "cwd" for x in lst.get("roots", [])), f"roots: {lst}")
+
+        permsgo(a, sid, ["write", {"path": "../pext/b.txt", "content": "b\n"}])
+        ended(a, sid, 1)
+        t.check(not a.all("ask", sid), f"no ask: {a.all('ask', sid)}")
+        t.check(t.host.read(t.host.join(ext, "b.txt")) == "b\n", "written")
+        ns = grantnotices(a, sid)
+        t.check(len(ns) == 1 and ext in ns[0]["text"] and "read and write" in ns[0]["text"]
+                and ns[0].get("grants"), f"told once: {ns}")
+
+        a.call("grant", sid=sid, path=ext, access="read")
+        permsgo(a, sid, ["write", {"path": "../pext/c.txt", "content": "c\n"}])
+        ask = nextask(a, sid)
+        t.check(ask.get("tool") == "write", f"a write asks: {ask}")
+        a.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(a, sid, 2)
+        ns = grantnotices(a, sid)
+        t.check(len(ns) == 2 and "only read" in ns[-1]["text"], f"downgraded: {ns}")
+
+        a.call("grant", sid=sid, path=ext, access="none")
+        t.check(any(e.get("path") == ext for e in a.all("revoke", sid)), "a revoke record")
+        permsgo(a, sid, ["read", {"path": "../pext/a.txt"}])
+        ask = nextask(a, sid, ask["seq"])
+        t.check(ask.get("tool") == "read", f"a read asks: {ask}")
+        a.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(a, sid, 3)
+        ns = grantnotices(a, sid)
+        t.check(len(ns) == 3 and "taken back" in ns[-1]["text"], f"revoked: {ns}")
+
+        # Undone before the next request: nothing to tell
+        a.call("grant", sid=sid, path=ext, access="write")
+        a.call("grant", sid=sid, path=ext, access="none")
+        permsgo(a, sid, ["read", {"path": "../pext/a.txt"}])
+        ask = nextask(a, sid, ask["seq"])
+        a.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(a, sid, 4)
+        t.check(len(grantnotices(a, sid)) == 3, "an undone change is not told")
+
+        # Two changes, one notice
+        a.call("grant", sid=sid, path=ext, access="read")
+        a.call("grant", sid=sid, path=ext, access="write")
+        asks = len(a.all("ask", sid))
+        permsgo(a, sid, ["read", {"path": "../pext/a.txt"}])
+        ended(a, sid, 5)
+        ns = grantnotices(a, sid)
+        t.check(len(ns) == 4 and "read and write" in ns[-1]["text"], f"one notice: {ns}")
+        t.check(len(a.all("ask", sid)) == asks, "no ask")
+
+        # The other kinds: given, listed, taken back; and what is refused
+        for kw in ({"desktop": "input"}, {"web": "search"},
+                   {"web": "fetch", "host": "Example.COM"}, {"image": "alpine:3"}):
+            r = a.call("grant", sid=sid, on=1, **kw)
+            t.check(r.get("ok") == 1, f"granted {kw}: {r}")
+        gs = a.call("grants", sid=sid).get("grants", [])
+        t.check({"desktop": "input", "pane": 1} in gs and {"web": "search", "pane": 1} in gs
+                and {"web": "fetch", "host": "example.com", "pane": 1} in gs and
+                {"image": "alpine:3", "pane": 1} in gs, f"listed: {gs}")
+        for kw in ({"desktop": "input"}, {"web": "search"},
+                   {"web": "fetch", "host": "example.com"}, {"image": "alpine:3"}):
+            a.call("grant", sid=sid, on=0, **kw)
+        gs = a.call("grants", sid=sid).get("grants", [])
+        t.check(len(gs) == 1 and gs[0].get("path") == ext, f"taken back: {gs}")
+        t.check(len(a.all("revoke", sid)) == 8, f"revokes: {a.all('revoke', sid)}")
+        for kw in ({"desktop": "run"}, {"web": "fetch", "host": "127.0.0.1"},
+                   {"web": "fetch", "host": "printer.local"}, {"mcp": "nosuch"},
+                   {"web": "crawl"}, {}):
+            r = a.call("grant", sid=sid, on=1, **kw)
+            t.check(r.get("ok") == 0, f"refused {kw}: {r}")
+
+        for bad in ("relative/dir", "~nobody/x", ""):
+            r = a.call("grant", sid=sid, path=bad, access="read")
+            t.check(r.get("ok") == 0, f"refused {bad!r}: {r}")
+        r = a.call("grant", sid=sid, path=t.work, access="deny")
+        t.check(r.get("ok") == 0 and "workspace" in r.get("err", ""),
+                f"the working directory is not denied: {r}")
+        r = a.call("grant", sid=sid, path=ext, access="all")
+        t.check(r.get("ok") == 0, f"an unknown access: {r}")
+        t.check(a.close() == 0, "the first exits")
+        a = None
+
+        b = t.headless()
+        t.check(b.call("open", sid=sid, attended=1).get("ok") == 1, "opened")
+        last = max(e["seq"] for e in grantnotices(b, sid))
+        asks = len(b.all("ask", sid))
+        permsgo(b, sid, ["write", {"path": "../pext/d.txt", "content": "d\n"}])
+        ended(b, sid, 6)
+        new = [e for e in grantnotices(b, sid) if e["seq"] > last]
+        t.check(not new, f"not told again: {new}")
+        t.check(len(b.all("ask", sid)) == asks, "the grant holds")
+        t.check(t.host.read(t.host.join(ext, "d.txt")) == "d\n", "written")
+    finally:
+        if a:
+            a.close()
+        rc = b.close() if b else 0
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def perms_deny(t):
+    """A folder denied in the pane: a read there asks, inside the working
+    directory, with no always; searches over it leave it out and say so;
+    Bypass refuses it; a grant inside the deny opens that folder again;
+    and with the deny gone the folder is the workspace's again."""
+    sec = t.host.join(t.work, "secret")
+    t.host.mkdir(sec)
+    t.host.mkdir(t.host.join(sec, "open"))
+    t.put("top.txt", "hello top\n")
+    t.put("secret/s.txt", "hello secret\n")
+    t.put("secret/open/o.txt", "hello open\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        r = h.call("grant", sid=sid, path=sec, access="deny")
+        t.check(r.get("ok") == 1, f"denied: {r}")
+        d = h.all("deny", sid)
+        t.check(len(d) == 1 and d[0].get("path") == sec and d[0].get("by") == "user",
+                f"the record: {d}")
+        t.check(h.call("grants", sid=sid).get("denies") == [sec], "listed")
+
+        permsgo(h, sid, ["read", {"path": "secret/s.txt"}])
+        ask = nextask(h, sid)
+        t.check(ask.get("tool") == "read" and "always" not in ask and
+                "Permissions pane" in ask.get("detail", ""), f"asked, no always: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 1)
+        ns = grantnotices(h, sid)
+        t.check(len(ns) == 1 and "is denied" in ns[0]["text"], f"told: {ns}")
+
+        asks = len(h.all("ask", sid))
+        permsgo(h, sid, ["grep", {"pattern": "hello", "path": "."}],
+                ["glob", {"pattern": "**/*.txt"}])
+        ended(h, sid, 2)
+        te = h.all("tool.end", sid)[-2:]
+        t.check(len(h.all("ask", sid)) == asks, "searches do not ask")
+        t.check(all("top.txt" in e["text"] and "s.txt" not in e["text"] and
+                    "left out" in e["text"] for e in te), f"left out: {te}")
+
+        h.call("grant", sid=sid, path=t.host.join(sec, "open"), access="read")
+        permsgo(h, sid, ["read", {"path": "secret/open/o.txt"}])
+        ended(h, sid, 3)
+        t.check(len(h.all("ask", sid)) == asks and
+                "hello open" in h.all("tool.end", sid)[-1]["text"], "reopened inside")
+
+        t.check(h.call("mode", sid=sid, mode="bypass").get("ok") == 1, "bypass")
+        permsgo(h, sid, ["read", {"path": "secret/s.txt"}])
+        ended(h, sid, 4)
+        end = h.all("tool.end", sid)[-1]
+        t.check(len(h.all("ask", sid)) == asks and "hello secret" not in end["text"] and
+                "Permissions pane" in end["text"], f"Bypass refuses: {end}")
+        h.call("mode", sid=sid, mode="build")
+
+        h.call("grant", sid=sid, path=sec, access="none")
+        permsgo(h, sid, ["read", {"path": "secret/s.txt"}])
+        ended(h, sid, 5)
+        t.check(len(h.all("ask", sid)) == asks and
+                "hello secret" in h.all("tool.end", sid)[-1]["text"], "free again")
+        t.check("no longer denied" in grantnotices(h, sid)[-1]["text"], "told")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def perms_tree(t):
+    """A pane grant holds for a subagent started after it, logged there
+    by "parent" and told to it at its first request; one taken back is
+    taken back in the subagent too, by "parent"."""
+    ext = t.host.join(t.base, "pext")
+    t.host.mkdir(ext)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.call("grant", sid=sid, path=ext, access="write")
+        h.send("prompt", sid=sid, text="go")
+        ended(h, sid, 1)
+        t.check(not h.all("ask"), f"no ask: {h.all('ask')}")
+        t.check(t.host.read(t.host.join(ext, "child.txt")) == "c\n", "the subagent wrote")
+        kids = {e["sid"] for e in h.all("grant") if e["sid"] != sid}
+        t.check(len(kids) == 1, f"one subagent: {kids}")
+        kid = kids.pop()
+        g = h.all("grant", kid)
+        t.check(g and g[0].get("by") == "parent" and g[0].get("pane") == 1, f"copied: {g}")
+        t.check(grantnotices(h, kid), "the subagent is told")
+        h.call("grant", sid=sid, path=ext, access="none")
+        rv = h.all("revoke", kid)
+        t.check(rv and rv[0].get("by") == "parent", f"taken back there too: {rv}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def perms_config(t):
+    """A write grant on a folder holding the configuration file leaves
+    the file asked about; one on the file itself lets the agent edit it
+    unasked, and the file is still read again."""
+    conf = t.config
+    cut = max(conf.rfind("/"), conf.rfind("\\"))
+    folder = conf[:cut]
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.call("grant", sid=sid, path=folder, access="write")
+        lst = h.call("grants", sid=sid)
+        t.check(any(x.get("path") == folder and x.get("holds_config")
+                    for x in lst.get("grants", [])), f"holds it: {lst}")
+        permsgo(h, sid, ["edit", {"path": conf, "old_string": "[guard]",
+                                  "new_string": "[ui]\ntheme = dark\n\n[guard]"}])
+        ask = nextask(h, sid)
+        t.check(ask.get("tool") == "edit" and "always" not in ask, f"asked: {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+
+        h.call("grant", sid=sid, path=conf, access="write")
+        lst = h.call("grants", sid=sid)
+        t.check(any(x.get("path") == conf and x.get("config")
+                    for x in lst.get("grants", [])), f"the file: {lst}")
+        asks = len(h.all("ask", sid))
+        permsgo(h, sid, ["edit", {"path": conf, "old_string": "theme = dark",
+                                  "new_string": "theme = light"}])
+        ended(h, sid, 2)
+        end = h.all("tool.end", sid)[-1]
+        t.check(len(h.all("ask", sid)) == asks and end["status"] == "ok" and
+                "Prospero read its configuration again" in end["text"], f"unasked: {end}")
+        t.check("theme = light" in (t.host.read(conf) or ""), "written")
+        t.check("configuration" in grantnotices(h, sid)[-1]["text"], "told what it is")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=BIG, bound=40, alone=True)
+def perms_heard(t):
+    """After a summary, the agent is told its pane grants again, as what
+    still holds rather than as a change (#79); a change after it is told
+    as one."""
+    ext = t.host.join(t.base, "pext")
+    t.host.mkdir(ext)
+    ext2 = t.host.join(t.base, "pext2")
+    t.host.mkdir(ext2)
+    bigfiles(t, 8, 256)
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.call("grant", sid=sid, path=ext, access="read")
+        h.send("prompt", sid=sid, text="read them")
+        ended(h, sid, 1)
+        t.check(len(grantnotices(h, sid)) == 1, "told")
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact: {r}")
+        ended(h, sid, 2)
+        h.send("prompt", sid=sid, text="after")
+        ended(h, sid, 3)
+        ns = grantnotices(h, sid)
+        t.check(len(ns) == 2 and ext in ns[-1]["text"], f"told again: {ns}")
+        again = ns[-1]["text"]
+        t.check("unchanged by the summary" in again and "changed your" not in again
+                and "You may read" in again and " now " not in again,
+                f"as what holds: {again!r}")
+        h.call("grant", sid=sid, path=ext2, access="read")
+        h.send("prompt", sid=sid, text="later")
+        ended(h, sid, 4)
+        ns = grantnotices(h, sid)
+        last = ns[-1]["text"] if ns else ""
+        t.check(len(ns) == 3 and "changed your permissions" in last
+                and "You may now read" in last and ext2 in last and ext not in
+                last.replace(ext2, ""), f"a change after it: {ns}")
+    finally:
+        rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
 
 
@@ -9118,14 +12651,17 @@ def dir_listing(t):
         target = t.host.join(t.base, "elsewhere")
         t.host.mkdir(target)
         win = lambda p: p.replace("/", "\\")
+        # XP has no mklink (Vista on), so no junctions there
+        xp = isinstance(t.host, XpHost)
         for name, to in [("linked", target), ("lost", t.host.join(t.base, "missing"))]:
             link, to = win(t.host.join(base, name)), win(to)
             if isinstance(t.host, LocalHost):
                 subprocess.run(["cmd", "/c", "mklink", "/J", link, to], check=True,
                                stdout=subprocess.DEVNULL)
-            else:
+            elif not xp:
                 t.host.sh(f'cmd /c mklink /J "{link}" "{to}"')
-        want.update(linked=1)
+        if not xp:
+            want.update(linked=1)
     big = t.host.join(t.base, "big")
     t.host.bulk(big, {f"f{i:04}": "" for i in range(2001)})
     t.host.mkdir(t.host.join(big, "sub"))
@@ -9173,6 +12709,333 @@ def dir_listing(t):
         r = h.call("dir", path=big, dirs=1)
         t.check(r.get("ok") == 1 and entries(r) == {"sub": 1} and r.get("more") == 0,
                 f"its one directory: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def fsread(h, path, **kw):
+    """fs.read's reply, with its data decoded as bytes (b)."""
+    r = h.call("fs.read", path=path, **kw)
+    if r.get("ok") == 1:
+        r["b"] = base64.b64decode(r.get("data", ""))
+    return r
+
+
+def winjunction(link, target):
+    """Make link, a new folder, a junction to target, an NT path such as
+    \\??\\C:\\x or \\??\\UNC\\h\\s, which mklink /J refuses but
+    FSCTL_SET_REPARSE_POINT takes from anyone (Windows)."""
+    import ctypes
+    import struct
+    from ctypes import wintypes
+    os.mkdir(link)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.HANDLE]
+    k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+                                    wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                    ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    h = k32.CreateFileW(link, 0x40000000, 0, None, 3,  # GENERIC_WRITE, OPEN_EXISTING
+                        0x02000000 | 0x00200000, None)  # backup, the reparse point
+    if h is None or h == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    name = target.encode("utf-16-le")
+    data = struct.pack("<HHHH", 0, len(name), len(name) + 2, 0) + name + b"\0\0\0\0"
+    buf = struct.pack("<IHH", 0xA0000003, len(data), 0) + data  # a mount point
+    got = wintypes.DWORD()
+    ok = k32.DeviceIoControl(h, 0x000900A4, buf, len(buf), None, 0,  # FSCTL_SET_REPARSE_POINT
+                             ctypes.byref(got), None)
+    err = ctypes.get_last_error()
+    k32.CloseHandle(h)
+    if not ok:
+        raise ctypes.WinError(err)
+
+
+def winfarlinks(t, base):
+    """Links under base reaching off this computer's disks, which fs.read
+    and fs.stat refuse without opening what they name (Windows): junctions
+    to a share, a pipe and a device, and, where this user may make one
+    (Developer Mode), a symlink to a share, as (path, name) pairs; and a
+    junction to base itself, which must still work, as its path."""
+    far = []
+    for name, target in [("jshare", "\\??\\UNC\\nohost.invalid\\share"),
+                         ("jpipe", "\\??\\pipe\\prospero-none"),
+                         ("jdev", "\\??\\COM1")]:
+        winjunction(os.path.join(base, name), target)
+        far.append((os.path.join(base, name, "x.txt"), name))
+    try:
+        os.symlink("\\\\nohost.invalid\\share\\x.txt", os.path.join(base, "sshare.txt"))
+        far.append((os.path.join(base, "sshare.txt"), "symlink"))
+    except OSError:
+        t.note("no symlink to a share: this user may not make symlinks")
+    local = os.path.join(base, "jlocal")
+    winjunction(local, "\\??\\" + os.path.abspath(base))
+    return far, local
+
+
+@scenario(bound=60)
+def fs_stall(t):
+    """fs.read, fs.stat and dir run on workers (fswork.cpp), so a stalled
+    path stops nothing else: a slow read answers after a quick one sent
+    later; a dead path answers "not responding" once its worker is stuck,
+    and then is refused at once, while other paths still work; with every
+    worker stuck, new jobs answer busy; quit still exits promptly. The
+    stalls are a test hook (PROSPERO_TEST_FSSTALL), and a worker is stuck
+    after 2 s here (PROSPERO_TEST_FSSTUCK_MS). The stall keys hold letters
+    past f, so that no hex nonce in the base folder's name matches."""
+    base = t.host.join(t.base, "fsstall")
+    t.host.mkdir(t.host.join(base, "zdeaddir"))
+    hello = t.host.join(base, "hello.txt")
+    slow = t.host.join(base, "slowfile.txt")
+    t.host.write(hello, "hello\n")
+    t.host.write(slow, "slow\n")
+    for i in range(1, 9):
+        t.host.write(t.host.join(base, f"zdead{i}.txt"), "dead\n")
+    stuck = "the file system is not responding"
+    busy = "the file system is busy: try again"
+    h = t.headless(env={"PROSPERO_TEST_FSSTALL": "slowfile=1500;zdead=600000",
+                        "PROSPERO_TEST_FSSTUCK_MS": "2000"})
+    try:
+        h.call("hello", proto=0, client="scenarios")
+
+        # Sent together, the quick one answers first
+        a = h.send("fs.read", path=slow)
+        b = h.send("fs.read", path=hello)
+        for i in (a, b):
+            h.wait(lambda e: e.get("ev") == "reply" and e.get("id") == i, 10)
+        got = [e for e in h.events if e.get("ev") == "reply" and e.get("id") in (a, b)]
+        t.check([e["id"] for e in got] == [b, a], f"order: {[e['id'] for e in got]}")
+        t.check(all(e.get("ok") == 1 for e in got), f"slow and quick: {got}")
+
+        # A dead path: not responding once stuck, then at once
+        dead1 = t.host.join(base, "zdead1.txt")
+        t0 = time.monotonic()
+        r = h.call("fs.read", path=dead1, timeout=10)
+        took = time.monotonic() - t0
+        t.check(r.get("ok") == 0 and r.get("err") == stuck and took < 5,
+                f"dead1 in {took:.1f} s: {r}")
+        t0 = time.monotonic()
+        r = h.call("fs.read", path=dead1, timeout=10)
+        took = time.monotonic() - t0
+        t.check(r.get("ok") == 0 and r.get("err") == stuck and took < 1,
+                f"dead1 again in {took:.1f} s: {r}")
+        r = h.call("fs.stat", paths=[dead1, hello], timeout=10)
+        t.check(r.get("ok") == 1 and [s.get("type") for s in r.get("stats", [])] ==
+                ["bad", "file"], f"stat dead1 and hello: {r}")
+
+        # A dead folder: not responding, then refused; its parent lists
+        deaddir = t.host.join(base, "zdeaddir")
+        r = h.call("dir", path=deaddir, timeout=10)
+        t.check(r.get("ok") == 0 and r.get("err") == stuck, f"dir deaddir: {r}")
+        t0 = time.monotonic()
+        r = h.call("dir", path=deaddir, timeout=10)
+        took = time.monotonic() - t0
+        t.check(r.get("ok") == 0 and r.get("err") == stuck and took < 1,
+                f"dir deaddir again in {took:.1f} s: {r}")
+        r = h.call("dir", path=base, timeout=10)
+        names = sorted(e.get("name") for e in r.get("entries", []))
+        t.check(r.get("ok") == 1 and "hello.txt" in names and "zdeaddir" in names,
+                f"dir of the folder: {r}")
+
+        # Every worker stuck: new jobs answer busy
+        ids = [h.send("fs.read", path=t.host.join(base, f"zdead{i}.txt"))
+               for i in range(2, 8)]
+        for i in ids:
+            r = h.wait(lambda e: e.get("ev") == "reply" and e.get("id") == i, 10)
+            t.check(r.get("ok") == 0 and r.get("err") == stuck, f"dead2..7: {r}")
+        t0 = time.monotonic()
+        c = h.send("fs.read", path=t.host.join(base, "zdead8.txt"))
+        d = h.send("fs.read", path=hello)
+        for i in (c, d):
+            r = h.wait(lambda e: e.get("ev") == "reply" and e.get("id") == i, 10)
+            t.check(r.get("ok") == 0 and r.get("err") == busy, f"with all stuck: {r}")
+        took = time.monotonic() - t0
+        t.check(took < 5, f"busy in {took:.1f} s")
+
+        t0 = time.monotonic()
+        h.send("quit")
+        h.exit(timeout=10)
+        took = time.monotonic() - t0
+        t.check(took < 5, f"quit in {took:.1f} s")
+    finally:
+        h.close()
+
+
+@scenario(bound=30)
+def fs_read(t):
+    """fs.read {path, off?, max?}: any file on the engine's machine, with no
+    session, in parts, always in base64, exactly: off where the next part
+    begins, more, size, mtime, and real, links followed; ~ in the home
+    directory; a relative path, ~user, a folder, a missing file, a FIFO,
+    /dev/null, and on Windows a device's name, a stream (ADS) and a
+    network path refused; a size change between parts shows in size."""
+    env = skillhome(t)
+    home = env["HOME"]
+    base = t.host.join(t.base, "fsread")
+    t.host.mkdir(t.host.join(base, "folder"))
+    # CRLF across a part's end, bytes that are not UTF-8, a NUL
+    blob = b"line one\r\nline two\r\n\xff\xfe\x00caf\xc3\xa9\r\n" * 5
+    path = t.host.join(base, "blob.txt")
+    t.host.write(path, blob)
+    t.host.touch(path, 1700000000)
+    t.host.write(t.host.join(home, "notes.txt"), "in the home\n")
+    h = t.headless(env=env)
+    try:
+        h.call("hello", proto=0, client="scenarios")
+        t.check("fs" in h.all("hello")[0].get("caps", []), "the fs cap")
+
+        r = fsread(h, path)
+        t.check(r.get("ok") == 1 and r.get("b") == blob and r.get("path") == path and
+                r.get("size") == len(blob) and r.get("off") == len(blob) and
+                r.get("more") == 0 and r.get("mtime") == 1700000000 * 1000 and
+                "text" not in r, f"whole: { {k: v for k, v in r.items() if k != 'data'} }")
+        real = r.get("real", "")
+        if isinstance(t.host, LocalHost) and not t.host.windows:
+            t.check(real == os.path.realpath(path), f"real: {real!r}")
+        else:
+            t.check(real.replace("\\", "/").lower().endswith("fsread/blob.txt"),
+                    f"real: {real!r}")
+
+        # In parts of 7 bytes, exactly, each where the last left off
+        got, off, parts = b"", 0, 0
+        while True:
+            p = fsread(h, path, off=off, max=7)
+            n = min(7, len(blob) - off)
+            t.check(p.get("ok") == 1 and len(p.get("b", b"")) == n and
+                    p.get("off") == off + n and p.get("more") == int(off + n < len(blob)) and
+                    p.get("size") == len(blob), f"a part at {off}: {p}")
+            if p.get("ok") != 1:
+                break
+            got, off, parts = got + p["b"], p["off"], parts + 1
+            if not p.get("more"):
+                break
+        t.check(got == blob and parts == (len(blob) + 6) // 7, f"in {parts} parts")
+        p = fsread(h, path, off=len(blob) + 10)
+        t.check(p.get("ok") == 1 and p.get("b") == b"" and p.get("more") == 0,
+                f"past the end: {p}")
+
+        # ~, and its path as given
+        r = fsread(h, "~/notes.txt")
+        t.check(r.get("ok") == 1 and r.get("b") == b"in the home\n" and
+                r.get("path") == "~/notes.txt", f"~: {r}")
+
+        # A size change between parts: the next part's size says so
+        grow = t.host.join(base, "grow.txt")
+        t.host.write(grow, "0123456789")
+        p = fsread(h, grow, max=4)
+        t.check(p.get("ok") == 1 and p.get("size") == 10 and p.get("more") == 1, f"grow: {p}")
+        t.host.write(grow, "0123456789abcdef")
+        p = fsread(h, grow, off=4, max=4)
+        t.check(p.get("ok") == 1 and p.get("b") == b"4567" and p.get("size") == 16,
+                f"grown: {p}")
+
+        # Refused
+        refused = [(t.host.join(base, "nothere"), "no such file"),
+                   (t.host.join(base, "folder"), "that is a folder"),
+                   ("fsread/blob.txt", "the path must be absolute, or begin with ~"),
+                   ("~nobody/x", None),
+                   ("", "path is required")]
+        if not t.host.windows:
+            fifo = t.host.join(base, "fifo")
+            os.mkfifo(fifo)
+            os.symlink(path, t.host.join(base, "link.txt"))
+            os.symlink(t.host.join(base, "gone"), t.host.join(base, "dangling"))
+            refused += [(fifo, "not a regular file"), ("/dev/null", "not a regular file"),
+                        (t.host.join(base, "dangling"), "no such file")]
+            r = fsread(h, t.host.join(base, "link.txt"))
+            t.check(r.get("ok") == 1 and r.get("b") == blob and
+                    r.get("path") == t.host.join(base, "link.txt") and
+                    r.get("real") == os.path.realpath(path), f"a link: {r}")
+        else:
+            # Never opened: a device's name in any folder, with any
+            # extension, a stream, and the network (NTLM)
+            refused += [(t.host.join(base, "COM1"), "not a regular file"),
+                        (t.host.join(base, "nul.txt"), "not a regular file"),
+                        ("C:/x/CONIN$", "not a regular file"),
+                        (path + ":stream", "not a regular file"),
+                        (path + "::$DATA", "not a regular file"),
+                        ("//server/share/x.txt", "not a regular file"),
+                        ("\\\\?\\UNC\\server\\share\\x.txt", "not a regular file"),
+                        ("\\\\.\\COM1", "not a regular file")]
+            if isinstance(t.host, LocalHost):
+                far, local = winfarlinks(t, base)
+                refused += [(p, "not a regular file") for p, _ in far]
+                r = fsread(h, os.path.join(local, "blob.txt"))
+                t.check(r.get("ok") == 1 and r.get("b") == blob,
+                        f"through a junction here: {r}")
+        for bad, err in refused:
+            r = h.call("fs.read", path=bad)
+            ok = r.get("ok") == 0 and (r.get("err") == err if err else
+                                       "~user" in r.get("err", ""))
+            t.check(ok and "data" not in r, f"{bad!r}: {r}")
+        r = h.call("fs.read", path=path, off=-1)
+        t.check(r.get("ok") == 0 and r.get("err") == "off must not be negative",
+                f"off -1: {r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=30)
+def fs_stat(t):
+    """fs.stat {paths}: each path's type, in order, with no session: file
+    and dir with size and mtime, other (a FIFO, a device), missing, bad
+    (relative, ~user, a device's name or the network on Windows), ~ in
+    the home directory; 64 paths at most, 65 refused."""
+    env = skillhome(t)
+    home = env["HOME"]
+    base = t.host.join(t.base, "fsstat")
+    t.host.mkdir(t.host.join(base, "folder"))
+    f = t.host.join(base, "a.txt")
+    t.host.write(f, "12345")
+    t.host.touch(f, 1700000000)
+    t.host.write(t.host.join(home, "h.txt"), "h")
+    h = t.headless(env=env)
+    try:
+        h.call("hello", proto=0, client="scenarios")
+        paths = [f, t.host.join(base, "folder"), t.host.join(base, "nothere"),
+                 "fsstat/a.txt", "~/h.txt", "~nobody/x", ""]
+        want = [{"type": "file", "size": 5, "mtime": 1700000000 * 1000}, "dir", "missing",
+                "bad", {"type": "file", "size": 1}, "bad", "bad"]
+        if not t.host.windows:
+            fifo = t.host.join(base, "fifo")
+            os.mkfifo(fifo)
+            os.symlink(f, t.host.join(base, "link"))
+            paths += [fifo, "/dev/null", t.host.join(base, "link")]
+            want += ["other", "other", {"type": "file", "size": 5}]
+        else:
+            paths += [t.host.join(base, "COM1"), f + ":s", "//server/share/x"]
+            want += ["bad", "bad", "bad"]
+            if isinstance(t.host, LocalHost):
+                far, local = winfarlinks(t, base)
+                paths += [p for p, _ in far] + [os.path.join(local, "a.txt")]
+                want += ["bad"] * len(far) + [{"type": "file", "size": 5}]
+        r = h.call("fs.stat", paths=paths + [7])
+        want.append("bad")
+        stats = r.get("stats", [])
+        t.check(r.get("ok") == 1 and len(stats) == len(want), f"stats: {r}")
+        for p, s, w in zip(paths + [7], stats, want):
+            w = w if isinstance(w, dict) else {"type": w}
+            ok = all(s.get(k) == v for k, v in w.items())
+            if w["type"] in ("file", "dir"):
+                ok = ok and isinstance(s.get("size"), int) and s.get("mtime", 0) > 0
+            else:
+                ok = ok and "size" not in s and "mtime" not in s
+            t.check(ok, f"{p!r}: {s}, not {w}")
+
+        r = h.call("fs.stat", paths=[f] * 64)
+        t.check(r.get("ok") == 1 and len(r.get("stats", [])) == 64, "64 paths")
+        r = h.call("fs.stat", paths=[f] * 65)
+        t.check(r.get("ok") == 0 and r.get("err") == "at most 64 paths at a time",
+                f"65 paths: {r}")
+        r = h.call("fs.stat")
+        t.check(r.get("ok") == 0 and r.get("err") == "paths is required", f"none: {r}")
+        r = h.call("fs.stat", paths=[])
+        t.check(r.get("ok") == 1 and r.get("stats") == [], f"empty: {r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -10385,6 +14248,140 @@ def plan_revised(t):
 
 
 @scenario(bound=15)
+def plan_clear(t):
+    """A plan approved with a clean context (#109): the result logged, then
+    the whole history gives way to a checkpoint of the harness's (a
+    compact record of why "plan", no summarizer), with the user's words,
+    the plan and the files, from which the agent carries it out; and a
+    session opened again sends the same."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        h.send("prompt", sid=sid, text="Write inside, and do not commit.")
+        ask = planask(h, sid)
+        first = "# First plan\n\n- Write **inside.txt**, FIRST-ONLY.\n"
+        t.host.write(ask["path"], first)  # revised by hand: as approved
+        r = h.call("answer", sid=sid, req=ask["req"], decision="clear", note="")
+        t.check(r.get("ok") == 1, f"cleared: {r}")
+        end = ended(h, sid, 1)
+        t.check(end["why"] == "done", f"done: {end}")
+        t.check(t.file("inside.txt") == "done\n", "carried out")
+        t.check(modes(h, sid)[-1] == "default/approved", f"modes: {modes(h, sid)}")
+        ans = [e for e in h.all("answer", sid) if e.get("req") == ask["req"]]
+        t.check(len(ans) == 1 and ans[0]["decision"] == "allow" and ans[0].get("clear") == 1,
+                f"the answer: {ans}")
+        cps = h.all("compact", sid)
+        t.check(len(cps) == 1 and cps[0]["why"] == "plan" and cps[0]["kind"] == "summary" and
+                cps[0]["cutseq"] > ask["seq"] and "model" not in cps[0], f"the record: {cps}")
+        t.check(not t.compactions(), "no summarizer")
+        summary = cps[0]["summary"]
+        t.check("Write inside, and do not commit." in summary and "FIRST-ONLY" in summary and
+                ask["path"] in summary and "## Files (kept by the harness)" in summary and
+                "Plan mode is on" not in summary, f"the checkpoint: {summary}")
+
+        # The request after it: the checkpoint first, nothing of the planning
+        reqs = [q["body"]["messages"] for q in t.requests()]
+        after = [m for m in reqs if "conversation-checkpoint" in str(m)]
+        t.check(after, "a request with the checkpoint")
+        msgs = after[0]
+        t.check(msgs[1]["role"] == "user" and "conversation-checkpoint" in msgs[1]["content"] and
+                not [m for m in msgs if m["role"] in ("assistant", "tool")],
+                f"cleared: {msgs}")
+        t.check("cleared for the plan" in msgs[-1]["content"], f"told: {msgs[-1]}")
+        t.check(lastsaid(h, sid) == "Done.", f"said: {lastsaid(h, sid)}")
+
+        # Only a plan's approval clears: not the ask to plan first
+        h.send("prompt", sid=sid, text="Plan first.")
+        enter = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid and
+                       e.get("kind") == "plan.enter")
+        r = h.call("answer", sid=sid, req=enter["req"], decision="clear")
+        t.check(r.get("ok") == 0 and "only a plan's approval" in r.get("err", ""),
+                f"refused: {r}")
+        h.call("answer", sid=sid, req=enter["req"], decision="deny")
+        ended(h, sid, 2)
+        t.check(len(h.all("compact", sid)) == 1, "no second clear")
+
+        # A second plan cleared alike: its checkpoint has this plan, not
+        # the first, which was carried out; the user's words from before
+        # stay, from the first checkpoint (issue #109's follow-up)
+        h.call("mode", sid=sid, mode="plan")
+        t.host.write(ask["path"], "")
+        h.send("prompt", sid=sid, text="Write inside, the second time.")
+        again = planask(h, sid, ask["seq"])
+        h.call("answer", sid=sid, req=again["req"], decision="clear")
+        ended(h, sid, 3)
+        cps = h.all("compact", sid)
+        second = cps[-1]["summary"] if len(cps) == 2 else ""
+        t.check("# Plan\n\n- Write **inside.txt**." in second and "FIRST-ONLY" not in second and
+                "Write inside, the second time." in second and
+                "Write inside, and do not commit." in second and
+                second.count("## Approved plan") == 1 and
+                second.count("The user approved the plan below") == 1 and
+                second.count("## Files (kept by the harness)") == 1, f"the second: {second}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    # Opened again: the history as cleared, then the new turn
+    n = len(t.requests())
+    r = t.run("Write inside again.", resume=sid)
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    msgs = t.requests()[n]["body"]["messages"]
+    t.check(msgs[1]["role"] == "user" and "conversation-checkpoint" in msgs[1]["content"]
+            and "exit_plan_mode" not in str(msgs[2:4]), f"replayed: {msgs[:4]}")
+
+
+@scenario(bound=15)
+def plan_long(t):
+    """A plan past what is repeated to the agent (64 KiB) is put to the
+    user whole, and approved, the result names the file rather than
+    pasting it; one past what is put to the user (256 KiB) is refused,
+    the agent told to shorten it, and so is one grown past it by hand
+    before approval."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        mode = h.wait(lambda e: e.get("ev") == "mode" and e.get("sid") == sid)
+        plan = mode["path"]
+        line = "- Write **inside.txt**, carefully, in exactly this way.\n"
+        long = "# Long plan\n\n" + line*(100*1024//len(line))
+        t.host.write(plan, long)
+        h.send("prompt", sid=sid, text="Write inside.")
+        ask = planask(h, sid)
+        t.check(ask["detail"] == long.rstrip(), f"put whole: {len(ask['detail'])} bytes")
+        h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        ended(h, sid, 1)
+        res = [e["text"] for e in h.all("tool.end", sid) if "approved your plan" in e["text"]]
+        t.check(len(res) == 1 and f"is the one in {plan}" in res[0] and
+                "Long plan" not in res[0] and len(res[0]) < 1024, f"named: {res}")
+        t.check(t.file("inside.txt") == "done\n", "carried out")
+
+        # Too long to put to the user: refused, then a short plan
+        h.call("mode", sid=sid, mode="plan")
+        huge = "# Huge plan\n\n" + line*(300*1024//len(line))
+        t.host.write(plan, huge)
+        h.send("prompt", sid=sid, text="Write inside again.")
+        again = planask(h, sid, ask["seq"])
+        ends = [e["text"] for e in h.all("tool.end", sid) if "too long" in e["text"]]
+        t.check(len(ends) == 1 and "under 256 KiB" in ends[0] and plan in ends[0],
+                f"refused: {ends}")
+        t.check(again["detail"] == "# Plan\n\n- Write **inside.txt**.", f"short: {again}")
+
+        # Grown past it by hand while asked
+        t.host.write(plan, huge)
+        h.call("answer", sid=sid, req=again["req"], decision="allow")
+        ended(h, sid, 2)
+        res = [e["text"] for e in h.all("tool.end", sid) if "approved your plan" in e["text"]]
+        t.check(len(res) == 2 and "grew over 256 KiB" in res[1] and
+                "Huge plan" not in res[1], f"grown: {res[-1:]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=15)
 def plan_enter(t):
     """enter_plan_mode: unattended, denied by policy; attended, allowed,
     which the call's result tells, with no notice, then the plan approved."""
@@ -10485,6 +14482,129 @@ def plan_task(t):
                 f"told: {req['messages'][-1]}")
         t.check("except to approve a plan" not in req["messages"][0]["content"], "its prompt")
         t.check(lastsaid(h, sid).startswith("Parent heard: Child: Not done"), lastsaid(h, sid))
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=20)
+def plan_read(t):
+    """A subagent reads the plan file of the agent it works for without
+    an ask, in Build and in plan mode (#111), but nothing else in that
+    session's directory: asked about as before, so denied unattended."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        sdir = t.host.join(t.state, "sessions", sid)
+        plan = t.host.join(sdir, "plan.md")
+        log = t.host.join(sdir, "events.jsonl")
+        t.host.write(plan, "# Plan\n\n- PLAN-TEXT\n")
+        h.send("prompt", sid=sid, text=f"Read: {plan}|{log}")
+        ended(h, sid, 1)
+        h.call("mode", sid=sid, mode="plan")
+        h.send("prompt", sid=sid, text=f"Read: {plan}|{log}")
+        ended(h, sid, 2)
+        kids = [e["sid"] for e in h.all("session") if e.get("parent") == sid]
+        t.check(len(kids) == 2, f"two subagents: {kids}")
+        t.check(modes(h, kids[-1]) == ["plan/parent"], f"planning: {modes(h, kids[-1])}")
+        for kid in kids:
+            te = h.all("tool.end", kid)
+            t.check([e["status"] for e in te] == ["ok", "denied"] and
+                    "PLAN-TEXT" in te[0]["text"], f"read, then refused: {te}")
+            asks = h.all("ask", kid)
+            t.check(len(asks) == 1 and asks[0].get("path", "").endswith("events.jsonl"),
+                    f"asked only about the log: {asks}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=15)
+def plan_note(t):
+    """The GUI's Approve with message (#46): a steer sent while the plan
+    is asked about, then the plan approved: the steer does not answer
+    the ask, and the agent reads it once, right after the approval; with
+    a clean context ("clear"), after the checkpoint, not in it."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     plan=1)["sid"]
+        h.send("prompt", sid=sid, text="Write inside.")
+        ask = planask(h, sid)
+        h.call("steer", sid=sid, text="With: NOTE-ONE")
+        time.sleep(0.5)
+        t.check(not h.all("answer", sid), f"still asking: {h.all('answer', sid)}")
+        r = h.call("answer", sid=sid, req=ask["req"], decision="allow")
+        t.check(r.get("ok") == 1, f"approved: {r}")
+        ended(h, sid, 1)
+        ans = h.all("answer", sid)
+        t.check(len(ans) == 1 and ans[0]["decision"] == "allow" and ans[0]["by"] == "user",
+                f"the answer: {ans}")
+        t.check((t.file("inside.txt") or "").strip() == "With: NOTE-ONE", "the note read")
+        t.check(modes(h, sid)[-1] == "default/approved", f"modes: {modes(h, sid)}")
+        reqs = [q["body"]["messages"] for q in t.requests()]
+        read = [m for m in reqs if "NOTE-ONE" in str(m)]
+        t.check(read and str(read[0][-1].get("content")) == "With: NOTE-ONE" and
+                "approved your plan" in str(read[0][-2].get("content")) and
+                str(read[0]).count("NOTE-ONE") == 1, f"read after the approval: {read[:1]}")
+
+        # Approved with a clean context: the message after the checkpoint
+        h.call("mode", sid=sid, mode="plan")
+        t.host.write(ask["path"], "")
+        h.send("prompt", sid=sid, text="Write inside, the second time.")
+        again = planask(h, sid, ask["seq"])
+        h.call("steer", sid=sid, text="With: NOTE-TWO")
+        r = h.call("answer", sid=sid, req=again["req"], decision="clear")
+        t.check(r.get("ok") == 1, f"cleared: {r}")
+        ended(h, sid, 2)
+        t.check((t.file("inside.txt") or "").strip() == "With: NOTE-TWO", "the second note read")
+        cps = h.all("compact", sid)
+        t.check(len(cps) == 1 and cps[0]["why"] == "plan" and
+                "NOTE-TWO" not in cps[0]["summary"], f"the checkpoint: {cps}")
+        reqs = [q["body"]["messages"] for q in t.requests()]
+        read = [m for m in reqs if "NOTE-TWO" in str(m)]
+        t.check(read and "conversation-checkpoint" in str(read[0][1].get("content")) and
+                str(read[0][-1].get("content")) == "With: NOTE-TWO" and
+                not [m for m in read[0] if m["role"] in ("assistant", "tool")] and
+                str(read[0]).count("NOTE-TWO") == 1, f"read after the checkpoint: {read[:1]}")
+        t.check(lastsaid(h, sid) == "Done. With: NOTE-TWO", f"said: {lastsaid(h, sid)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+PLANPROMPT = """[plan]
+prompt = Inline plan rule. PLAN-INLINE
+prompt_file = plan/rules.md
+"""
+
+
+@scenario(conf={"_extra": PLANPROMPT}, bound=15)
+def plan_prompt(t):
+    """[plan] prompt, then prompt_file's contents (relative to the
+    configuration file), follow plan mode's rules in its notice to the
+    session's agent, never in the system prompt; a subagent planning
+    with it gets only its own short rules."""
+    t.host.mkdir(t.host.join(t.base, "plan"))
+    t.host.write(t.host.join(t.base, "plan", "rules.md"), "\nFrom the file. PLAN-FILE\n")
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", plan=1)["sid"]
+        h.send("prompt", sid=sid, text="go")
+        ended(h, sid, 1)
+        body = t.requests()[0]["body"]
+        told = [str(m.get("content")) for m in body["messages"]
+                if str(m.get("content", "")).startswith("Plan mode is on")]
+        t.check(told and "PLAN-INLINE" in told[0] and "PLAN-FILE" in told[0] and
+                told[0].index("PLAN-INLINE") < told[0].index("PLAN-FILE") and
+                "[plan]" in told[0], f"told: {told}")
+        system = fake_provider.system_of(body)
+        t.check("PLAN-INLINE" not in system and "PLAN-FILE" not in system, "not in the prompt")
+        req = t.requests(t.model2)[0]["body"]
+        kid = [str(m.get("content")) for m in req["messages"]
+               if str(m.get("content", "")).startswith("Plan mode is on")]
+        t.check(kid and "PLAN-INLINE" not in kid[0] and "PLAN-FILE" not in kid[0],
+                f"the subagent's: {kid}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -11064,6 +15184,47 @@ def question_steer_first(t):
 
 
 @scenario(bound=10)
+def question_steer_skip(t):
+    """A skip with a message waiting sets the questions aside for that
+    message (#127): the agent is not told to go with its recommendations,
+    nor not to ask again, and reads the message next. With a note too,
+    the note, and word of the message."""
+    h = t.headless()
+    try:
+        sid, ask = questioned(t, h)
+        h.call("steer", sid=sid, text="Stop.")
+        time.sleep(0.5)
+        r = h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        t.check(r.get("ok") == 1, f"skipped: {r}")
+        ended(h, sid, 1)
+        te = h.all("tool.end", sid)[-1]
+        t.check(te["status"] == "denied" and "sent a message" in te["text"] and
+                "go by it, not by your recommended options" in te["text"] and
+                "go with your recommended" not in te["text"] and
+                "Do not ask these again" not in te["text"], f"set aside: {te}")
+        msgs = t.requests()[-1]["body"]["messages"]
+        t.check(msgs[-2]["role"] == "tool" and "sent a message" in str(msgs[-2]["content"]) and
+                msgs[-1]["role"] == "user" and msgs[-1]["content"] == "Stop.",
+                f"the skip, then the message: {msgs[-2:]}")
+        t.check(lastsaid(h, sid) == "Stopped.", f"said {lastsaid(h, sid)}")
+
+        h.send("prompt", sid=sid, text="Ask me.")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid and
+                     e["seq"] > ask["seq"])
+        h.call("steer", sid=sid, text="Stop.")
+        time.sleep(0.5)
+        h.call("answer", sid=sid, req=ask["req"], decision="deny", note="Use MySQL.")
+        ended(h, sid, 2)
+        te = h.all("tool.end", sid)[-1]
+        t.check(te["status"] == "denied" and te["text"] == "The user skipped your "
+                "questions, and wrote instead: Use MySQL.\n\nA message from them "
+                "follows these results: read it too.", f"with a note: {te}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=10)
 def question_cancel(t):
     h = t.headless()
     try:
@@ -11274,8 +15435,8 @@ def question_switch(t):
 @scenario(bound=20)
 def question_offered(t):
     """Only sessions of the user's own, attended as they begin, with every
-    tool: never a role's, a tools list's, an unattended new's or a run's,
-    and never named in a tools list. Plan mode has it."""
+    tool, or a role or tools list that names it: never one that does
+    not, an unattended new's or a run's. Plan mode has it."""
     h = t.headless()
     try:
         def tools_of(prompt="Ask me.", **new):
@@ -11300,9 +15461,18 @@ def question_offered(t):
         t.check("ask_user" in names and "ask with ask_user before you write the plan" in
                 t.requests()[-1]["body"]["messages"][-2]["content"] + json.dumps(
                     t.requests()[-1]["body"]["messages"]), f"plan mode {names}")
-        r = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
-                   tools="read ask_user")
-        t.check(r.get("ok") == 0 and "ask_user" in r.get("err", ""), f"never named: {r}")
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1,
+                     tools="read ask_user")["sid"]
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="Ask me.")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == sid)
+        names = fake_provider.tool_names(t.requests()[n]["body"])
+        t.check(names == ["read", "ask_user"] and ask.get("tool") == "ask_user",
+                f"named {names} {ask}")
+        h.call("answer", sid=sid, req=ask["req"], decision="deny")
+        ended(h, sid, 1)
+        sid, names, _ = tools_of(tools="read ask_user")
+        t.check(names == ["read"], f"named, unattended {names}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -11493,6 +15663,20 @@ def mcp_policy(t):
     t.check(not mcpcalls(t), "nothing called")
 
 
+@scenario(conf=mcpconf(command=f"~/mcpbin/py '{FAKE_MCP}'"), bound=15)
+def mcp_home(t):
+    """A server's command in the home directory, ~/: it starts, and the
+    call is asked about as any."""
+    if t.host.windows:
+        raise Skip("a symbolic link to Python")
+    t.host.mkdir(t.host.join(t.home, "mcpbin"))
+    os.symlink(sys.executable, t.host.join(t.home, "mcpbin", "py"))
+    r = t.run(env=mcpenv(t))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    ask = r.last("ask")
+    t.check(ask.get("tool") == "mcp__fake__echo", f"its tool, asked {ask}")
+
+
 @scenario(conf=mcpconf(command="/nonexistent/mcp-server"), bound=15)
 def mcp_broken(t):
     """A server that cannot start: the session says so once and goes on
@@ -11643,6 +15827,32 @@ def mcp_cancel(t):
         can = [m for m in mcplog(t) if m.get("method") == "notifications/cancelled"]
         t.check(len(can) == 1 and can[0]["params"]["reason"] == "the user cancelled",
                 f"told {can}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=mcpconf(trust="yes", timeout=8), bound=30)
+def mcp_restart_queued(t):
+    """A server started again during a call fails that call, and the
+    call queued after it goes to the server as started again: not to the
+    old one, where it would be lost and time out."""
+    h = t.headless(env=mcpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        deadline = time.monotonic() + 10
+        while not mcpcalls(t) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        start = time.monotonic()
+        h.call("mcp.restart", name="fake")
+        ended(h, sid, 1)
+        took = time.monotonic() - start
+        st = [(e["status"], e["text"]) for e in h.all("tool.end", sid)]
+        t.check(len(st) == 2 and st[0][0] == "error" and "started again" in st[0][1],
+                f"the first {st}")
+        t.check(len(st) == 2 and st[1] == ("ok", "echo: after"), f"the second {st}")
+        t.check(took < 6, f"no wait for the timeout: {took:.1f} s")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -11994,12 +16204,649 @@ def mcp_untick(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+def newevent(h, sid, ev):
+    """The next event of a kind for a session, after those seen so far."""
+    seen = {id(e) for e in h.all(ev, sid)}
+    return lambda e: e.get("ev") == ev and e.get("sid") == sid and id(e) not in seen
+
+
+@scenario(conf=mcpconf(trust="yes", tools="none_such"), bound=40)
+def mcp_late(t):
+    """A server whose tools join after the session's first request: a
+    tools record, not a new prefix, so the system prompt and the tools
+    before them are as they were; the agent told of them, with the
+    server's instructions, in the conversation. A process that opens
+    the session again sends the same bytes."""
+    env = mcpenv(t)
+    h = b = None
+    try:
+        h = t.headless(env=env)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn ends")
+        first = t.requests()[0]["body"]
+        t.check(not [x for x in fake_provider.tool_names(first) if x.startswith("mcp__")],
+                f"no MCP tools at first: {fake_provider.tool_names(first)}")
+        prefixes = len([e for e in logged(t, sid) if e["ev"] == "prefix"])
+
+        r = h.call("config.set", kind="mcp", name="fake", key="tools", value="echo")
+        t.check(r.get("ok") == 1, f"set {r}")
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="again")
+        t.check(ended(h, sid, 2)["why"] == "done", "the second turn ends")
+        t.check([c["name"] for c in mcpcalls(t)] == ["echo"], f"calls {mcpcalls(t)}")
+        body = t.requests()[n]["body"]
+        names = fake_provider.tool_names(body)
+        t.check(names == fake_provider.tool_names(first) + ["mcp__fake__echo"],
+                f"echo after the others: {names}")
+        t.check(fake_provider.system_of(body) == fake_provider.system_of(first),
+                "the system prompt as it was")
+        told = json.dumps(body["messages"])
+        t.check(told.count("New tools from MCP servers are available now") == 1 and
+                "mcp__fake__echo" in told and "Use echo to repeat things." in told,
+                "told of the tools, with the server's instructions")
+        recs = logged(t, sid)
+        tools = [e for e in recs if e["ev"] == "tools"]
+        t.check(len(tools) == 1 and "mcp__fake__echo" in tools[0].get("tools", ""),
+                f"one tools record: {tools}")
+        t.check(len([e for e in recs if e["ev"] == "prefix"]) == prefixes,
+                "no new prefix")
+        t.check(h.close() == 0, "the first exits")
+        h = None
+
+        b = t.headless(env=env)
+        t.check(b.call("open", sid=sid, attended=1).get("ok") == 1, "open")
+        n = len(t.requests())
+        b.send("prompt", sid=sid, text="once more")
+        t.check(b.wait(newevent(b, sid, "turn.end"))["why"] == "done", "the third turn ends")
+        last = t.requests()[n]["body"]
+        t.check(json.dumps(last["tools"]) == json.dumps(t.requests()[n-1]["body"]["tools"]),
+                "the same tools, in the same bytes")
+        t.check(fake_provider.system_of(last) == fake_provider.system_of(first),
+                "the same system prompt")
+        t.check(json.dumps(last["messages"]).count("New tools from MCP servers") == 1,
+                "told once")
+        recs = logged(t, sid)
+        t.check(len([e for e in recs if e["ev"] == "tools"]) == 1 and
+                len([e for e in recs if e["ev"] == "prefix"]) == prefixes,
+                "no records of tools on reopening")
+    finally:
+        rc = h.close() if h else 0
+        rc2 = b.close() if b else 0
+    t.check(rc == 0 and rc2 == 0, f"headless exit {rc} {rc2}")
+
+
+@scenario(conf=mcpconf(trust="yes", tools="none_such"), bound=40)
+def mcp_late_rewind(t):
+    """A cut to before tools joined takes them back out: the next request
+    is as the one before they joined, and they join again, the agent
+    told once more, as if for the first time."""
+    h = t.headless(env=mcpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn ends")
+        first = t.requests()[0]["body"]
+        r = h.call("config.set", kind="mcp", name="fake", key="tools", value="echo")
+        t.check(r.get("ok") == 1, f"set {r}")
+        h.send("prompt", sid=sid, text="again")
+        t.check(ended(h, sid, 2)["why"] == "done", "the second turn ends")
+
+        r = h.call("cut", sid=sid, turn=2)
+        t.check(r.get("ok") == 1 and r.get("next") == "again", f"cut {str(r)[:300]}")
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="again")
+        t.check(h.wait(newevent(h, sid, "turn.end"))["why"] == "done", "the turn ends again")
+        body = t.requests()[n]["body"]
+        names = fake_provider.tool_names(body)
+        t.check(names == fake_provider.tool_names(first) + ["mcp__fake__echo"],
+                f"echo joined again: {names}")
+        told = json.dumps(body["messages"])
+        t.check(told.count("New tools from MCP servers are available now") == 1 and
+                "Use echo to repeat things." in told, "told again, once")
+        t.check([c["name"] for c in mcpcalls(t)] == ["echo", "echo"], f"calls {mcpcalls(t)}")
+        ends = h.all("tool.end", sid)
+        t.check([e["status"] for e in ends] == ["ok", "ok"], f"echoed {ends}")
+        recs = logged(t, sid)
+        t.check(len([e for e in recs if e["ev"] == "tools"]) == 2, "a second tools record")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def an_tick(t, h):
+    """A turn, a tool of the fake MCP server turned on, and a turn that
+    calls it: the session's id."""
+    sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+    h.send("prompt", sid=sid, text="go")
+    t.check(ended(h, sid, 1)["why"] == "done", "the first turn ends")
+    r = h.call("config.set", kind="mcp", name="fake", key="tools", value="echo")
+    t.check(r.get("ok") == 1, f"set {r}")
+    h.send("prompt", sid=sid, text="again")
+    end = ended(h, sid, 2)
+    t.check(end["why"] == "done", f"the second turn ends: {end}")
+    t.check([c["name"] for c in mcpcalls(t)] == ["echo"], f"calls {mcpcalls(t)}")
+    ends = h.all("tool.end", sid)
+    t.check([e["status"] for e in ends] == ["ok"] and ends[0]["text"] == "echo: late",
+            f"echoed {ends}")
+    return sid
+
+
+@scenario(conf={**AN, **mcpconf(trust="yes", tools="none_such"),
+                "_extra": "[model {model}]\ninline_tools = yes\n"}, bound=20)
+def an_mcp_tick(t):
+    """A tool that joins mid-session goes inline: the tools as the prefix
+    had them, the new one defined in a system message right after the
+    turn's prompt, with the beta's header on the requests that carry
+    one, and every request after the join reads the whole of the one
+    before from the cache, its reasoning still bound."""
+    h = t.headless(env={**ANENV, **mcpenv(t)})
+    try:
+        an_tick(t, h)
+        reqs = t.requests()
+        t.check(len(reqs) == 3, f"three requests: {len(reqs)}")
+        bodies = [q["body"] for q in reqs]
+        betas = [q["headers"].get("anthropic-beta") for q in reqs]
+        t.check(betas == [None, fake_provider.AN_INLINE, fake_provider.AN_INLINE],
+                f"the beta with the addition: {betas}")
+        tools = [json.dumps(b["tools"]) for b in bodies]
+        t.check(len(set(tools)) == 1 and "mcp__fake__echo" not in tools[0],
+                "the tools as they were")
+        t.check("mcp__fake__echo" in fake_provider.an_tool_names(bodies[1]),
+                "echo defined in the conversation")
+        roles = [m["role"] for m in bodies[2]["messages"]]
+        t.check(roles == ["user", "assistant", "user", "system", "assistant", "user"],
+                f"the addition before the response: {roles}")
+        thinks = [b for m in bodies[2]["messages"] if m["role"] == "assistant"
+                  for b in m["content"] if b["type"] == "thinking"]
+        t.check(len(thinks) == 2, f"the reasoning went back: {thinks}")
+        us = [e["usage"] for e in h.all("assistant")]
+        t.check(len(us) == 3, f"usage {us}")
+        for k in (1, 2):
+            whole = us[k-1]["cached"] + us[k-1].get("written", 0)
+            t.check(us[k]["cached"] == whole, f"request {k} read all of {k-1}: {us}")
+        t.check(not h.all("retry"), "no retries")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**AN, **mcpconf(trust="yes", tools="none_such"),
+                "_extra": "[model {model}]\ninline_tools = yes\n"}, bound=20)
+def an_noinline_tick(t):
+    """A model that refuses tools inline: one quick retry with the tool in
+    the tools instead, its reasoning left out, as it is bound to the
+    tools it had, and the same from then on."""
+    h = t.headless(env={**ANENV, **mcpenv(t)})
+    try:
+        an_tick(t, h)
+        reqs = t.requests()
+        t.check(len(reqs) == 4, f"four requests: {len(reqs)}")
+        bodies = [q["body"] for q in reqs]
+        betas = [q["headers"].get("anthropic-beta") for q in reqs]
+        t.check(betas == [None, fake_provider.AN_INLINE, None, None],
+                f"tried once: {betas}")
+        retries = h.all("retry")
+        t.check(len(retries) == 1 and "not supported on this model" in
+                json.dumps(retries[0]), f"one retry: {retries}")
+        for b in bodies[2:]:
+            t.check(not [m for m in b["messages"] if m["role"] == "system"],
+                    "no system messages after")
+            t.check("mcp__fake__echo" in [x["name"] for x in b["tools"]], "echo in the tools")
+        thinks = [b for m in bodies[2]["messages"] if m["role"] == "assistant"
+                  for b in m["content"] if b["type"] == "thinking"]
+        t.check(not thinks, f"the reasoning left out: {thinks}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+def lazymcp(**kw):
+    """The fake MCP server, lazy, its echo tool alone, trusted."""
+    return mcpconf(trust="yes", tools="echo", lazy="yes", description="Echoes things.", **kw)
+
+
+LAZYAN = {**AN, **lazymcp(), "_extra": "[model {model}]\ninline_tools = yes\n"}
+
+
+def anroles(body):
+    return [m["role"] for m in body["messages"]]
+
+
+def anfull(t, h, sid, ks):
+    """Each request numbered in ks read all of the one before from the
+    cache."""
+    us = [e["usage"] for e in h.all("assistant", sid)]
+    for k in ks:
+        whole = us[k-1]["cached"] + us[k-1].get("written", 0)
+        t.check(us[k]["cached"] == whole, f"request {k} read all of {k-1}: {us}")
+
+
+def anopenrun(t, h, sid, turn, text="go"):
+    """A turn that opens the fake server, echoes and is done."""
+    h.send("prompt", sid=sid, text=text)
+    end = ended(h, sid, turn)
+    t.check(end["why"] == "done", f"turn {turn}: {end}")
+
+
+@scenario(conf=LAZYAN, bound=20)
+def an_lazy(t):
+    """A lazy server never starts until the agent opens it, listed in the
+    system prompt with its description; opened, its tools join inline,
+    the tools and system prompt as they were, every request reading the
+    whole of the one before from the cache, and its result names them
+    with the server's instructions. The record of it says which it
+    opened."""
+    h = t.headless(env={**ANENV, **mcpenv(t)})
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="nothing")
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn")
+        t.check(not mcplog(t), "the server never started")
+        first = t.requests()[0]["body"]
+        names = fake_provider.an_tool_names(first)
+        t.check("open_mcp_server" in names and
+                not [x for x in names if x.startswith("mcp__")], f"tools {names}")
+        sysp = first["system"][0]["text"]
+        t.check("\n# MCP servers to open\n" in sysp and
+                sysp.endswith("The servers:\n- fake: Echoes things."), f"listed: {sysp[-300:]!r}")
+
+        anopenrun(t, h, sid, 2)
+        ends = h.all("tool.end", sid)
+        t.check([e["status"] for e in ends] == ["ok", "ok"], f"statuses {ends}")
+        t.check(ends[0]["text"].startswith("Opened the MCP server fake. Its tools are "
+                                           "yours now: mcp__fake__echo.") and
+                "Use echo to repeat things." in ends[0]["text"], f"opened {ends[0]}")
+        t.check(ends[1]["text"] == "echo: hi", f"echoed {ends[1]}")
+        inits = [m for m in mcplog(t) if m.get("method") == "initialize"]
+        t.check(len(inits) == 1, f"started once: {len(inits)}")
+        reqs = t.requests()
+        t.check(len(reqs) == 4, f"four requests: {len(reqs)}")
+        bodies = [q["body"] for q in reqs]
+        t.check(all(b["tools"] == first["tools"] and b["system"] == first["system"]
+                    for b in bodies), "the tools and the system prompt as they were")
+        betas = [q["headers"].get("anthropic-beta") for q in reqs]
+        t.check(betas == [None, None, fake_provider.AN_INLINE, fake_provider.AN_INLINE],
+                f"the beta with the addition: {betas}")
+        t.check(anroles(bodies[3]) == ["user", "assistant", "user", "assistant", "user",
+                                       "system", "assistant", "user"],
+                f"the addition after the open's result: {anroles(bodies[3])}")
+        anfull(t, h, sid, (2, 3))
+        recs = logged(t, sid)
+        tools = [e for e in recs if e["ev"] == "tools"]
+        t.check(len(tools) == 1 and tools[0].get("open") == "fake", f"the record {tools}")
+        pre = [e for e in recs if e["ev"] == "prefix"][-1]
+        t.check(pre.get("mcp_lazy") == "\n- fake: Echoes things.", f"its list {pre}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=LAZYAN, bound=20)
+def an_lazy_reload(t):
+    """A session that opened a server, opened again in another process:
+    the same bytes, read whole from the cache, and the server started
+    again for its tools, which work."""
+    env = {**ANENV, **mcpenv(t)}
+    h = b = None
+    try:
+        h = t.headless(env=env)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        anopenrun(t, h, sid, 1)
+        t.check(h.close() == 0, "the first exits")
+        h = None
+        b = t.headless(env=env)
+        t.check(b.call("open", sid=sid, attended=1).get("ok") == 1, "open")
+        b.send("prompt", sid=sid, text="more")
+        t.check(b.wait(newevent(b, sid, "turn.end"))["why"] == "done", "the second turn")
+        end = b.all("tool.end", sid)[-1]
+        t.check(end["status"] == "ok" and end["text"] == "echo: again", f"echoed {end}")
+        reqs = t.requests()
+        t.check(len(reqs) == 5, f"five requests: {len(reqs)}")
+        body = reqs[3]["body"]
+        t.check(body["tools"] == reqs[0]["body"]["tools"] and
+                anroles(body).count("system") == 1, f"as it was: {anroles(body)}")
+        us = [e["usage"] for e in b.all("assistant", sid)][-2:]
+        t.check(us[0]["cached"] > 0 and
+                us[1]["cached"] == us[0]["cached"] + us[0].get("written", 0),
+                f"read from the cache: {us}")
+        inits = [m for m in mcplog(t) if m.get("method") == "initialize"]
+        t.check(len(inits) == 2, f"started in each process: {len(inits)}")
+    finally:
+        rc = h.close() if h else 0
+        rc2 = b.close() if b else 0
+    t.check(rc == 0 and rc2 == 0, f"headless exit {rc} {rc2}")
+
+
+@scenario(conf=LAZYAN, bound=20)
+def an_lazy_rewind(t):
+    """A cut to before an open closes the server again: the next request
+    has no addition and lists it to open, and the agent opens it again."""
+    h = t.headless(env={**ANENV, **mcpenv(t)})
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        anopenrun(t, h, sid, 1)
+        r = h.call("cut", sid=sid, turn=1)
+        t.check(r.get("ok") == 1, f"cut {str(r)[:300]}")
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="go")
+        t.check(h.wait(newevent(h, sid, "turn.end"))["why"] == "done", "the turn again")
+        body = t.requests()[n]["body"]
+        t.check(anroles(body) == ["user"], f"the conversation gone: {anroles(body)}")
+        t.check("- fake: Echoes things." in body["system"][0]["text"], "listed still")
+        ends = h.all("tool.end", sid)
+        t.check([e["status"] for e in ends] == ["ok"] * 4 and
+                ends[2]["text"].startswith("Opened the MCP server fake."), f"opened again {ends}")
+        recs = logged(t, sid)
+        t.check(len([e for e in recs if e["ev"] == "tools"]) == 2, "a second record")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**LAZYAN, **BIG}, bound=30)
+def an_lazy_compact(t):
+    """A summary keeps an opened server open: its tools in the rebuilt
+    prefix's tools, nothing inline, no servers left to list, and the
+    agent calls them as before."""
+    h = t.headless(env={**ANENV, **mcpenv(t)})
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        anopenrun(t, h, sid, 1, text="go " + "filler " * 20000)
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        ended(h, sid, 2)
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="more")
+        t.check(ended(h, sid, 3)["why"] == "done", "the turn after")
+        body = t.requests()[n]["body"]
+        t.check("mcp__fake__echo" in [x["name"] for x in body["tools"]] and
+                "system" not in anroles(body), f"in the tools: {anroles(body)}")
+        t.check("# MCP servers to open" not in body["system"][0]["text"], "none to open")
+        t.check(h.all("tool.end", sid)[-1]["text"] == "echo: again", "echoed")
+        pre = [e for e in logged(t, sid) if e["ev"] == "prefix"][-1]
+        t.check(pre.get("mcp_open") == ["fake"] and "mcp_lazy" not in pre, f"its prefix {pre}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=LAZYAN, bound=20)
+def an_lazy_title(t):
+    """The fork's title, after an open: its tools inline where the turn's
+    requests had them, with the beta."""
+    h = t.headless(env={**ANENV, **mcpenv(t)})
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        anopenrun(t, h, sid, 1, text=LONG_PROMPT)
+        ev = titled(h, sid)
+        t.check(ev.get("text") == "Lazy servers", f"titled {ev}")
+        ask = t.titles()[0]
+        t.check(anroles(ask["body"]).count("system") == 1 and
+                ask["headers"].get("anthropic-beta") == fake_provider.AN_INLINE,
+                f"inline: {anroles(ask['body'])} {ask['headers']}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=LAZYAN, bound=40)
+def an_lazy_notice(t):
+    """A server to open changed, gone or new since the system prompt
+    listed it: a notice says so before the next request, once, and its
+    record keeps the list as the agent knows it, so a reopened session
+    does not tell it again. A server the agent opened is neither."""
+    env = {**ANENV, **mcpenv(t)}
+    h = b = None
+
+    def turn(h, text="nothing"):
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text=text)
+        t.check(h.wait(newevent(h, sid, "turn.end"))["why"] == "done", f"turn {text}")
+        return t.requests()[n]["body"]
+
+    def told(body):
+        return " ".join(b.get("text", "") for b in body["messages"][-1]["content"])
+
+    def notices():
+        return [e for e in logged(t, sid) if e["ev"] == "notice" and e["kind"] == "mcp.lazy"]
+
+    def setkey(h, key, value):
+        r = h.call("config.set", kind="mcp", name="fake", key=key, value=value)
+        t.check(r.get("ok") == 1, f"config.set {key} {r}")
+
+    try:
+        h = t.headless(env=env)
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        turn(h)
+        setkey(h, "description", "Echoes louder.")
+        body = turn(h)
+        t.check(told(body).endswith("its tools join yours:\n- fake: Echoes louder. (changed)"),
+                f"changed: {told(body)!r}")
+        t.check("- fake: Echoes things." in body["system"][0]["text"], "the prompt as it was")
+        t.check([e.get("mcp_lazy") for e in notices()] == ["\n- fake: Echoes louder."],
+                f"its record: {notices()}")
+        t.check("open_mcp_server" not in told(turn(h)), "told once")
+
+        setkey(h, "enabled", "no")
+        t.check(told(turn(h)).endswith(":\n- fake (removed)"), "removed")
+        setkey(h, "enabled", "yes")
+        t.check(told(turn(h)).endswith(":\n- fake: Echoes louder. (new)"), "new")
+        t.check(not mcplog(t), "the server never started")
+        t.check(h.close() == 0, "the first exits")
+        h = None
+
+        b = t.headless(env=env)
+        t.check(b.call("open", sid=sid, attended=1).get("ok") == 1, "open")
+        t.check("open_mcp_server" not in told(turn(b)), "not told again after a reopen")
+        turn(b, "go")
+        t.check(b.all("tool.end", sid)[-1]["text"] == "echo: hi", "opened and echoed")
+        setkey(b, "description", "Echoes once more.")
+        t.check("open_mcp_server" not in told(turn(b, "go")), "opened: not told")
+        t.check(len(notices()) == 3, f"three notices: {notices()}")
+    finally:
+        rc = h.close() if h else 0
+        rc2 = b.close() if b else 0
+    t.check(rc == 0 and rc2 == 0, f"headless exit {rc} {rc2}")
+
+
+@scenario(conf=lazymcp(startup_timeout="2"), bound=40)
+def mcp_lazy_slow(t):
+    """An open waits for its server to start, else says why not: started
+    late, the open's result once it is ready; too slow, an error; and a
+    Stop meanwhile ends the open, cancelled."""
+    def opened(slow, cancel=False):
+        h = t.headless(env=mcpenv(t, FAKE_MCP_SLOW=slow))
+        try:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            h.send("prompt", sid=sid, text="go")
+            if cancel:
+                h.wait(lambda e: e.get("ev") == "tool.start" and e.get("sid") == sid)
+                time.sleep(0.3)
+                h.call("cancel", sid=sid)
+                t.check(ended(h, sid, 1)["why"] == "cancel", "cancelled")
+            else:
+                t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+            return [(e["status"], e["text"]) for e in h.all("tool.end", sid)]
+        finally:
+            t.check(h.close() == 0, "headless exit")
+    st = opened("1")
+    t.check([s for s, _ in st] == ["ok", "ok"] and st[1][1] == "echo: x", f"waited: {st}")
+    st = opened("4")
+    t.check(st[0][0] == "error" and "so it was not opened" in st[0][1] and
+            st[1][0] == "error" and "is not open" in st[1][1], f"too slow: {st}")
+    st = opened("4", cancel=True)
+    t.check(st == [("cancelled", "Stopped: the user cancelled the turn before the MCP "
+                    "server started, so it was not opened.")], f"stopped: {st}")
+
+
+@scenario(conf=lazymcp(), bound=20)
+def mcp_lazy_plan(t):
+    """Plan mode may open a server."""
+    h = t.headless(env=mcpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", plan=1,
+                     attended=1)["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        ends = h.all("tool.end", sid)
+        t.check(ends[0]["status"] == "ok" and ends[0]["text"].startswith("Opened"),
+                f"opened {ends}")
+        names = fake_provider.tool_names(t.requests()[1]["body"])
+        t.check("mcp__fake__echo" in names, f"joined {names}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**lazymcp(), "_extra": "[role picky]\ntools = read mcp__fake\n"}, bound=20)
+def mcp_lazy_role(t):
+    """A role that names a lazy server has it from the start, with no open
+    tool and no list."""
+    h = t.headless(env=mcpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="picky")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        body = t.requests()[0]["body"]
+        names = fake_provider.tool_names(body)
+        t.check("mcp__fake__echo" in names and "open_mcp_server" not in names, f"tools {names}")
+        t.check("# MCP servers to open" not in fake_provider.system_of(body), "no list")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf=lazymcp(), bound=20)
+def mcp_lazy_subagent(t):
+    """A subagent has the servers its parent opened, from its start."""
+    h = t.headless(env=mcpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        t.check(ended(h, sid, 1)["why"] == "done", "the turn")
+        ends = h.all("tool.end", sid)
+        t.check(len(ends) == 2 and report(ends[1]["text"]) == "mcp__fake__echo",
+                f"the subagent's: {[e['text'][:200] for e in ends]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**BIG, **mcpconf(trust="yes", tools="echo")}, bound=40)
+def mcp_compact(t):
+    """A summary rebuilds the prefix as a new session's would be (#57):
+    its MCP tools taken again from the tools key as it is now, a tool
+    turned off gone and one turned on there, with the server's
+    instructions once. Joining the rebuilt prefix is not news."""
+    bigfiles(t, 8, 256)
+    h = t.headless(env=mcpenv(t))
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=sid, text="read them")
+        t.check(ended(h, sid, 1)["why"] == "done", "the first turn ends")
+        first = t.requests()[0]["body"]
+        names = [x for x in fake_provider.tool_names(first) if x.startswith("mcp__")]
+        t.check(names == ["mcp__fake__echo"], f"only echo at first: {names}")
+        r = h.call("config.set", kind="mcp", name="fake", key="tools", value="image")
+        t.check(r.get("ok") == 1, f"set {r}")
+        r = h.call("compact", sid=sid)
+        t.check(r.get("ok") == 1, f"compact {r}")
+        ended(h, sid, 2)
+        n = len(t.requests())
+        h.send("prompt", sid=sid, text="after")
+        ended(h, sid, 3)
+        body = t.requests()[n]["body"]
+        names = [x for x in fake_provider.tool_names(body) if x.startswith("mcp__")]
+        t.check(names == ["mcp__fake__image"], f"image alone now: {names}")
+        t.check("read" in fake_provider.tool_names(body), "the built-in tools")
+        sysp = fake_provider.system_of(body)
+        t.check(sysp.count("# MCP server instructions") == 1 and
+                "Use echo to repeat things." in sysp, "the server's instructions, once")
+        # Not news: the summary's request, after a response, took nothing
+        # in, and the rebuilt prefix has it, as a new session's would
+        told = json.dumps(body["messages"]).count("New tools from MCP servers")
+        t.check(told == 0, f"not told: {told}")
+        recs = logged(t, sid)
+        t.check(not [e for e in recs if e["ev"] == "tools"], "no tools record")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(conf={**SMALL, **mcpconf(trust="yes")}, bound=30, alone=True)
+def mcp_compact_threshold(t):
+    """A summary at the threshold, mid-turn: the request right after it
+    has the session's MCP tools still, from the servers running as the
+    prefix is rebuilt, so that a call to one goes through. Its card
+    says the tools are as they were, and the agent hears no news of
+    them."""
+    bigfiles(t, 8, 150)
+    r = t.run(env=mcpenv(t))
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    t.check(r.text() == "Echoed.", f"text {r.text()!r}")
+    # One summary, or two where the prompt is longer (Windows: its shells'
+    # descriptions and paths), each at the threshold with the tools as
+    # they were
+    cps = r.all("compact")
+    t.check(1 <= len(cps) <= 2 and all(c["why"] == "threshold" for c in cps),
+            f"a summary: {cps}")
+    t.check(cps and all("tools" not in c.get("changed", []) for c in cps),
+            f"tools unchanged: {cps}")
+    reqs = t.requests()
+    k = next((i for i, x in enumerate(reqs) if checkpointed(chat(x))), None)
+    t.check(k is not None, "a request after the summary")
+    for q in reqs[k:] if k is not None else []:
+        names = fake_provider.tool_names(q["body"])
+        t.check("mcp__fake__echo" in names, f"the MCP tools there: {names}")
+        t.check("New tools from MCP servers" not in json.dumps(chat(q)), "no news")
+    t.check([c["name"] for c in mcpcalls(t)] == ["echo"], f"calls {mcpcalls(t)}")
+    end = r.all("tool.end")[-1]
+    t.check(end["status"] == "ok" and end["text"] == "echo: after", f"echoed {end}")
+    # As it began, with its MCP tools for the first request, and rebuilt
+    # by each summary
+    t.check(len(r.all("prefix")) == 2 + len(cps),
+            f"prefix records: {len(r.all('prefix'))} for {len(cps)} summaries")
+
+
 EXTRA_TOOLS = [
     {"name": "a.b", "description": "Dotted.", "inputSchema": {"type": "object"}},
     {"name": "a_b", "description": "Taken.", "inputSchema": {"type": "object"}},
     {"name": "odd name", "description": "Line one\x1b[31m red\nline two",
      "inputSchema": {"type": "object"}},
 ]
+
+
+@scenario(conf=mcpconf(), bound=30)
+def mcp_toollist_big(t):
+    """mcp {tools}: a tool whose schema runs to hundreds of KB is listed,
+    its parameters summed up as for any, and one far larger is listed
+    without them, the engine still up."""
+    def wide(name, n):
+        props = {f"p{i}": {"type": "string", "enum": [f"v{k}" for k in range(8)]}
+                 for i in range(n)}
+        return {"name": name, "description": "Wide.",
+                "inputSchema": {"type": "object", "properties": props, "required": ["p0"]}}
+    t.put("extra.json", json.dumps([wide("wide", 3000), wide("wider", 60000)]))
+    env = mcpenv(t, FAKE_MCP_EXTRA="@" + t.host.join(t.work, "extra.json"))
+    h = t.headless(env=env)
+    try:
+        h.call("mcp", name="fake", tools=1, start=1)
+        deadline = time.monotonic() + 15
+        srv = {}
+        while time.monotonic() < deadline:
+            srv = h.call("mcp", name="fake", tools=1)["servers"][0]
+            if srv["state"] != "starting":
+                break
+            time.sleep(0.1)
+        t.check(srv["state"] == "ready", f"ready {str(srv)[:300]}")
+        tl = {x["tool"]: x for x in srv["toollist"]}
+        t.check(tl["wide"].get("params", "").startswith("p0: string, p1?: string"),
+                f"wide {str(tl.get('wide'))[:300]}")
+        t.check("wider" in tl and "params" not in tl["wider"], f"wider {str(tl.get('wider'))[:300]}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(conf=mcpconf(tools="-where, -big"), bound=30)
@@ -12680,6 +17527,23 @@ def webreqs(t, path=None):
 
 FENCE = re.compile(r"--- begin web content ([a-z0-9]{8}) ---\n(.*)\n--- end web content \1 ---",
                    re.S)
+
+
+@scenario(bound=20)
+def perms_webask(t):
+    """The Permissions pane's offers say whether [web] ask lets searches
+    and page reads go unasked, which no grant shows (#68)."""
+    for ask, want in ((None, True), ("false", False)):
+        webconf(t, ask=ask)
+        h = t.headless(env=webenv(t))
+        try:
+            sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake")["sid"]
+            o = h.call("grants", sid=sid).get("offers", {})
+            t.check(o.get("search") and o.get("webask") is want,
+                    f"[web] ask {ask}: {o}")
+        finally:
+            rc = h.close()
+        t.check(rc == 0, f"headless exit {rc}")
 
 
 @scenario(bound=30)
@@ -13984,6 +18848,47 @@ def read_image(t):
             f"the others stand in: {alts}")
 
 
+@scenario(bound=20)
+def read_image_refused(t):
+    """An image the endpoint refuses (its moderation: HTTP 400, as #93's)
+    is not sent again, the step retried at once with a text saying why
+    in its place, so the agent goes on rather than every request after
+    failing; an older image the endpoint took still goes."""
+    readimages(t)
+    r = t.run()
+    t.check(r.rc == 0, f"exit {r.rc}: {r.stderr}")
+    retries = r.all("retry")
+    t.check(len(retries) == 1 and retries[0].get("class") == "deterministic" and
+            "inappropriate content" in retries[0].get("msg", ""),
+            f"one retry {retries}")
+    reqs = [q["body"] for q in t.requests()]
+    t.check(len(reqs) == 4, f"two reads, the refused request and its retry: {len(reqs)}")
+    last = reqs[-1]
+    calls = [m["tool_call_id"] for m in last["messages"] if m["role"] == "tool"]
+    imgs = fake_provider.desk_images(last)
+    t.check(len(imgs) == 1 and calls[0] in imgs[0][0], f"the first still sent {imgs}")
+    alts = [p["text"] for m in last["messages"]
+            if m["role"] == "user" and isinstance(m["content"], list)
+            for p in m["content"] if p["type"] == "text" and p["text"].startswith("[image")]
+    t.check(len(alts) == 1 and
+            alts[0].startswith(f"[image omitted: {calls[1]}, which the endpoint refused: "
+                               "HTTP 400: ") and
+            "inappropriate content" in alts[0] and alts[0].endswith("Go on without it.]"),
+            f"the second stands in: {alts}")
+    t.check(r.text().endswith("Went on without it."), f"answered {r.text()!r}")
+
+
+@scenario(bound=10)
+def image_refused_none(t):
+    """A refusal that speaks of images, with no image to leave out, ends
+    the turn as any deterministic error does, without a retry."""
+    r = t.run()
+    t.check(r.rc == 1, f"exit {r.rc}")
+    end = r.last("turn.end")
+    t.check(end.get("err", "").startswith("deterministic"), f"deterministic: {end}")
+    t.check(not r.all("retry") and len(t.requests()) == 1, "never retried")
+
+
 @scenario(conf={"_extra": "[model {model}]\nvision = false\n"}, bound=15)
 def read_image_blind(t):
     """A model with vision off is told what an image file is, not shown
@@ -14296,7 +19201,7 @@ def an_read_pdf_edge(t):
     """On kind anthropic, a PDF of exactly the 50 pages a request has room
     for goes as a document; one whose pages cannot be counted, or over
     the 16 MiB a document may be, has its text extracted, the head saying
-    why."""
+    why (a 32-bit engine reads no more than that)."""
     t.host.write(t.host.join(t.work, "fifty.pdf"), mkpdf(50))
     nocount = mkpdf(2)
     for s in (b"/Type /Pages ", b"/Type /Page ", b" /Count 2"):
@@ -14315,13 +19220,21 @@ def an_read_pdf_edge(t):
                                "     1\t--- page 1 ---\n     2\tPage 1\n"
                                "     3\t--- page 2 ---\n     4\tPage 2\n" and
             "pdf" not in ends[1], f"nocount {ends[1]}")
-    t.check(ends[2]["text"].startswith("huge.pdf: a PDF, 2 pages, its text extracted, as "
-                                       "it is over the 16 MiB that can be sent as a "
-                                       "document:\n     1\t--- page 1 ---\n") and
-            "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
+    if narrow(t):
+        # A 32-bit engine reads at most the 16 MiB a document may be
+        t.check(ends[2]["text"].startswith("huge.pdf: a PDF over 16 MiB, too large to read.") and
+                "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
+    else:
+        t.check(ends[2]["text"].startswith("huge.pdf: a PDF, 2 pages, its text extracted, as "
+                                           "it is over the 16 MiB that can be sent as a "
+                                           "document:\n     1\t--- page 1 ---\n") and
+                "pdf" not in ends[2], f"huge {ends[2]['text'][:300]!r}")
 
 
-@scenario(conf={**AN, "_extra": "[model {model}]\nimage_edge = 1000\n"}, bound=60)
+# A first byte timeout past the time its requests (9 and 28 MB) take to
+# send over XP's Wi-Fi, about 1 MB/s, as the watchdog counts from the start
+@scenario(conf={**AN, "first_byte_timeout": 120,
+                "_extra": "[model {model}]\nimage_edge = 1000\n"}, bound=90)
 def an_read_pdf_reqbytes(t):
     """A request carries at most 20 MiB of PDFs and PDF images together,
     within the API's 32 MB of base64: a 14 MiB document read after seven
@@ -16053,10 +20966,12 @@ def worktree_probe(t):
 
 
 def sessionlog(t, sid):
-    """A session's records, from its log."""
+    """A session's records, from its log: whole lines only, as one
+    still being written (the log is buffered) is left for later."""
     path = os.path.join(t.state, "sessions", sid, "events.jsonl")
     with open(path) as f:
-        return [json.loads(line) for line in f if line.strip()]
+        lines = f.read().split("\n")[:-1]
+    return [json.loads(line) for line in lines if line.strip()]
 
 
 def wtmodel(t):
@@ -16206,7 +21121,7 @@ def fork_folder(t):
         t.check(first.get("cwd") == r["cwd"] and first.get("moved_from") == old and
                 first.get("forked_from") == sid, f"its record: {first}")
         evs = [e.get("ev") for e in recs]
-        t.check(not {"prefix", "instructions", "memory", "snap"} & set(evs),
+        t.check(not {"prefix", "tools", "instructions", "memory", "snap"} & set(evs),
                 f"none of the old folder's records: {evs}")
         grants = [e for e in recs if e.get("ev") == "grant"]
         t.check(len(grants) == 1, f"the grant outside, kept: {grants}")
@@ -16253,6 +21168,34 @@ def fork_folder(t):
         t.check(recs[0].get("moved_from") == first["cwd"], f"its record: {recs[0]}")
         grants = [e for e in recs if e.get("ev") == "grant"]
         t.check(not grants, f"the grant in the folder it left, dropped: {grants}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=40)
+def worktree_side_packed(t):
+    """fork {side, worktree} in a repository whose packed-refs runs to
+    hundreds of KB: planning reads it whole, in scratch that grows."""
+    env = gitrepo(t)
+    oid = gitrun(t, env, "rev-parse", "HEAD")
+    lines = "".join(f"create refs/tags/many-{i:05d}-{'x' * 40} {oid}\n" for i in range(6000))
+    # bytes, as text mode on Windows would send CRLF, a stray CR to git
+    r = subprocess.run(["git", "update-ref", "--stdin"], cwd=t.work, env=env,
+                       input=lines.encode(), capture_output=True)
+    t.check(r.returncode == 0, f"update-ref: {r.stderr.decode(errors='replace')}")
+    gitrun(t, env, "pack-refs", "--all")
+    size = os.path.getsize(os.path.join(t.work, ".git", "packed-refs"))
+    t.check(size > 1<<19, f"packed-refs {size}")
+    h = t.headless(env={k: env[k] for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")})
+    try:
+        r = h.call("new", cwd=t.work, model=wtmodel(t), endpoint="fake")
+        parent = r["sid"]
+        wtturn(t, h, parent, "the original")
+        r = h.call("fork", sid=parent, side=1, worktree={"name": "side-packed"})
+        t.check(r.get("ok") == 1 and r.get("side") == 1, f"fork: {r}")
+        r = h.call("fork", sid=parent, side=1, worktree={"name": "side-packed"})
+        t.check(r.get("ok") == 0 and "taken" in r.get("err", ""), f"taken: {r}")
     finally:
         rc = h.close()
     t.check(rc == 0, f"headless exit {rc}")
@@ -16357,6 +21300,7 @@ def worktree_from(t):
         sid = r["sid"]
         path = os.path.join(main, ".prospero", "worktrees", "from-one")
         h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == path, 60)
+        waitfor(lambda: sessionlog(t, sid), 10)
         first = sessionlog(t, sid)[0]
         t.check(first.get("side_of") == parent and first.get("cwd") == path and
                 "src" not in first.get("worktree", {}) and "forked_from" not in first,
@@ -16659,6 +21603,503 @@ def worktree_quit(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+# Subagents in worktrees of their own (task {worktree})
+
+WTLINE = re.compile(r"\[It worked in the worktree (?P<path>.+?), on the branch "
+                    r"(?P<branch>\S+), cut from (?:(?P<base>\S+) at )?(?P<oid>[0-9a-f]{7})"
+                    r"(?P<rest>[:;].*)\]\Z", re.S)
+
+
+def wtreport(text):
+    """A worktree subagent's call's text: its report, and the match of its
+    worktree's line, or None if that line is missing."""
+    body = report(text)
+    if body is None:
+        return None, None
+    head, _, last = body.rpartition("\n\n")
+    return head, WTLINE.match(last)
+
+
+def wtkeep(env):
+    """What a harness running git for a test needs of its environment:
+    the configuration left out, and an identity to commit with."""
+    names = ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME",
+             "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
+    return {k: env[k] for k in names}
+
+
+def wtnews(h, path, did=None):
+    return [e for e in h.all("worktree") if e.get("path") == path and
+            (did is None or e.get("did") == did)]
+
+
+@scenario(bound=60)
+def task_worktree(t):
+    """task {worktree} from a subdirectory: the subagent works in a new
+    worktree named after its task, on a branch cut from its parent's,
+    at the same subdirectory, its prefix logged once, when the worktree
+    is there. It commits; its parent's call says so after the report,
+    and the main checkout is untouched. The worktree stays until a turn
+    of its parent's in which the branch got merged, after which it and
+    the branch go. Opening the subagent leaves it gone, and a message
+    to it makes it again, from the branch's last commit."""
+    env = gitrepo(t)
+    oid = gitrun(t, env, "rev-parse", "HEAD")
+    main = os.path.realpath(t.work)
+    path = os.path.join(main, ".prospero", "worktrees", "fix-the-parser")
+    h = t.headless(env=wtkeep(env))
+    try:
+        src = t.host.join(t.work, "src")
+        own = h.call("new", cwd=src, model=t.model, endpoint="fake", attended=1)["sid"]
+        tools = fake_provider.tool_names
+        wtturn(t, h, own, "go", timeout=60)
+        kids = [e for e in h.all("session") if e.get("parent") == own]
+        t.check(len(kids) == 1, f"one subagent: {kids}")
+        kid = kids[0]["sid"]
+        rec = sessionlog(t, kid)[0]
+        t.check(rec.get("cwd") == os.path.join(path, "src") and
+                rec.get("worktree") == {"name": "fix-the-parser", "main": main,
+                                        "branch": "prospero/fix-the-parser",
+                                        "base": "main", "oid": oid},
+                f"the subagent's record: {rec}")
+        prefixes = [e for e in sessionlog(t, kid) if e.get("ev") == "prefix"]
+        t.check(len(prefixes) == 1 and "prospero/fix-the-parser" in prefixes[0]["system"],
+                f"one prefix, naming the branch: {len(prefixes)}")
+        t.check(any("worktree" in json.dumps(q["body"].get("tools", []))
+                    for q in t.requests()), "the parent was offered worktree")
+
+        end = h.all("tool.end", own)[-1]
+        body, line = wtreport(end["text"])
+        tip = gitrun(t, env, "rev-parse", "prospero/fix-the-parser")
+        t.check(body == "Report: prospero/fix-the-parser", f"the report: {end['text']!r}")
+        t.check(line and line["path"] == path and line["branch"] == "prospero/fix-the-parser" and
+                line["base"] == "main" and line["oid"] == oid[:7] and
+                line["rest"] == f": 1 commit, the branch now at {tip[:7]}, nothing left "
+                                "uncommitted.", f"its line: {end['text']!r}")
+        t.check(gitrun(t, env, "status", "--porcelain") == "" and
+                gitrun(t, env, "rev-parse", "HEAD") == oid, "the main checkout untouched")
+        t.check(os.path.isdir(path) and not wtnews(h, path, "removed"), "it stays")
+
+        # A turn that does not merge it leaves it; one that does, removes it
+        wtturn(t, h, own, "hi")
+        time.sleep(0.5)
+        t.check(os.path.isdir(path) and not wtnews(h, path, "removed"), "still there")
+        wtturn(t, h, own, "run git merge -q --ff-only prospero/fix-the-parser")
+        gone = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == path and
+                      e.get("did") != "made", 30)
+        t.check(gone.get("did") == "removed" and gone.get("branch") == "deleted" and
+                gone.get("session") == kid, f"removed once merged: {gone}")
+        t.check(not os.path.exists(path) and
+                "prospero/fix-the-parser" not in gitrun(t, env, "branch"), "gone")
+
+        # Opened, it is not made again; a message to it makes it
+        h.call("open", sid=kid)
+        time.sleep(0.5)
+        t.check(not os.path.exists(path) and len(wtnews(h, path, "made")) == 1,
+                f"not made as it opens: {wtnews(h, path)}")
+        wtturn(t, h, kid, "hi", timeout=60)
+        t.check(len(wtnews(h, path, "made")) == 2, f"made for its turn: {wtnews(h, path)}")
+        t.check(gitrun(t, env, "rev-parse", "HEAD", cwd=path) == tip, "at its last commit")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def task_worktree_run(t):
+    """prospero run, whose one turn starts a subagent in a worktree and
+    merges its branch: the run stops right after that turn, but not
+    before the worktree and the branch are gone."""
+    env = gitrepo(t)
+    path = os.path.join(os.path.realpath(t.work), ".prospero", "worktrees", "merge-it")
+    r = t.run("go", env=wtkeep(env), timeout=60)
+    t.check(r.rc == 0, f"run exit {r.rc}: {r.stderr[-2000:]}")
+    ends = r.all("tool.end")
+    t.check(any("merged" in e.get("text", "") for e in ends), f"merged: {ends}")
+    news = [e for e in r.all("worktree") if e.get("path") == path]
+    t.check(not os.path.exists(path) and
+            "prospero/merge-it" not in gitrun(t, env, "branch"),
+            f"gone before the run stopped: {news}")
+    t.check(gitrun(t, env, "status", "--porcelain") == "", "the main checkout clean")
+
+
+@scenario(bound=60)
+def task_worktree_two(t):
+    """Two subagents in worktrees, started in one response, change the
+    same file each its own way, on branches of their own, the second
+    named with -2, and the main checkout untouched. The parent merges
+    one, then works in its worktree in the same turn: it goes only after
+    that turn. The other stays, and archiving the parent removes its
+    clean worktree and keeps its unmerged branch."""
+    env = gitrepo(t)
+    main = os.path.realpath(t.work)
+    one = os.path.join(main, ".prospero", "worktrees", "edit-the-file")
+    two = os.path.join(main, ".prospero", "worktrees", "edit-the-file-2")
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = h.call("new", cwd=t.host.join(t.work, "src"), model=t.model, endpoint="fake",
+                     attended=1)["sid"]
+        wtturn(t, h, own, "go", timeout=60)
+        ends = h.all("tool.end", own)
+        t.check([e["status"] for e in ends] == ["ok", "ok"], f"both reported: {ends}")
+        lines = [wtreport(e["text"])[1] for e in ends]
+        t.check([m and m["path"] for m in lines] == [one, two], f"their worktrees: {ends}")
+        t.check(gitrun(t, env, "show", "prospero/edit-the-file:README") == "A" and
+                gitrun(t, env, "show", "prospero/edit-the-file-2:README") == "B",
+                "each its own change")
+        t.check(t.file("README") == "hello\n" and gitrun(t, env, "status", "--porcelain") == "",
+                "the main checkout untouched")
+
+        if os.name == "nt":
+            end = wtturn(t, h, own, "run git merge -q --ff-only prospero/edit-the-file")
+        else:
+            end = wtturn(t, h, own, "run git merge -q --ff-only prospero/edit-the-file && "
+                                    f"sleep 0.5 && test -d {one} && echo still")
+            t.check("still" in h.all("tool.end", own)[-1]["text"],
+                    f"there in the turn that merged it: {h.all('tool.end', own)[-1]}")
+        gone = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == one and
+                      e.get("did") != "made", 30)
+        t.check(gone["ts"] >= end["ts"], f"after that turn: {gone} {end}")
+        t.check(gone.get("did") == "removed" and gone.get("branch") == "deleted",
+                f"removed after it: {gone}")
+        t.check(t.file("README") == "A\n", "merged")
+        time.sleep(0.5)
+        t.check(os.path.isdir(two) and len(wtnews(h, two)) == 1, "the other stays")
+
+        t.check(h.call("archive", sid=own, on=1).get("ok") == 1, "archived")
+        n = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == two and
+                   e.get("did") != "made", 30)
+        t.check(n.get("did") == "removed" and n.get("branch") == "unmerged" and
+                not os.path.exists(two) and
+                "prospero/edit-the-file-2" in gitrun(t, env, "branch"),
+                f"its clean worktree goes with the archive, its branch stays: {n}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def task_worktree_empty(t):
+    """A subagent that commits nothing: its worktree and branch go once it
+    reports, and its parent's call says so. One that leaves a file
+    uncommitted says that, and its worktree stays, git keeping it as
+    dirty, through its parent's later turns."""
+    env = gitrepo(t)
+    main = os.path.realpath(t.work)
+    none = os.path.join(main, ".prospero", "worktrees", "do-nothing")
+    left = os.path.join(main, ".prospero", "worktrees", "leave-a-file")
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        wtturn(t, h, own, "go", timeout=60)
+        ends = h.all("tool.end", own)
+        a, b = [wtreport(e["text"])[1] for e in ends]
+        t.check(a and a["rest"] == ": no commits and nothing uncommitted, so the worktree "
+                                   "and the branch are being removed.", f"the first: {ends}")
+        t.check(b and b["rest"] == ": no commits, 1 file changed but not committed, which "
+                                   "stays in the worktree.", f"the second: {ends}")
+        gone = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == none and
+                      e.get("did") != "made", 30)
+        t.check(gone.get("did") == "removed" and gone.get("branch") == "deleted" and
+                "prospero/do-nothing" not in gitrun(t, env, "branch"), f"removed: {gone}")
+        kept = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == left and
+                      e.get("did") != "made", 30)
+        t.check(kept.get("did") == "kept" and kept.get("why") == "dirty" and
+                os.path.exists(os.path.join(left, "new.txt")), f"kept: {kept}")
+        wtturn(t, h, own, "hi")
+        time.sleep(0.5)
+        t.check(len(wtnews(h, left)) == 2, f"tried once: {wtnews(h, left)}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def task_worktree_refused(t):
+    """task {worktree} starts nothing in plan mode, nor in a session of no
+    folder, where it is not offered. In a folder outside any repository,
+    where it is offered since a first turn may make one, and in a
+    repository with no commits yet, it says how to go on."""
+    env = gitrepo(t)
+    plain = t.host.join(t.base, "plain")
+    unborn = t.host.join(t.base, "unborn")
+    t.host.mkdir(plain)
+    t.host.mkdir(unborn)
+    gitrun(t, env, "init", "-q", "-b", "main", cwd=unborn)
+    h = t.headless(env=wtkeep(env))
+    try:
+        def refused(why, **new):
+            sid = h.call("new", model=t.model, endpoint="fake", attended=1, **new)["sid"]
+            def go():
+                wtturn(t, h, sid, "go")
+                ends = h.all("tool.end", sid)
+                t.check(ends, f"{why}: no call ended: {h.all('assistant', sid)}")
+                return ends[-1]
+            return sid, go
+
+        sid, go = refused("plan", cwd=t.work)
+        t.check(h.call("mode", sid=sid, mode="plan").get("ok") == 1, "plan mode")
+        end = go()
+        t.check(end["status"] == "error" and "plan mode only reads" in end["text"],
+                f"in plan mode: {end}")
+        sid, go = refused("no folder", nofolder=1)
+        end = go()
+        tools = t.requests()[-2]["body"].get("tools", [])
+        t.check(end["status"] == "error" and "only in a git repository" in end["text"] and
+                "worktree" not in json.dumps(tools), f"no folder: {end}")
+        sid, go = refused("outside", cwd=plain)
+        end = go()
+        tools = t.requests()[-2]["body"].get("tools", [])
+        t.check(end["status"] == "error" and
+                end["text"] == "No subagent was started: the folder is not in a git "
+                               "repository: git init and commit, then start it again" and
+                "worktree" in json.dumps(tools), f"outside: {end}")
+        sid, go = refused("unborn", cwd=unborn)
+        end = go()
+        t.check(end["status"] == "error" and
+                end["text"] == "No subagent was started: the branch main has no commits "
+                               "yet: commit, then start it again",
+                f"unborn: {end}")
+        t.check(not [e for e in h.all("session") if e.get("parent")], "nothing started")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def task_worktree_cwd(t):
+    """task with a cwd but no host or image, as a model that made its own
+    worktree gives it: refused, the refusal saying worktree true does it
+    where worktree is offered, and not in a session of no folder. A cwd
+    naming the session's own folder is forgiven: it starts."""
+    env = gitrepo(t)
+    h = t.headless(env=wtkeep(env))
+    try:
+        for what, new, hint in [("repo", {"cwd": t.work}, True),
+                                ("no folder", {"nofolder": 1}, False)]:
+            sid = h.call("new", model=t.model, endpoint="fake", attended=1, **new)["sid"]
+            wtturn(t, h, sid, "go")
+            ends = h.all("tool.end", sid)
+            text = ends[-1]["text"] if ends else ""
+            t.check(ends and ends[-1]["status"] == "error" and
+                    "- cwd: only with host or image" in text, f"{what}: refused: {ends}")
+            t.check(("drop cwd and give worktree true" in text) == hint, f"{what}: hint: {text!r}")
+            if hint:
+                own = sid
+        t.check(not [e for e in h.all("session") if e.get("parent")], "nothing started")
+        wtturn(t, h, own, "nest", timeout=60)
+        end = h.all("tool.end", own)[-1]
+        body, line = wtreport(end["text"])
+        t.check(body == "Report: prospero/here", f"its own folder forgiven: {end['text']!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90)
+def task_worktree_new(t):
+    """A session that starts in a folder outside any repository, as a new
+    project's does, is offered worktree; once it has made a repository
+    with a commit, a subagent starts in a worktree of it."""
+    env = gitrepo(t)
+    plain = t.host.join(t.base, "newproj")
+    t.host.mkdir(plain)
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = h.call("new", cwd=plain, model=t.model, endpoint="fake", attended=1)["sid"]
+        wtturn(t, h, own, "run git init -q -b main && git commit -q --allow-empty -m init "
+                          "&& echo made")
+        wtturn(t, h, own, "go", timeout=60)
+        tools = t.requests()[0]["body"].get("tools", [])
+        t.check("worktree" in json.dumps(tools), "offered from the start")
+        kids = [e for e in h.all("session") if e.get("parent") == own]
+        t.check(len(kids) == 1, f"one subagent: {kids}")
+        end = h.all("tool.end", own)[-1]
+        body, line = wtreport(end["text"])
+        t.check(body == "Report: prospero/start-it" and line and
+                line["branch"] == "prospero/start-it", f"in a worktree: {end['text']!r}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def task_worktree_nested(t):
+    """A subagent in a worktree starts one of its own in a worktree, cut
+    from its branch, under the main checkout's worktrees. It merges that
+    branch into its own, after which that worktree and branch go; its
+    own stay until its parent merges them."""
+    env = gitrepo(t)
+    main = os.path.realpath(t.work)
+    outer = os.path.join(main, ".prospero", "worktrees", "outer-work")
+    inner = os.path.join(main, ".prospero", "worktrees", "inner-work")
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        wtturn(t, h, own, "go", timeout=60)
+        kid = [e for e in h.all("session") if e.get("parent") == own][0]["sid"]
+        grand = [e for e in h.all("session") if e.get("parent") == kid]
+        t.check(len(grand) == 1, f"one below it: {grand} {h.all('tool.end', kid)}")
+        rec = sessionlog(t, grand[0]["sid"])[0]
+        t.check(rec.get("cwd") == inner and rec["worktree"].get("base") == "prospero/outer-work",
+                f"cut from its parent's branch: {rec}")
+        try:
+            gone = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == inner and
+                          e.get("did") != "made", 30)
+        except Exception:
+            raise Failure(f"no removal: {[(e['path'][-12:], e['did']) for e in h.all('worktree')]} "
+                          f"{[e['text'] for e in h.all('tool.end')]}")
+        t.check(gone.get("did") == "removed" and gone.get("branch") == "deleted",
+                f"removed once merged: {gone} "
+                f"{os.path.isdir(inner) and gitrun(t, env, 'status', '--porcelain', cwd=inner)}")
+        _, line = wtreport(h.all("tool.end", own)[-1]["text"])
+        t.check(line and line["path"] == outer and line["rest"].startswith(": 1 commit"),
+                f"the outer one's line: {h.all('tool.end', own)[-1]['text']!r}")
+        t.check(os.path.isdir(outer) and not wtnews(h, outer, "removed"), "the outer one stays")
+        wtturn(t, h, own, "run git merge -q --ff-only prospero/outer-work")
+        n = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == outer and
+                   e.get("did") != "made", 30)
+        t.check(n.get("did") == "removed" and n.get("branch") == "deleted", f"then it: {n}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=90)
+def task_worktree_cancel(t):
+    """Cancelled while its worktree is made, a subagent reports at once,
+    saying the worktree was not made yet, and the worktree goes once it
+    is. While git checks its worktree as it reports, a message to it
+    starts a turn that waits for the check, and its parent hears once,
+    after that turn; and a Stop then reports at once."""
+    if os.name == "nt":
+        raise Skip("hooks and a git wrapper in sh")
+    env = gitrepo(t)
+    main = os.path.realpath(t.work)
+    path = os.path.join(main, ".prospero", "worktrees", "hold-on")
+    hook = os.path.join(t.work, ".git", "hooks", "post-checkout")
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\nsleep 3\n")
+    os.chmod(hook, 0o755)
+    hold = os.path.join(t.base, "hold")
+    wrap = os.path.join(t.base, "git-wrap")
+    with open(wrap, "w") as f:
+        f.write(f"#!/bin/sh\nfor a; do [ \"$a\" = status ] && [ -e {hold} ] && sleep 3; done\n"
+                f"exec {shutil.which('git')} \"$@\"\n")
+    os.chmod(wrap, 0o755)
+    t.host.write(t.config, t.host.read(t.config) + f"[tools]\ngit = {wrap}\n")
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        h.send("prompt", sid=own, text="go")
+        kid = h.wait(lambda e: e.get("ev") == "session" and e.get("parent") == own)["sid"]
+        time.sleep(0.5)
+        h.call("cancel", sid=own)
+        end = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == own)
+        t.check(end["status"] == "cancelled" and
+                f"[Its worktree, {path}, was not made yet, so its branch, prospero/hold-on, "
+                "has no commits.]" in end["text"], f"cancelled: {end}")
+        n = h.wait(lambda e: e.get("ev") == "worktree" and e.get("path") == path and
+                   e.get("did") not in ("made", "failed"), 30)
+        t.check(n.get("did") == "removed" and n.get("branch") == "deleted",
+                f"removed once made: {n}")
+        os.remove(hook)
+
+        # The check held: a message to it waits for it
+        open(hold, "w").close()
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == own)
+        h.send("prompt", sid=own, text="go")
+        h.wait(lambda e: len([x for x in h.all("session") if x.get("parent") == own]) == 2)
+        kid = [x for x in h.all("session") if x.get("parent") == own][1]["sid"]
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid, 60)
+        h.call("prompt", sid=kid, text="hi")
+        h.wait(lambda e: len(h.all("turn.end", kid)) == 2, 30)
+        states = [e.get("state") for e in h.all("live", kid)]
+        t.check("worktree" in states, f"the message's turn waited: {states}")
+        end = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == own and
+                     e.get("child") == kid, 30)
+        t.check(len([e for e in h.all("tool.end", own) if e.get("child") == kid]) == 1 and
+                end["status"] == "ok", f"one report: {end}")
+        _, line = wtreport(end["text"])
+        t.check(line and line["rest"].startswith(": 1 commit"), f"its line: {end['text']!r}")
+
+        # Stop while it is held: at once
+        h.wait(lambda e: len(h.all("turn.end", own)) == 2, 30)
+        h.send("prompt", sid=own, text="go")
+        h.wait(lambda e: len([x for x in h.all("session") if x.get("parent") == own]) == 3)
+        kid = [x for x in h.all("session") if x.get("parent") == own][2]["sid"]
+        h.wait(lambda e: e.get("ev") == "turn.end" and e.get("sid") == kid, 60)
+        start = time.monotonic()
+        h.call("cancel", sid=own)
+        end = h.wait(lambda e: e.get("ev") == "tool.end" and e.get("sid") == own and
+                     e.get("child") == kid, 10)
+        took = time.monotonic() - start
+        _, line = wtreport(end["text"])
+        t.check(took < 2 and end["status"] == "ok" and line and
+                line["rest"].startswith("; the branch is at"), f"at once ({took:.1f} s): {end}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
+@scenario(bound=60)
+def task_worktree_grants(t):
+    """A subagent in a worktree has its parent's grants and denies in the
+    main checkout as in its worktree: a write grant of a folder there is
+    its own there, while the main checkout's still asks; a deny holds in
+    both. One the user revokes later in its parent's pane goes from it
+    too, in its worktree."""
+    env = gitrepo(t)
+    main = os.path.realpath(t.work)
+    tree = os.path.join(main, ".prospero", "worktrees", "use-grants")
+    t.host.mkdir(t.host.join(t.work, "other"))
+    t.put("other/keep", "k\n")
+    t.put("secret", "s\n")
+    gitrun(t, env, "add", ".")
+    gitrun(t, env, "commit", "-q", "-m", "more")
+    other = os.path.join(main, "other")
+    h = t.headless(env=wtkeep(env))
+    try:
+        own = h.call("new", cwd=t.work, model=t.model, endpoint="fake", attended=1)["sid"]
+        t.check(h.call("grant", sid=own, path=other, access="write").get("ok") == 1, "granted")
+        t.check(h.call("grant", sid=own, path=os.path.join(main, "secret"),
+                       access="deny").get("ok") == 1, "denied")
+        wtturn(t, h, own, f"task write {os.path.join(tree, 'other', 'new.txt')}", timeout=60)
+        kids = [e for e in h.all("session") if e.get("parent") == own]
+        t.check(kids, f"started: {h.all('tool.end', own)}")
+        kid = kids[0]["sid"]
+        grants = h.call("grants", sid=kid)
+        norm = lambda p: os.path.normcase(os.path.normpath(p))
+        t.check(norm(os.path.join(tree, "other")) in [norm(g["path"]) for g in grants["grants"]] and
+                sorted(map(norm, grants.get("denies", []))) ==
+                sorted([norm(os.path.join(main, "secret")), norm(os.path.join(tree, "secret"))]),
+                f"its grants and denies: {grants}")
+        t.check(not h.all("ask", kid) and os.path.exists(os.path.join(tree, "other", "new.txt")),
+                f"no ask in its worktree's copy: {h.all('ask', kid)}")
+
+        # The main checkout's copy asks, and the deny holds in the tree
+        h.send("prompt", sid=kid, text=f"write {os.path.join(other, 'main.txt')}")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == kid)
+        h.call("answer", sid=kid, req=ask["req"], decision="deny")
+        h.wait(lambda e: len(h.all("turn.end", kid)) == 2, 30)
+        h.send("prompt", sid=kid, text=f"read {os.path.join(tree, 'secret')}")
+        ask = h.wait(lambda e: e.get("ev") == "ask" and e.get("sid") == kid and
+                     e.get("tool") == "read")
+        t.check("always" not in ask and "Permissions pane" in ask.get("detail", ""),
+                f"denied, so asked with no always: {ask}")
+        h.call("answer", sid=kid, req=ask["req"], decision="deny")
+        h.wait(lambda e: len(h.all("turn.end", kid)) == 3, 30)
+
+        # A revoke in the parent's pane reaches it, in its worktree
+        h.call("grant", sid=own, path=other, access="none")
+        grants = h.call("grants", sid=kid)
+        t.check(norm(os.path.join(tree, "other")) not in
+                [norm(g["path"]) for g in grants.get("grants", [])], f"revoked: {grants}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+
 # Terminals: term.open and its commands (ptyhost.cpp), each with
 # "prospero --tty-probe" for its shell, a stand-in that answers commands
 
@@ -16680,10 +22121,18 @@ def vtplain(data):
 
 
 def ttyprobe(t):
-    """[terminal] shell set to this harness's own --tty-probe. On Windows
-    it is a copy that runs as a console program, which ConPTY attaches,
-    as it never does a GUI program: the same image with its subsystem,
-    in the PE header (offset 0x3c, then 92), changed from 2 to 3."""
+    """[terminal] shell set to this harness's own --tty-probe (probeexe)."""
+    exe = probeexe(t)
+    # Quoted as a word of its own, and so the whole value too
+    t.host.write(t.config, (t.host.read(t.config) or "") +
+                 f'[terminal]\nshell = "\\"{exe}\\" --tty-probe"\n')
+
+
+def probeexe(t):
+    """This harness, to run as --tty-probe. On Windows it is a copy that
+    runs as a console program, which ConPTY attaches, as it never does a
+    GUI program: the same image with its subsystem, in the PE header
+    (offset 0x3c, then 92), changed from 2 to 3."""
     if isinstance(t.host, XpHost):
         raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
     exe = getattr(t.host, "exe", None) or t.host.prospero
@@ -16700,15 +22149,14 @@ def ttyprobe(t):
                       f"if [ \"$(od -An -tu1 -j$at -N1 {probe} | tr -d ' ')\" = 2 ]; then "
                       f"printf '\\003' | dd of={probe} bs=1 seek=$at conv=notrunc 2>/dev/null; fi")
         exe = probe
-    # Quoted as a word of its own, and so the whole value too
-    t.host.write(t.config, (t.host.read(t.config) or "") +
-                 f'[terminal]\nshell = "\\"{exe}\\" --tty-probe"\n')
+    return exe
 
 
 class Tty:
     """A terminal of term.open: its output gathered in order, and acked
     every ackevery bytes and when no more has come (after slow seconds
-    each time), or not at all while hold. Records may be lost on purpose (dropafter, the first at
+    each time), with idle only once none has come for idle seconds, or
+    not at all while hold. Records may be lost on purpose (dropafter, the first at
     or past that offset), and a gap asks for output again (resend)."""
 
     def __init__(self, t, h, sid, cols=80, rows=24, **kw):
@@ -16731,6 +22179,8 @@ class Tty:
         self.resends = 0
         self.ackevery = 0
         self.slow = 0.0
+        self.idle = 0.0      # seconds with no output before an ack of what came
+        self.lastat = 0.0    # when output last came
         self.hold = False
         self.dropafter = None
         self.dropped = 0
@@ -16766,6 +22216,7 @@ class Tty:
             self.busy.append(ev["busy"])
         elif name == "term":
             self.records += 1
+            self.lastat = time.monotonic()
             off = ev["off"]
             data = base64.b64decode(ev["data"])
             self.window = max(self.window, off + len(data) - self.acked)
@@ -16801,18 +22252,25 @@ class Tty:
             with self.h.cond:
                 evs = self.h.events[self.at:]
                 self.at = len(self.h.events)
-                if not evs:
-                    left = deadline - time.monotonic()
+                now = time.monotonic()
+                quiet = (self.idle and not self.hold and len(self.data) > self.acked
+                         and now >= self.lastat + self.idle)
+                if not evs and not quiet:
+                    left = deadline - now
                     if left <= 0:
                         tail = bytes(self.data[-300:])
                         raise Failure(f"timed out waiting for {what}; "
                                       f"{len(self.data)} bytes, the last {tail!r}")
-                    self.h.cond.wait(min(left, 0.25))
+                    wait = 0.25
+                    if self.idle and len(self.data) > self.acked:
+                        wait = max(0.01, self.lastat + self.idle - now)
+                    self.h.cond.wait(min(left, wait))
                     continue
             for ev in evs:
                 self.step(ev)
-            if not self.hold and len(self.data) > self.acked:
-                self.later()  # all there is for now
+            # All there is for now: at once, or with idle once none comes
+            if not self.hold and len(self.data) > self.acked and (not self.idle or quiet):
+                self.later()
 
     def line(self, prefix, timeout=20):
         """The next whole line of output that starts with prefix."""
@@ -16913,6 +22371,9 @@ def term_basic(t):
         got = tt.line("winch ")
         t.check(got == "winch 120x40", got)
 
+        # Windows takes a process born within 200 ms of the shell as part
+        # of it (a launcher's), and a fast host gets this far sooner
+        time.sleep(0.3)
         tt.type("busy 2500\n")
         tt.pump(lambda x: 1 in x.busy, 10, "term.busy 1")
         tt.line("busy done", 10)
@@ -16935,7 +22396,10 @@ def term_basic(t):
 @scenario(bound=90, alone=True)
 def term_flood(t):
     """10 MiB through a terminal to a slow acker arrive byte for byte,
-    with no more than the window unacked at any time."""
+    with no more than the window unacked at any time, and the window
+    used: the acker waits for three quarters of it, else for the output
+    to stop, so that a producer slowed by a loaded machine (CI) cannot
+    end the rounds early, while an engine that stops short still does."""
     ttyprobe(t)
     h = t.headless()
     try:
@@ -16943,7 +22407,8 @@ def term_flood(t):
         tt = Tty(t, h, sid)
         tt.line("probe ready")
         n = 10 << 20
-        tt.ackevery = 1 << 20  # past the window: acks only once it stops
+        tt.ackevery = TERM_WINDOW * 3 // 4 + 1
+        tt.idle = 0.5
         tt.slow = 0.02
         start = len(tt.text)
         tt.type(f"flood {n}\n")
@@ -16963,6 +22428,9 @@ def term_flood(t):
                 f"{tt.dups} records again, {tt.resends} resends")
         t.check(tt.window > TERM_WINDOW * 3 // 4, f"the window never filled: {tt.window}")
         t.note(f"{tt.records} records, window {tt.window}")
+        st = h.call("status")
+        t.check(st.get("screens") == 1 and st.get("fed") == len(tt.data),
+                f"the engine's screen was fed {st.get('fed')} of {len(tt.data)}: {st}")
         tt.type("exit 0\n")
         t.check(tt.ended().get("code") == 0, "exit 0")
     finally:
@@ -17002,6 +22470,9 @@ def term_resend(t):
         t.check(floodof(tt, start, n) == floodbytes(n), "the flood is whole")
         t.check(tt.window <= TERM_WINDOW, f"{tt.window} bytes unacked at once")
         t.check(tt.end is None, f"no end: {tt.end}")
+        st = h.call("status")
+        t.check(st.get("fed") == len(tt.data),
+                f"the screen was fed once, all of it: {st.get('fed')} of {len(tt.data)}")
     finally:
         h.close()
 
@@ -17021,7 +22492,12 @@ def term_close(t):
         tt.line("hup set")
         pid = int(tt.line("nohup ")[6:])
         h.send("term.close", tid=tt.tid)
-        t.check(waitfile(t, hup) == "hup\n", "the shell got SIGHUP")
+        # The probe's handler creates the file, then writes to it: wait
+        # for what it writes, not for the file
+        deadline = time.monotonic() + 5
+        while (got := t.host.read(hup)) != "hup\n" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        t.check(got == "hup\n", f"the shell got SIGHUP: {got!r}")
         t.check(t.host.alive(pid), "what ignored the hang-up lives on")
         t.host.killpid(pid)
         count = tt.records
@@ -17133,6 +22609,270 @@ def term_refused(t):
         h.close()
 
 
+
+def probeargs(words):
+    """--tty-probe's "args" line for these words: each in brackets, with
+    controls, brackets and backslash as \\xHH."""
+    def esc(w):
+        out = []
+        for b in w.encode():
+            if b < 0x20 or b == 0x7f or b in b"[]\\":
+                out.append(f"\\x{b:02x}")
+            else:
+                out.append(chr(b))
+        return "".join(out).encode("latin-1").decode("utf-8")
+    return "args" + "".join(f" [{esc(w)}]" for w in words)
+
+
+def editready(tt, timeout=20):
+    """Waits for the editor, a probe, to start, past whatever the login
+    shell or the OSC 1 before it wrote."""
+    tt.pump(lambda x: b"probe ready\n" in x.text, timeout, "probe ready")
+    tt.cur = tt.text.index(b"probe ready\n") + len(b"probe ready\n")
+
+
+def editbin(t, names=("vi", "hx")):
+    """A folder of editors by these names, links to this harness, whose
+    --tty-probe stands in for one."""
+    bindir = t.host.join(t.base, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    for name in names:
+        os.symlink(t.host.prospero, os.path.join(bindir, name))
+    return bindir
+
+
+def editargs(t, tt, want):
+    tt.type("args\n")
+    got = tt.line("args")
+    t.check(got == probeargs(want), f"args {got!r}, wanted {probeargs(want)!r}")
+
+
+@scenario(bound=60, posix=True)
+def term_edit(t):
+    """term.open's edit runs an editor on a file in a terminal, with the
+    preset's arguments ahead of the path, which no shell parses: blanks,
+    quotes, $ and a newline arrive whole. OSC 1 names it, the request's
+    variables are gone, and its exit is the terminal's. A template takes
+    {file} and {line}, and an editor missing where it says runs by its
+    name on the login shell's PATH."""
+    bindir = editbin(t)
+    vi = t.host.join(bindir, "vi")
+    hx = t.host.join(bindir, "hx")
+    # The profile puts the editors first on PATH, for the rebased one
+    t.host.write(t.host.join(t.home, ".profile"),
+                 f"PATH='{bindir}':$PATH; export PATH\n")
+    h = t.headless(env={"SHELL": "/bin/sh", "VISUAL": "", "EDITOR": ""})
+    try:
+        sid = termsession(t, h)
+        path = t.host.join(t.work, "a b'c\"$d\ne.txt")
+        t.host.write(path, "x\n")
+        tt = Tty(t, h, sid, edit={"path": path, "line": 12, "editor": f"'{vi}' --tty-probe"})
+        argv = tt.reply.get("argv")
+        t.check(argv and argv[-1] == "--tty-edit", f"argv {argv}")
+        t.check("editor" not in tt.reply, f"no editor in the reply: {tt.reply}")
+        t.check(samedir(t, tt.reply.get("cwd"), t.work), f"cwd {tt.reply.get('cwd')}")
+        editready(tt)
+        t.check(b"\x1b]1;vi\x07" in tt.data, f"OSC 1 vi: {bytes(tt.data[:300])!r}")
+        editargs(t, tt, ["--tty-probe", "+12", path])
+        tt.type("env PROSPERO_EDIT_FILE\n")
+        got = tt.line("env PROSPERO_EDIT_FILE")
+        t.check(got == "env PROSPERO_EDIT_FILE unset", got)
+        tt.type("cwd\n")
+        got = tt.line("cwd ")
+        t.check(samedir(t, got[4:], t.work), got)
+        tt.type("exit 3\n")
+        end = tt.ended()
+        t.check(end.get("code") == 3, f"term.end {end}")
+
+        # hx takes path:line:col
+        tt = Tty(t, h, sid, edit={"path": path, "line": 12, "col": 3,
+                                  "editor": f"'{hx}' --tty-probe"})
+        editready(tt)
+        t.check(b"\x1b]1;hx\x07" in tt.data, f"OSC 1 hx: {bytes(tt.data[:300])!r}")
+        editargs(t, tt, ["--tty-probe", f"{path}:12:3"])
+        tt.type("exit 0\n")
+        t.check(tt.ended().get("code") == 0, "exit 0")
+
+        # A template, with {file} and {line}
+        tt = Tty(t, h, sid, edit={"path": path, "line": 12,
+                                  "template": f"'{vi}' --tty-probe --at {{file}}:{{line}}"})
+        editready(tt)
+        editargs(t, tt, ["--tty-probe", "--at", f"{path}:12"])
+        tt.type("exit 0\n")
+        t.check(tt.ended().get("code") == 0, "exit 0")
+
+        # Not where it says: vi by its name, on the profile's PATH
+        tt = Tty(t, h, sid, edit={"path": path, "line": 7,
+                                  "editor": "/nonexistent/vi --tty-probe"})
+        editready(tt)
+        editargs(t, tt, ["--tty-probe", "+7", path])
+        tt.type("exit 0\n")
+        t.check(tt.ended().get("code") == 0, "exit 0")
+    finally:
+        h.close()
+
+
+@scenario(bound=60, posix=True)
+def term_edit_profile(t):
+    """With no editor given, the host's own runs: $VISUAL as the login
+    shell's profile sets it, bash's interactive ~/.bashrc too (-i); with
+    none on PATH, the terminal says so and ends with 127. An empty PATH
+    entry never runs a vi in the session's folder."""
+    bindir = editbin(t)
+    vi = t.host.join(bindir, "vi")
+    hx = t.host.join(bindir, "hx")
+    path = t.host.join(t.work, "f.txt")
+    t.host.write(path, "x\n")
+    profile = t.host.join(t.home, ".profile")
+    t.host.write(profile, f"VISUAL=\"'{vi}' --tty-probe\"; export VISUAL\n")
+    env = {"SHELL": "/bin/sh", "VISUAL": "", "EDITOR": ""}
+    h = t.headless(env=env)
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid, edit={"path": path, "line": 3})
+        editready(tt)
+        editargs(t, tt, ["--tty-probe", "+3", path])
+        tt.type("exit 0\n")
+        t.check(tt.ended().get("code") == 0, "exit 0")
+    finally:
+        h.close()
+
+    if os.path.exists("/bin/bash"):
+        # Behind Ubuntu's guard, which only an interactive shell passes
+        t.host.write(t.host.join(t.home, ".bashrc"),
+                     "case $- in *i*) ;; *) return;; esac\n"
+                     f"VISUAL=\"'{hx}' --tty-probe\"; export VISUAL\n")
+        t.host.write(t.host.join(t.home, ".bash_profile"), ". ~/.bashrc\n")
+        h = t.headless(env=dict(env, SHELL="/bin/bash",
+                                BASH_SILENCE_DEPRECATION_WARNING="1"))
+        try:
+            sid = termsession(t, h)
+            tt = Tty(t, h, sid, edit={"path": path, "line": 3})
+            editready(tt)
+            editargs(t, tt, ["--tty-probe", f"{path}:3"])
+            tt.type("exit 0\n")
+            t.check(tt.ended().get("code") == 0, "exit 0")
+        finally:
+            h.close()
+    else:
+        t.note("no /bin/bash: its -i case skipped")
+
+    # An empty PATH entry, which sh takes as the session's folder, where
+    # a vi waits: the one found on PATH's full-path entries runs
+    t.host.write(t.host.join(t.work, "vi"), "#!/bin/sh\necho planted; exit 9\n")
+    os.chmod(t.host.join(t.work, "vi"), 0o755)
+    t.host.write(profile, f"PATH=\":{bindir}:$PATH\"; export PATH\n"
+                          "VISUAL='vi --tty-probe'; export VISUAL\n")
+    h = t.headless(env=env)
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid, edit={"path": path, "line": 3})
+        editready(tt)
+        editargs(t, tt, ["--tty-probe", "+3", path])
+        tt.type("exit 0\n")
+        t.check(tt.ended().get("code") == 0, "exit 0")
+        t.check(b"planted" not in tt.data, f"output {bytes(tt.data[-300:])!r}")
+    finally:
+        h.close()
+        os.remove(t.host.join(t.work, "vi"))
+
+    # No editor at all: PATH set after the system's profile (macOS's
+    # path_helper puts /usr/bin, and its vi, back)
+    empty = t.host.join(t.base, "empty")
+    os.makedirs(empty, exist_ok=True)
+    t.host.write(profile, f"PATH='{empty}'; export PATH; unset VISUAL EDITOR\n")
+    h = t.headless(env=env)
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid, edit={"path": path, "line": 3})
+        end = tt.ended()
+        t.check(end.get("code") == 127, f"term.end {end}")
+        t.check(b"no editor here" in tt.data, f"output {bytes(tt.data[-300:])!r}")
+    finally:
+        h.close()
+
+
+@scenario(bound=60)
+def term_edit_windows(t):
+    """On Windows the editor is found up front with PATHEXT, by its path
+    or its name (vi.cmd), and runs through cmd.exe by its full path, the
+    file's path quoted with backslashes; the reply names it. A path that
+    holds %, or U+FF02, is refused, as are an editor that is nowhere and
+    one after VAR=value."""
+    if not t.host.windows:
+        raise Skip("Windows only (term_edit on POSIX)")
+    probe = probeexe(t).replace("/", "\\")
+    bindir = t.host.join(t.base, "bin")
+    t.host.mkdir(bindir)
+    # The probe stays off PATH, where plain vi would find vi.exe first
+    t.host.write(t.host.join(bindir, "vi.cmd"), f'@"{probe}" --tty-probe %*\r\n')
+    system = "C:\\Windows\\System32;C:\\Windows"
+    winbin = bindir.replace("/", "\\")
+    h = t.headless(env={"PATH": f"{winbin};{system}", "VISUAL": "", "EDITOR": ""})
+    try:
+        sid = termsession(t, h)
+        path = t.host.join(t.work, "a b.txt")
+        t.host.write(path, "x\n")
+        winpath = path.replace("/", "\\")
+        for editor in [t.host.join(bindir, "vi.cmd").replace("/", "\\"), "vi"]:
+            tt = Tty(t, h, sid, cols=400, edit={"path": path, "line": 12, "editor": editor})
+            t.check(tt.reply.get("editor") == "vi", f"reply {tt.reply}")
+            tt.line("probe ready")
+            editargs(t, tt, ["--tty-probe", "+12", winpath])
+            tt.type("exit 0\n")
+            t.check(tt.ended().get("code") == 0, f"{editor}: exit 0")
+        bad = t.host.join(t.work, "100%.txt")
+        r = h.call("term.open", sid=sid, cols=80, rows=24, edit={"path": bad, "editor": "vi"})
+        t.check(not r.get("ok") and "cmd.exe" in r.get("err", ""), f"a path with %: {r}")
+        # A fullwidth quote, which an ANSI editor gets as " (WorstFit)
+        bad = t.host.join(t.work, "a＂ +!calc ＂.txt")
+        r = h.call("term.open", sid=sid, cols=80, rows=24, edit={"path": bad, "editor": "vi"})
+        t.check(not r.get("ok") and "Windows may pass" in r.get("err", ""),
+                f"a path with U+FF02: {r}")
+        # cmd.exe takes no VAR=value words
+        r = h.call("term.open", sid=sid, cols=80, rows=24,
+                   edit={"path": path, "editor": "FOO=1 vi"})
+        t.check(not r.get("ok") and "VAR=value" in r.get("err", ""), f"FOO=1 vi: {r}")
+    finally:
+        h.close()
+
+    h = t.headless(env={"PATH": system, "VISUAL": "", "EDITOR": ""})
+    try:
+        sid = termsession(t, h)
+        r = h.call("term.open", sid=sid, cols=80, rows=24,
+                   edit={"path": t.host.join(t.work, "a b.txt"), "editor": "nosuchedit"})
+        t.check(not r.get("ok") and "no editor found here: nosuchedit" in r.get("err", ""),
+                f"a missing editor: {r}")
+    finally:
+        h.close()
+
+
+@scenario(bound=15)
+def term_edit_refused(t):
+    """term.open refuses an edit that is not an object, a relative path,
+    and both an editor and a template; with no ConPTY (XP), term_refused's
+    error comes first."""
+    h = t.headless()
+    try:
+        sid = termsession(t, h)
+        path = t.host.join(t.work, "f.txt")
+        cases = [
+            ("f.txt", "edit must be an object"),
+            ({"path": "f.txt"}, "edit.path must be an absolute path"),
+            ({"path": path, "editor": "vi", "template": "vi {file}"},
+             "edit: give editor or template, not both"),
+            ({"path": path, "line": "12"}, "edit.line must be a number"),
+        ]
+        for edit, want in cases:
+            r = h.call("term.open", sid=sid, cols=80, rows=24, edit=edit)
+            if isinstance(t.host, XpHost):
+                t.check(not r.get("ok") and "1809" in r.get("err", ""), f"term.open: {r}")
+            else:
+                t.check(not r.get("ok") and r.get("err") == want, f"{edit!r}: {r}")
+        t.check(h.call("status").get("terms") == 0, "no terminal")
+    finally:
+        h.close()
+
 # The soak: sessions under 10% random faults for a while
 
 def soak(host, minutes, workers):
@@ -17183,6 +22923,1658 @@ def soak(host, minutes, workers):
     for p in problems[:20]:
         print("  " + p)
     return not problems
+
+
+# read_terminal: the agent reads the session's terminals, through the
+# engine's own screen of each, with what was typed at password prompts
+# hidden
+
+def readsession(t, h, cwd=None, attended=True):
+    return h.call("new", cwd=cwd or t.work, model=t.model, endpoint="fake",
+                  attended=attended)["sid"]
+
+
+def turnof(h, sid, text="go", timeout=30):
+    """Prompt a session and wait for its turn's end: the turn's events."""
+    def mine():
+        return [e for e in h.events if e.get("sid") == sid]
+    with h.cond:
+        before = sum(1 for e in mine() if e.get("ev") == "turn.end")
+    h.send("prompt", sid=sid, text=text)
+    deadline = time.monotonic() + timeout
+    with h.cond:
+        while True:
+            evs = mine()
+            ends = [i for i, e in enumerate(evs) if e.get("ev") == "turn.end"]
+            if len(ends) > before:
+                start = ends[before - 1] + 1 if before else 0
+                return evs[start:ends[before] + 1]
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Failure(f"timed out waiting for the turn; saw "
+                              f"{compact([e.get('ev') for e in evs])}")
+            h.cond.wait(left)
+
+
+def toolends(evs):
+    return [e for e in evs if e.get("ev") == "tool.end"]
+
+
+def saidin(evs):
+    """The visible text of a turn's assistant messages."""
+    return "".join(b.get("text", "") for e in evs if e.get("ev") == "assistant"
+                   for b in e.get("blocks", []) if b.get("t") == "text")
+
+
+@scenario(bound=40)
+def read_terminal(t):
+    """read_terminal lists the session's terminals newest first, reads the
+    one used last by default, a tab's last lines, a title as its label,
+    a full-screen program's screen, and says when nothing is new."""
+    ttyprobe(t)
+    h = t.headless()
+    try:
+        sid = readsession(t, h)
+        one = Tty(t, h, sid)
+        one.line("probe ready")
+        one.type("lines 150\r")
+        one.line("line 150")
+        two = Tty(t, h, sid)
+        two.line("probe ready")
+        two.type("title build box\r")
+        two.type("say \x1b[?1049hfullscreen\r")
+        two.pump(lambda x: b"fullscreen" in x.text, 10, "the full screen")
+        one.type("say hello there\r")
+        one.line("hello there")
+        st = h.call("status")
+        t.check(st.get("screens") == 2, f"two screens: {st}")
+        ends = toolends(turnof(h, sid))
+        statuses = [e.get("status") for e in ends]
+        t.check(statuses == ["ok", "ok", "error", "ok"], f"statuses {statuses}")
+        first, second, third, fourth = [e.get("text", "") for e in ends]
+        t.check(first.find(f"terminal {two.tid}: build box") <
+                first.find(f"terminal {one.tid}:") and "at its prompt" in first,
+                f"newest first, the title its label: {first[:300]!r}")
+        t.check(f"Terminal {one.tid}, its last lines:" in first and
+                "hello there" in first and "line 150" in first and
+                "line 40\n" not in first, f"the last 100 lines of the one used last: {first[-400:]!r}")
+        t.check("fullscreen" in second and "full-screen program" in second and
+                "line 150" not in second, f"tab 2's screen: {second!r}")
+        t.check("No terminal 9 is among them" in third, f"no such tab: {third!r}")
+        t.check("no new output since you last read it" in fourth,
+                f"nothing new: {fourth[-200:]!r}")
+    finally:
+        h.close()
+
+
+@scenario(conf={"_extra": "[endpoint stored]\nurl = http://127.0.0.1:9/v1\n"
+                          "key = literal-config-secret\n"
+                          "[endpoint viaenv]\nurl = http://127.0.0.1:9/v1\n"
+                          "key = env:PROSPERO_TERMKEY\n"}, bound=40)
+def read_terminal_secret(t):
+    """What was typed at a password prompt is hidden wherever it shows,
+    a program's slip included; a line typed ahead of the prompt too
+    (POSIX); a short one only as a whole word; secret settings' values
+    too; and secrets are hidden before lines are cut."""
+    ttyprobe(t)
+    h = t.headless(env={"PROSPERO_TERMKEY": "env-config-secret-9"})
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid)
+        tt.line("probe ready")
+        tt.type("pass\r")
+        tt.pump(lambda x: b"Password: " in x.text, 10, "the prompt")
+        tt.type("hunter2-secret\r")
+        tt.line("pass got")
+        tt.type("say my pw is hunter2-secret, again\r")
+        tt.line("my pw is")
+        # A short secret, hidden only where it stands as a word
+        tt.type("pass\r")
+        tt.pump(lambda x: x.text.count(b"Password: ") >= 2, 10, "the second prompt")
+        tt.type("abcd\r")
+        tt.pump(lambda x: x.text.count(b"pass got") >= 2, 10, "the second answer")
+        tt.type("say abcdef abcd xabcdx\r")
+        tt.line("abcdef")
+        tt.type("env PROSPERO_TERMKEY\r")
+        tt.line("env PROSPERO_TERMKEY")
+        tt.type("say literal-config-secret\r")
+        tt.line("literal-config")
+        if not t.host.windows:
+            # Cut at READ_LINEMAX (2000) bytes, the secret across the cut
+            # (ConPTY repaints a long line as rows, which line() can't match)
+            tt.type("say " + "x" * 1995 + "hunter2-secret\r")
+            tt.line("x" * 100)
+            # Typed ahead, echoed, while the program had not yet turned
+            # echo off: learned once it did
+            tt.type("cooked\r")
+            tt.line("cooked")
+            tt.type("pass 600\rtyped-ahead-pw\r")
+            tt.pump(lambda x: b"pass got typed" in x.text, 10, "the typed-ahead answer")
+        ends = toolends(turnof(h, sid))
+        text = ends[0].get("text", "") if ends else ""
+        t.check(ends and ends[0].get("status") == "ok", f"read: {ends}")
+        for leak in ["hunter2-secret", "literal-config-secret", "env-config-secret-9",
+                     "typed-ahead-pw", "hunte", " abcd "]:
+            t.check(leak not in text, f"{leak!r} shows: {text[-1500:]!r}")
+        t.check("pass got [hidden]" in text and "my pw is [hidden], again" in text,
+                f"hidden where it shows: {text[:800]!r}")
+        t.check("abcdef [hidden] xabcdx" in text, f"a short one as a word only: {text!r}")
+        t.check("PROSPERO_TERMKEY=[hidden]" in text, f"an env: setting's value: {text!r}")
+        t.check("secrets are hidden" in text, f"the count is told: {text[-300:]!r}")
+        t.check(t.host.windows or "x" * 1995 + "[hidden"[:5] in text,
+                f"cut after hiding: {text[-2200:-2000]!r}")
+        if not t.host.windows:
+            t.check("pass got typed" not in text or "pass got [hidden]" in text,
+                    "typed ahead, hidden")
+    finally:
+        h.close()
+
+
+@scenario(bound=40)
+def read_terminal_root(t):
+    """A subagent reads its root's terminals; a session of its own in
+    another folder sees none of them."""
+    ttyprobe(t)
+    h = t.headless()
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid)
+        tt.line("probe ready")
+        tt.type("say the root's own tab\r")
+        tt.line("the root's own tab")
+        turnof(h, sid, text="root", timeout=40)
+        kids = [e for e in h.all("tool.end") if e.get("sid") != sid]
+        t.check(kids and "the root's own tab" in kids[0].get("text", ""),
+                f"the subagent read it: {kids}")
+        other = t.host.join(t.base, "elsewhere")
+        t.host.mkdir(other)
+        osid = readsession(t, h, cwd=other)
+        ends = toolends(turnof(h, osid, text="other"))
+        t.check(ends and "no Terminal tabs open" in ends[0].get("text", ""),
+                f"another session sees none: {ends}")
+    finally:
+        h.close()
+
+
+@scenario(bound=60)
+def read_terminal_loop(t):
+    """Reading a terminal again and again with nothing new is stopped as
+    a loop, as any repeated call is."""
+    ttyprobe(t)
+    h = t.headless()
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid)
+        tt.line("probe ready")
+        ends = toolends(turnof(h, sid, timeout=50))
+        st = [e.get("status") for e in ends]
+        t.check(st == ["ok"] * 6 + ["error"], f"statuses {st}")
+        t.check("already made 4 times" in ends[-1].get("text", ""), f"loop: {ends[-1]}")
+    finally:
+        h.close()
+
+
+@scenario(bound=30)
+def read_terminal_off(t):
+    """With [terminal] agent off, no session is offered read_terminal and
+    the engine keeps no screens."""
+    ttyprobe(t)
+    t.host.write(t.config, t.host.read(t.config) + "agent = false\n")  # [terminal]
+    h = t.headless()
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid)
+        tt.line("probe ready")
+        t.check(h.call("status").get("screens") == 0, "no screens")
+        evs = turnof(h, sid)
+        ends = toolends(evs)
+        t.check(ends and "is not available" in ends[0].get("text", ""), f"unknown: {ends}")
+        said = saidin(evs)
+        t.check("Tools: " in said and "read_terminal" not in said, f"not offered: {said!r}")
+    finally:
+        h.close()
+
+
+@scenario(bound=40)
+def read_terminal_replay(t):
+    """A session offered read_terminal keeps it when it opens again, and
+    one born without it (unattended) never gains it."""
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
+    h = t.headless()
+    try:
+        sid = readsession(t, h)
+        plain = readsession(t, h, attended=False)
+    finally:
+        h.close()
+    h = t.headless()
+    try:
+        for s, want in [(sid, True), (plain, False)]:
+            t.check(h.call("open", sid=s).get("ok") == 1, "reopened")
+            evs = turnof(h, s)
+            said = saidin(evs)
+            t.check("Tools: " in said and
+                    ("read_terminal" in said.split("Tools: ")[-1]) == want,
+                    f"offered {want}: {said!r}")
+    finally:
+        h.close()
+
+
+def waitstatus(t, h, key, want, within=5):
+    """status's key once it is want, else a failed check."""
+    deadline = time.monotonic() + within
+    while True:
+        got = h.call("status").get(key)
+        if got == want or time.monotonic() >= deadline:
+            t.check(got == want, f"status {key} {got}, wanted {want}")
+            return got
+        time.sleep(0.05)
+
+
+def sessevs(h, sid):
+    with h.cond:
+        return [e for e in h.events if e.get("sid") == sid]
+
+
+@scenario(bound=60)
+def term_kept(t):
+    """An ended terminal's screen is kept for read_terminal: term.close
+    frees it, as does a hang-up of all; when every slot is taken, a new
+    terminal takes the kept one unused longest. One closed while it ran
+    keeps nothing."""
+    ttyprobe(t)
+    h = t.headless()
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        tt.line("probe ready")
+        tt.type("exit 0\n")
+        tt.ended()
+        waitstatus(t, h, "kept", 1)
+        h.send("term.close", tid=tt.tid)
+        waitstatus(t, h, "kept", 0)
+
+        tt = Tty(t, h, sid)
+        tt.line("probe ready")
+        h.send("term.close", tid=tt.tid)  # while it runs
+        time.sleep(0.5)
+        waitstatus(t, h, "kept", 0)
+        waitstatus(t, h, "terms", 0)
+
+        # More ended terminals than slots (32)
+        first = None
+        for i in range(34):
+            tt = Tty(t, h, sid)
+            first = first or tt.tid
+            tt.line("probe ready")
+            tt.type("exit 0\n")
+            tt.ended()
+            waitstatus(t, h, "kept", min(i + 1, 32))
+        st = h.call("status")
+        t.check(st.get("kept") == 32 and st.get("screens") == 32, f"status {st}")
+        h.send("term.close", tid=first)  # evicted already: nothing
+        h.send("term.close", tid=first + 2)
+        waitstatus(t, h, "kept", 31)
+        h.send("term.close", all=True)
+        waitstatus(t, h, "kept", 0)
+    finally:
+        h.close()
+
+
+def marksof(tt, b=False):
+    """The marks in a tab's output that carry its nonce, in order, each
+    without it: "A", "C", "D", "D;3"; "B" too if b."""
+    nonce = tt.reply.get("nonce")
+    out = []
+    for m in re.finditer(rb"\x1b\]133;([^\x07\x1b]*)(?:\x07|\x1b\\)", bytes(tt.data)):
+        fields = m.group(1).decode(errors="replace").split(";")
+        if nonce and f"nonce={nonce}" in fields[1:] and (b or fields[0] != "B"):
+            out.append(";".join(f for f in fields if not f.startswith("nonce=")))
+    return out
+
+
+def cwdsof(tt):
+    """The folders in a tab's OSC 7s that carry its nonce, decoded, in
+    order; on Windows /C:/x as C:/x."""
+    nonce = tt.reply.get("nonce")
+    out = []
+    for m in re.finditer(rb"\x1b\]7;file://[^/\x07\x1b]*(/[^\x07\x1b]*)\?nonce=([0-9a-f]*)"
+                         rb"(?:\x07|\x1b\\)", bytes(tt.data)):
+        if nonce and m.group(2).decode() == nonce:
+            path = urllib.parse.unquote_to_bytes(m.group(1)).decode(errors="replace")
+            if re.match(r"/[A-Za-z]:", path):
+                path = path[1:]
+            out.append(path)
+    return out
+
+
+def promptsof(tt):
+    """What each prompt drew between its A and its B, escapes taken out."""
+    nonce = tt.reply.get("nonce")
+    a = f"\x1b]133;A;nonce={nonce}\x07".encode()
+    b = f"\x1b]133;B;nonce={nonce}\x07".encode()
+    out = []
+    for m in re.finditer(re.escape(a) + rb"(.*?)" + re.escape(b), bytes(tt.data), re.S):
+        text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|[\r\x08]", b"",
+                      m.group(1))
+        out.append(text.decode(errors="replace"))
+    return out
+
+
+def markfolder(tt, path, timeout=20):
+    """cd to path at the prompt: the prompt after it says so by OSC 7."""
+    promptwait(tt, timeout)
+    have = len(cwdsof(tt))
+    if tt.reply.get("kind") == "ps":
+        q = path.replace("'", "''")
+        tt.type(f"Set-Location -LiteralPath '{q}'\r")
+    else:
+        # $'...', so that a control character isn't a key to the editor
+        q = "".join(c if c.isalnum() or c in "/._- %?#" else f"\\x{ord(c):02x}" for c in path)
+        tt.type(f"cd $'{q}'\r")
+    tt.pump(lambda x: len(cwdsof(x)) > have and marksof(x)[-1:] == ["A"], timeout, "a folder")
+    got = cwdsof(tt)[-1]
+    tt.t.check(samedir(tt.t, got, path), f"cd {path!r}: OSC 7 says {got!r}")
+
+
+def markline(tt, prefix, timeout=20):
+    """The next line of output starting with prefix, the marks taken out
+    (a command's output follows its C on the same line)."""
+    found = []
+
+    def has(x):
+        start = getattr(x, "mcur", 0)
+        text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]", b"",
+                      bytes(x.data[start:]))
+        for line in text.split(b"\n")[:-1]:
+            line = line.replace(b"\r", b"").decode(errors="replace")
+            if line.startswith(prefix):
+                found.append(line)
+                x.mcur = len(x.data)
+                return True
+        return False
+    tt.pump(has, timeout, repr(prefix))
+    return found[0]
+
+
+def markwait(tt, n, timeout=20):
+    """The tab's marks, once it has n of them."""
+    tt.pump(lambda x: len(marksof(x)) >= n, timeout, f"{n} marks")
+    return marksof(tt)
+
+
+def promptwait(tt, timeout=20):
+    """Until a prompt is drawn whole, through its B: typed sooner, the
+    line discipline may echo it into the prompt, before the line
+    editor takes the terminal (bash's readline sets it up first)."""
+    tt.pump(lambda x: marksof(x, True)[-2:] == ["A", "B"], timeout, "a prompt")
+
+
+def markrun(tt, line, want, timeout=20):
+    """Type a line at the prompt; the marks it leaves, through the next
+    prompt's A, must be want."""
+    promptwait(tt, timeout)
+    have = len(marksof(tt))
+    tt.type(line + "\r")
+    got = markwait(tt, have + len(want), timeout)[have:]
+    tt.t.check(got == want, f"{line!r}: marks {got}, want {want}")
+
+
+def shellbin(*names):
+    """The first of these programs found, else None."""
+    for n in names:
+        p = n if n.startswith("/") else shutil.which(n)
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+def hookhome(t, name, files):
+    """A home folder of startup files, for a tab's shell."""
+    home = t.host.join(t.base, name)
+    for rel, data in files.items():
+        path = t.host.join(home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        t.host.write(path, data)
+    return home
+
+
+def termconf(t, shell, extra=""):
+    t.host.write(t.config, (t.host.read(t.config) or "") +
+                 f"[terminal]\nshell = {shell}\n{extra}")
+
+
+def startorder(tt, prefix="user-"):
+    """The user's startup files' markers, in the order they ran."""
+    return re.findall(r"^" + prefix + r"(\w+)", bytes(tt.data).decode(errors="replace"),
+                      re.M)
+
+
+@scenario(bound=60, posix=True)
+def term_marks_zsh(t):
+    """A zsh tab runs the hooks around the user's startup files, in
+    zsh's order, login or not, from their ZDOTDIR as the environment or
+    their .zshenv sets it: marks with the tab's nonce at each prompt and
+    command, with its status; no nonce, nor our ZDOTDIR, for children."""
+    zsh = shellbin("/bin/zsh", "/usr/bin/zsh", "zsh")
+    if not zsh:
+        raise Skip("no zsh")
+    names = ["zshenv", "zprofile", "zshrc", "zlogin"]
+
+    def files(dot):
+        r = {f"{dot}/.{n}": f"echo user-{n} ZDOTDIR=${{ZDOTDIR-unset}}\n" for n in names}
+        r[f"{dot}/.zshrc"] += "PS1='p%# '\n"
+        return r
+    home = hookhome(t, "home", files("."))
+    zd = t.host.join(t.base, "zd")
+    hookhome(t, "zd", files("."))
+    termconf(t, f"{zsh} -l")
+    h = t.headless(env={"HOME": home, "ZDOTDIR": ""})
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        r = tt.reply
+        t.check(r.get("kind") == "sh", f"kind {r.get('kind')}")
+        t.check(re.fullmatch(r"[0-9a-f]{32}", r.get("nonce") or ""), f"nonce {r.get('nonce')}")
+        t.check(r.get("argv") == [zsh, "-l"], f"argv {r.get('argv')}")
+        t.check(markwait(tt, 1) == ["A"], f"marks {marksof(tt)}")
+        t.check(startorder(tt) == names, f"order {startorder(tt)}")
+        text = bytes(tt.data).decode(errors="replace")
+        t.check("ZDOTDIR=unset" in text and "terminal/hooks" not in text,
+                "the user's files see no ZDOTDIR")
+        markrun(tt, "echo hi", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        markrun(tt, "(exit 3)", ["C", "D;3", "A"])
+        markrun(tt, "false; true", ["C", "D;0", "A"])
+        # Its folder at each prompt (OSC 7), percent-encoded where it
+        # must be; B where each prompt ends, once in PS1
+        t.check(cwdsof(tt)[:1] and samedir(t, cwdsof(tt)[0], t.work), f"folder {cwdsof(tt)}")
+        odd = os.path.join(t.base, "odd %?#\x01 dir")
+        os.makedirs(odd)
+        markfolder(tt, odd)
+        markfolder(tt, t.work)
+        t.check(set(promptsof(tt)) == {"p% "}, f"prompts {promptsof(tt)}")
+        tt.pump(lambda x: marksof(x, b=True)[-2:] == ["A", "B"], 20, "the prompt's B")
+        tt.type('echo "b=$(print -r -- "$PS1" | grep -o "133;B" | wc -l | tr -d " ")"\r')
+        got = markline(tt, "b=")
+        t.check(got.strip() == "b=1", f"B in PS1: {got}")
+        tt.type("zsh -c 'echo child:${PROSPERO_TERM_NONCE-none}:${ZDOTDIR-unset}'\r")
+        got = markline(tt, "child:")
+        t.check(got.strip() == "child:none:unset", got)
+        tt.type("echo hist:${HISTFILE-}\r")
+        got = markline(tt, "hist:")
+        t.check("terminal/hooks" not in got, got)
+        tt.type("exit 0\r")
+        tt.ended()
+
+        # Not a login shell: .zshenv, then .zshrc
+        h.close()
+        t.host.write(t.config, t.host.read(t.config).replace(f"{zsh} -l", zsh))
+        h = t.headless(env={"HOME": home, "ZDOTDIR": ""})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        t.check(startorder(tt) == ["zshenv", "zshrc"], f"order {startorder(tt)}")
+        markrun(tt, "true", ["C", "D;0", "A"])
+        tt.type("exit 0\r")
+        tt.ended()
+        h.close()
+
+        # The user's ZDOTDIR, from the environment: their files there,
+        # and theirs for a nested zsh
+        t.host.write(t.config, t.host.read(t.config).replace(f"shell = {zsh}", f"shell = {zsh} -l"))
+        h = t.headless(env={"HOME": home, "ZDOTDIR": zd})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        text = bytes(tt.data).decode(errors="replace")
+        t.check(startorder(tt) == names and text.count(f"ZDOTDIR={zd}") == 4,
+                f"from ZDOTDIR: {text[:400]!r}")
+        tt.type("zsh -c 'echo nested:$ZDOTDIR'\r")
+        got = markline(tt, "nested:")
+        t.check(got.strip() == f"nested:{zd}", got)
+        markrun(tt, "true", ["C", "D;0", "A"])
+        tt.type("exit 0\r")
+        tt.ended()
+        h.close()
+
+        # ZDOTDIR set by ~/.zshenv: the rest from there
+        t.host.write(t.host.join(home, ".zshenv"),
+                     f"echo user-zshenv\nZDOTDIR={zd}\n")
+        h = t.headless(env={"HOME": home, "ZDOTDIR": ""})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        text = bytes(tt.data).decode(errors="replace")
+        t.check(startorder(tt) == names and text.count(f"ZDOTDIR={zd}") == 3,
+                f"from .zshenv's ZDOTDIR: {text[:400]!r}")
+        tt.type("echo mine:$ZDOTDIR\r")
+        got = markline(tt, "mine:")
+        t.check(got.strip() == f"mine:{zd}", got)
+        tt.type("exit 0\r")
+        tt.ended()
+    finally:
+        h.close()
+
+
+@scenario(bound=90, posix=True)
+def term_marks_bash(t):
+    """A bash tab, each bash here (macOS's 3.2 by a DEBUG trap, 4.4 and
+    later by PS0), runs a login's startup files, then the hooks around
+    the user's PROMPT_COMMAND: one C for a line of commands, its status,
+    a bare D for an empty line, $_ kept, and logout."""
+    bashes = []
+    for b in ["/bin/bash", "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/usr/bin/bash"]:
+        if os.path.exists(b) and os.path.realpath(b) not in [os.path.realpath(x) for x in bashes]:
+            bashes.append(b)
+    if not bashes:
+        raise Skip("no bash")
+    home = hookhome(t, "home", {
+        ".bash_profile": "echo user-bash_profile\n. ~/.bashrc\n",
+        ".bashrc": "echo user-bashrc\nPS1='p$ '\nuserpc=0\n"
+                   "PROMPT_COMMAND='userpc=$((userpc+1))'\n"
+                   "export BASH_SILENCE_DEPRECATION_WARNING=1\n",
+    })
+    for i, bash in enumerate(bashes):
+        h = None
+        try:
+            t.host.write(t.config, re.sub(r"\[terminal\]\nshell = .*\n", "",
+                                          t.host.read(t.config) or ""))
+            termconf(t, f"{bash} -l")
+            h = t.headless(env={"HOME": home, "BASH_SILENCE_DEPRECATION_WARNING": "1"})
+            sid = termsession(t, h)
+            tt = Tty(t, h, sid)
+            r = tt.reply
+            t.check(r.get("kind") == "sh" and r.get("nonce"), f"{bash}: reply {r}")
+            argv = r.get("argv") or []
+            t.check(len(argv) == 3 and argv[:2] == [bash, "--init-file"] and
+                    argv[2].endswith("/bashrc"), f"{bash}: argv {argv}")
+            t.check(markwait(tt, 1) == ["A"], f"{bash}: marks {marksof(tt)}")
+            t.check(startorder(tt) == ["bash_profile", "bashrc"], f"{bash}: {startorder(tt)}")
+            tt.type("echo v=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}\r")
+            v = markline(tt, "v=").strip()[2:]
+            ps0 = tuple(int(x) for x in v.split(".")) >= (4, 4)
+            t.note(f"{bash} {v}: {'PS0' if ps0 else 'DEBUG trap'}")
+            markwait(tt, 4)
+            markrun(tt, "echo one; echo two", ["C", "D;0", "A"])
+            markrun(tt, "", ["D", "A"])
+            markrun(tt, "false", ["C", "D;1", "A"])
+            # A subshell alone is no simple command for the DEBUG trap
+            markrun(tt, "(exit 3)", ["C", "D;3", "A"] if ps0 else ["D", "A"])
+            markrun(tt, "echo zz", ["C", "D;0", "A"])
+            # Its folder at each prompt (OSC 7), and B where each ends,
+            # once in PS1
+            odd = os.path.join(t.base, f"odd{i} %?#\x01 dir")
+            os.makedirs(odd)
+            markfolder(tt, odd)
+            markfolder(tt, t.work)
+            # (the first has what was typed before it showed)
+            t.check(all(p.endswith("p$ ") for p in promptsof(tt)) and
+                    set(promptsof(tt)[1:]) == {"p$ "}, f"{bash}: prompts {promptsof(tt)}")
+            tt.type('echo "b=$(printf %s "$PS1" | grep -o "133;B" | wc -l | tr -d " ")"\r')
+            got = markline(tt, "b=")
+            t.check(got.strip() == "b=1", f"{bash}: B in PS1: {got}")
+            markrun(tt, "echo zz", ["C", "D;0", "A"])
+            tt.type('echo "last=$_ pc=$userpc"\r')
+            got = markline(tt, "last=")
+            t.check(got.startswith("last=zz pc="), f"{bash}: {got}")
+            pc = int(got.split("pc=")[1])
+            t.check(pc >= 7, f"{bash}: the user's PROMPT_COMMAND ran {pc} times")
+            tt.type('bash -c \'echo child:${PROSPERO_TERM_NONCE-none}${PROSPERO_TERM_LOGIN-}\'\r')
+            got = markline(tt, "child:")
+            t.check(got.strip() == "child:none", got)
+            tt.type("logout\r")
+            end = tt.ended()
+            t.check(end.get("code") == 0, f"{bash}: logout {end}")
+        finally:
+            if h:
+                h.close()
+
+
+@scenario(bound=120, posix=True)
+def builtin_term(t):
+    """bash (builtin) as the session's shell is its tabs' too, on macOS
+    and Linux: this program on the terminal (--bash --term), hooked as a
+    bash tab is, with the line editor, read -s, /dev/tty, ^C, a resize,
+    job control (^Z, fg, bg, notices, logout's warning) and exec; a
+    Close hangs it up and its jobs, its history saved, and what nohup
+    started or disown let go left running; a Kill ends all."""
+    builtinconf(t)
+    hist = t.host.join(t.base, "builtin-history")
+    home = hookhome(t, "home", {
+        ".bash_profile": "echo user-bash_profile\n. ~/.bashrc\n",
+        ".bashrc": f"echo user-bashrc\nPS1='p$ '\nHISTFILE='{hist}'\n",
+    })
+    h = t.headless(env={"HOME": home})
+    try:
+        builtinon(h)
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        r = tt.reply
+        t.check(r.get("kind") == "sh" and re.fullmatch(r"[0-9a-f]{32}", r.get("nonce") or ""),
+                f"reply {r}")
+        argv = r.get("argv") or []
+        t.check(len(argv) == 5 and argv[1:4] == ["--bash", "--term", "--init-file"] and
+                argv[4].endswith("/bashrc"), f"argv {argv}")
+        t.check(markwait(tt, 1) == ["A"], f"marks {marksof(tt)}")
+        t.check(startorder(tt) == ["bash_profile", "bashrc"], f"order {startorder(tt)}")
+        tt.type("echo v=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}\r")
+        got = markline(tt, "v=").strip()
+        t.check(got == "v=5.3", f"version {got}")
+        markwait(tt, 4)
+        markrun(tt, "echo one; echo two", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        markrun(tt, "false", ["C", "D;1", "A"])
+        markrun(tt, "(exit 3)", ["C", "D;3", "A"])
+        odd = os.path.join(t.base, "odd %?#\x01 dir")
+        os.makedirs(odd)
+        markfolder(tt, odd)
+        markfolder(tt, t.work)
+
+        # The line editor: a key moves the cursor back before the X
+        promptwait(tt)
+        tt.type("echo ed=abc\x02\x02X\r")
+        got = markline(tt, "ed=")
+        t.check(got.strip() == "ed=aXbc", f"line editor: {got}")
+
+        # read -s echoes nothing, and /dev/tty is the tab
+        promptwait(tt)
+        tt.type("read -s v; echo got=$v\r")
+        tt.pump(lambda x: marksof(x)[-1:] == ["C"], 20, "read -s running")
+        tt.type("hush42\r")
+        got = markline(tt, "got=")
+        t.check(got.strip() == "got=hush42", f"read -s: {got}")
+        t.check(bytes(tt.data).count(b"hush42") == 1, "read -s echoed nothing")
+        promptwait(tt)
+        tt.type("echo tty-ok >/dev/tty\r")
+        markline(tt, "tty-ok")
+
+        # ^C ends the program in front, 130, and the shell goes on
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sleep 30\r")
+        markwait(tt, have + 1)
+        # Busy while it runs, by its marks: its programs share its group
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy")
+        tt.type("\x03")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;130", "A"], f"^C: marks {got}")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy")
+
+        # A resize reaches the shell (checkwinsize) and its programs.
+        # The editor redraws its prompt, a B with no A, as bash's does.
+        promptwait(tt)
+        bs = marksof(tt, True).count("B")
+        h.send("term.resize", tid=tt.tid, cols=123, rows=40)
+        tt.pump(lambda x: marksof(x, True).count("B") > bs, 20, "the prompt redrawn")
+        tt.type("sleep 0.1; echo size=$COLUMNS:$(stty size)\r")
+        got = markline(tt, "size=")
+        t.check(got.strip() == "size=123:40 123", f"resize: {got}")
+
+        # Job control: -m is on, and suspend is refused
+        promptwait(tt)
+        tt.type("case $- in *m*) echo m=on;; *) echo m=off;; esac\r")
+        got = markline(tt, "m=")
+        t.check(got.strip() == "m=on", f"set -m: {got}")
+        promptwait(tt)
+        tt.type("suspend; echo s=$?\r")
+        got = markline(tt, "s=")
+        t.check(got.strip() == "s=1", f"suspend: {got}")
+
+        # ^Z stops the program in front, 148 (the library's numbering on
+        # both systems), and the shell goes on; fg brings it back, busy
+        # again, and ^C ends it
+        jobpid = t.host.join(t.base, "job-pid")
+        start = len(tt.data)
+        jobstop(tt, f"sh -c 'echo $$ >{jobpid}; exec sleep 30'", jobpid)
+        pid = pidwait(t, jobpid)
+        jobseen(tt, start, r"\[1\]\+\s+Stopped\s+sh -c", "Stopped")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped")
+        t.check(t.host.alive(pid), "the stopped job lives")
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("fg\r")
+        markwait(tt, have + 1)
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg")
+        time.sleep(0.3)
+        tt.type("\x03")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;130", "A"], f"fg, ^C: marks {got}")
+        t.check(t.gone([pid], 5), "^C ended the job fg brought back")
+
+        # bg: it runs on, behind, as the leader of a group of its own,
+        # apart from the shell's; kill %1 ends it, told at a prompt
+        bgpid = t.host.join(t.base, "bg-pid")
+        start = len(tt.data)
+        jobstop(tt, f"sh -c 'echo $$ >{bgpid}; exec sleep 30'", bgpid)
+        markrun(tt, "bg", ["C", "D;0", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+sh -c .* &", "bg's line")
+        promptwait(tt)
+        tt.type("p=$(jobs -p); echo g=$(( $(ps -o pgid= -p $p) == p ))"
+                "$(( $(ps -o pgid= -p $$) == $$ ))$(ps -o stat= -p $p)\r")
+        got = markline(tt, "g=").strip()
+        t.check(re.fullmatch(r"g=11S\S*", got), f"bg's job's group: {got}")
+        start = len(tt.data)
+        markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+Terminated", "kill %1 told")
+
+        # A job that ends behind is told at the next prompt
+        start = len(tt.data)
+        markrun(tt, "sleep 0.2 &", ["C", "D;0", "A"])
+        markrun(tt, "sleep 0.5", ["C", "D;0", "A"])
+        jobseen(tt, start, r"\[1\]\+\s+Done\s+sleep 0\.2", "Done")
+
+        # A loop's program stops, and the loop breaks, as in bash; a
+        # function's stops, and the function goes on
+        for name, line, want in (
+                ("loop", "for i in 1 2; do {}; done; echo after=$?", "after=148"),
+                ("func", "f() {{ {}; echo infn=$?; }}; f", "infn=148")):
+            f = t.host.join(t.base, f"{name}-pid")
+            start = len(tt.data)
+            jobstop(tt, line.format(f"sh -c 'echo $$ >{f}; exec sleep 30'"), f, want="D;0")
+            jobseen(tt, start, want, f"^Z in a {name}")
+            jobseen(tt, start, r"\[1\]\+\s+Stopped", f"^Z in a {name}: Stopped")
+            markrun(tt, "kill %1; sleep 0.3", ["C", "D;0", "A"])
+            markrun(tt, "", ["D", "A"])
+
+        # A pipeline of programs stops whole, and fg gives its status.
+        # Stopped, its status is 128, as bash 5.3's is with a stage ended
+        jobstop(tt, "/usr/bin/true | sh -c 'sleep 1; exit 3'", want="D;128")
+        promptwait(tt)
+        tt.type("fg; echo p=$?\r")
+        got = markline(tt, "p=")
+        t.check(got.strip() == "p=3", f"a pipeline's fg: {got}")
+
+        # Its last stage gone, the terminal is the shell's again, and a ^C
+        # reaches the stages left: the prompt comes back at once
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sh -c 'echo relay-a; sleep 30' | head -1\r")
+        markline(tt, "relay-a")
+        time.sleep(0.3)
+        tt.type("\x03")
+        got = markwait(tt, have + 3, 3)[have:]
+        t.check(got[0] == "C" and got[-1] == "A", f"^C relayed: marks {got}")
+
+        # A resize during wait interrupts nothing
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("sleep 1 & wait; echo w=$?\r")
+        markwait(tt, have + 1)
+        time.sleep(0.3)
+        h.send("term.resize", tid=tt.tid, cols=100, rows=30)
+        got = markline(tt, "w=")
+        t.check(got.strip() == "w=0", f"a resize during wait: {got}")
+
+        # read, shell code with the shell's own group in front, is busy
+        # by its marks, and ^Z there does nothing
+        promptwait(tt)
+        have = len(marksof(tt))
+        tt.type("read v; echo r=$v\r")
+        markwait(tt, have + 1)
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy in read")
+        time.sleep(0.3)
+        tt.type("\x1a")
+        until = time.monotonic() + 0.5
+        tt.pump(lambda x: time.monotonic() >= until, 5, "a moment")
+        t.check(marksof(tt)[have:] == ["C"] and tt.busy[-1:] == [1],
+                f"^Z in read: marks {marksof(tt)[have:]}, busy {tt.busy[-3:]}")
+        tt.type("xyz\r")
+        got = markline(tt, "r=")
+        t.check(got.strip() == "r=xyz", f"read after ^Z: {got}")
+        got = markwait(tt, have + 3)[have:]
+        t.check(got == ["C", "D;0", "A"], f"read: marks {got}")
+
+        # logout with a job stopped warns, and exit then leaves, the job
+        # hung up and continued
+        outpid = t.host.join(t.base, "logout-pid")
+        jobstop(tt, f"sh -c 'echo $$ >{outpid}; exec sleep 30'", outpid)
+        pid = pidwait(t, outpid)
+        start = len(tt.data)
+        markrun(tt, "logout", ["C", "D;1", "A"])
+        jobseen(tt, start, r"There are stopped jobs\.", "the warning")
+        promptwait(tt)
+        tt.type("exit\r")
+        end = tt.ended()
+        t.check(end.get("code") == 1, f"exit after the warning {end}")
+        t.check(t.gone([pid], 10), "the stopped job ended with the shell")
+
+        # A Close: the shell dies of the hang-up, its history saved; what
+        # nohup started and a disowned job live on, but a job running,
+        # one stopped, and a disowned background pipeline (in the shell's
+        # own group) end with it
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        shfile = t.host.join(t.base, "shell-pid")
+        markrun(tt, f"echo $$ >{shfile}", ["C", "D;0", "A"])
+        shpid = int(t.host.read(shfile))
+        files = {k: t.host.join(t.base, f"{k}-pid")
+                 for k in ("nohup", "disown", "running", "stopped", "pipe")}
+        job = "sh -c 'echo $$ >{}; exec sleep 60'"
+        pids = {}
+        try:
+            markrun(tt, f"nohup {job.format(files['nohup'])} >/dev/null 2>&1 &",
+                    ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['disown'])} & disown", ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['running'])} &", ["C", "D;0", "A"])
+            markrun(tt, f"{job.format(files['pipe'])} | cat & disown", ["C", "D;0", "A"])
+            jobstop(tt, job.format(files["stopped"]), files["stopped"])
+            for k, f in files.items():
+                pids[k] = pidwait(t, f)
+                t.check(pids[k], f"{k}'s pid")
+            markrun(tt, "echo marker-before-close", ["C", "D;0", "A"])
+            # At the prompt drawn whole: a hang-up during PROMPT_COMMAND
+            # loses the session's history, in bash too
+            promptwait(tt)
+            h.send("term.close", tid=tt.tid)
+            deadline = time.monotonic() + 10
+            while "marker-before-close" not in (t.host.read(hist) or ""):
+                t.check(time.monotonic() < deadline,
+                        f"history at close: {t.host.read(hist)!r}")
+                time.sleep(0.1)
+            t.check(t.gone([shpid], 10), "the shell ended with the hang-up")
+            for k in ("running", "stopped", "pipe"):
+                t.check(t.gone([pids[k]], 10), f"the {k} job ended with the hang-up")
+            time.sleep(0.3)
+            for k in ("nohup", "disown"):
+                t.check(t.host.alive(pids[k]), f"the {k} job lives on")
+        finally:
+            for k, f in files.items():
+                p = pids.get(k) or pidwait(t, f, 0.1)
+                if p and t.host.alive(p):
+                    t.host.killpid(p)
+
+        # A Close with a job in front: its group hangs up, its program's
+        # own background child too
+        script = t.host.join(t.base, "front.sh")
+        ppid, cpid = t.host.join(t.base, "front-pid"), t.host.join(t.base, "child-pid")
+        t.host.write(script, f"sh -c 'echo $$ >\"$1\"; exec sleep 60' x {cpid} &\n"
+                             f"echo $$ >{ppid}\nwait\n")
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        promptwait(tt)
+        tt.type(f"sh {script}\r")
+        front = [pidwait(t, f) for f in (ppid, cpid)]
+        try:
+            t.check(all(front), f"front's pids: {front}")
+            h.send("term.close", tid=tt.tid)
+            t.check(t.gone(front, 10), "the job in front ended with the hang-up")
+        finally:
+            for p in front:
+                if p and t.host.alive(p):
+                    t.host.killpid(p)
+
+        # A Kill ends everything the tab started, a disowned job too
+        kpid = t.host.join(t.base, "kill-pid")
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, f"{job.format(kpid)} >/dev/null 2>&1 & disown", ["C", "D;0", "A"])
+        got = pidwait(t, kpid)
+        try:
+            t.check(got, "kill's job's pid")
+            promptwait(tt)
+            h.send("term.close", tid=tt.tid, kill=True)
+            t.check(t.gone([got], 10), "Kill ended the disowned job")
+        finally:
+            if got and t.host.alive(got):
+                t.host.killpid(got)
+
+        # exec: the program's status is the tab's, and the history the
+        # shell had is saved first
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, "echo marker-before-exec", ["C", "D;0", "A"])
+        promptwait(tt)
+        tt.type("exec sh -c 'exit 7'\r")
+        end = tt.ended()
+        t.check(end.get("code") == 7, f"exec {end}")
+        t.check("marker-before-exec" in (t.host.read(hist) or ""),
+                f"history at exec: {t.host.read(hist)!r}")
+        h.close()
+
+        # With the agent kept out of terminals there is no screen for it,
+        # but a tab is still busy by its marks, through ^Z and fg
+        t.host.write(t.config, t.host.read(t.config) + "[terminal]\nagent = false\n")
+        h = t.headless(env={"HOME": home})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        promptwait(tt)
+        offpid = t.host.join(t.base, "off-pid")
+        tt.type(f"sh -c 'echo $$ >{offpid}; exec sleep 30'\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, agent off")
+        waitfile(t, offpid, 10)
+        time.sleep(0.3)
+        tt.type("\x1a")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, agent off")
+        promptwait(tt)
+        tt.type("fg\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy after fg, agent off")
+        time.sleep(0.3)
+        tt.type("\x03")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, agent off")
+        promptwait(tt)
+        tt.type("logout 0\r")  # $? is 130, which logout alone would give
+        end = tt.ended()
+        t.check(end.get("code") == 0, f"logout {end}")
+        h.close()
+
+        # Without the hooks a tab is busy by its foreground group: a
+        # program's, not the shell's
+        t.host.write(t.config, t.host.read(t.config) + "integration = false\n")
+        h = t.headless(env={"HOME": home})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        t.check("nonce" not in tt.reply, f"integration off: {tt.reply}")
+        tt.type("echo ready\r")
+        markline(tt, "ready")
+        tt.type("sleep 30\r")
+        tt.pump(lambda x: x.busy[-1:] == [1], 10, "busy, unhooked")
+        tt.type("\x1a")
+        tt.pump(lambda x: x.busy[-1:] == [0], 10, "not busy, stopped, unhooked")
+        tt.type("kill -9 %1; sleep 0.3\r")
+        tt.type("exit 0\r")
+        end = tt.ended()
+        t.check(end.get("code") == 0, f"exit, unhooked {end}")
+    finally:
+        h.close()
+
+
+def jobseen(tt, start, pat, what, timeout=10):
+    """Until the tab's output after start, escapes out, matches pat."""
+    def has(x):
+        text = re.sub(rb"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\r", b"",
+                      bytes(x.data[start:]))
+        return re.search(pat, text.decode(errors="replace"))
+    tt.pump(has, timeout, what)
+
+
+def pidwait(t, path, within=10):
+    """The pid a job's `echo $$ >path` wrote, whole, or None."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        got = t.host.read(path) or ""
+        if got.endswith("\n") and got.strip().isdigit():
+            return int(got)
+        time.sleep(0.05)
+    return None
+
+
+def jobstop(tt, line, pidfile=None, want="D;148"):
+    """Run line at the prompt and stop it with ^Z, once it runs (its pid
+    in pidfile, else a moment after its C): marks C, want, A."""
+    promptwait(tt)
+    have = len(marksof(tt))
+    tt.type(line + "\r")
+    markwait(tt, have + 1)
+    if pidfile:
+        got = pidwait(tt.t, pidfile)
+        tt.t.check(got, f"{line!r}: no pid in {pidfile}")
+    time.sleep(0.3)
+    tt.type("\x1a")
+    got = markwait(tt, have + 3)[have:]
+    tt.t.check(got == ["C", want, "A"], f"^Z on {line!r}: marks {got}")
+
+
+@scenario(bound=60, posix=True)
+def term_marks_bashpreexec(t):
+    """With bash-preexec loaded, the hooks go in its arrays."""
+    bp = shellbin("/usr/share/bash-preexec/bash-preexec.sh",
+                  "/opt/homebrew/share/bash-preexec/bash-preexec.sh",
+                  "/opt/homebrew/etc/profile.d/bash-preexec.sh")
+    bash = shellbin("/opt/homebrew/bin/bash", "/usr/bin/bash", "/bin/bash")
+    if not bp or not bash:
+        raise Skip("no bash-preexec")
+    home = hookhome(t, "home", {".bashrc": f"PS1='p$ '\n. {bp}\n"})
+    termconf(t, bash)
+    h = t.headless(env={"HOME": home})
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        markwait(tt, 1)
+        markrun(tt, "echo one; echo two", ["C", "D;0", "A"])
+        markrun(tt, "", ["D", "A"])
+        markrun(tt, "(exit 3)", ["C", "D;3", "A"])
+        markfolder(tt, t.base)
+        t.check(set(promptsof(tt)) == {"p$ "}, f"prompts {promptsof(tt)}")
+        tt.type("exit 0\r")
+        tt.ended()
+    finally:
+        h.close()
+
+
+@scenario(bound=40, posix=True)
+def term_marks_off(t):
+    """No hooks for a shell with other arguments, a shell of no family
+    the hooks know, an inherited nonce, nor with [terminal] integration
+    off: no nonce in the reply, and no marks."""
+    bash = shellbin("/bin/bash", "/usr/bin/bash")
+    if not bash:
+        raise Skip("no bash")
+    home = hookhome(t, "home", {".bashrc": "PS1='p$ '\n"})
+    termconf(t, f"{bash} --norc --noprofile")
+    h = t.headless(env={"HOME": home, "PROSPERO_TERM_NONCE": "abc",
+                        "PROSPERO_TERM_LOGIN": "1"})
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        r = tt.reply
+        t.check(r.get("kind") == "sh" and "nonce" not in r, f"reply {r}")
+        tt.type("echo n=${PROSPERO_TERM_NONCE-none}${PROSPERO_TERM_LOGIN-}\r")
+        got = markline(tt, "n=")
+        t.check(got.strip() == "n=none", got)
+        t.check(b"133;" not in tt.data, "no marks")
+        tt.type("exit 0\r")
+        tt.ended()
+        h.close()
+
+        t.host.write(t.config, t.host.read(t.config).replace(
+            f"{bash} --norc --noprofile", bash) + "integration = false\n")
+        h = t.headless(env={"HOME": home})
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid)
+        t.check("nonce" not in tt.reply and tt.reply.get("argv") == [bash],
+                f"integration off: {tt.reply}")
+        tt.type("echo ok\r")
+        markline(tt, "ok")
+        t.check(b"133;" not in tt.data, "no marks")
+        tt.type("exit 0\r")
+        tt.ended()
+    finally:
+        h.close()
+
+
+@scenario(bound=40, posix=True)
+def term_shell_lang(t):
+    """term.open's shell picks an interactive shell of the block's
+    family: the usual one if it is of it, else the block's own, labeled
+    by its name; refusals for a language of no shell, cmd here, and with
+    run or edit."""
+    bash = shellbin("/bin/bash", "/usr/bin/bash")
+    if not bash:
+        raise Skip("no bash")
+    home = hookhome(t, "home", {".bashrc": "PS1='p$ '\n"})
+    bindir = t.host.join(t.base, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    fish = os.path.join(bindir, "fish")
+    os.symlink("/bin/cat", fish)
+    termconf(t, fish)
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    h = t.headless(env={"HOME": home, "PATH": path})
+    try:
+        sid = termsession(t, h)
+        tt = Tty(t, h, sid, shell="bash")
+        r = tt.reply
+        t.check(r.get("kind") == "sh" and os.path.basename(r["argv"][0]) == "bash" and
+                r.get("shell") == "bash" and r.get("nonce"), f"bash: {r}")
+        markwait(tt, 1)
+        h.send("term.close", tid=tt.tid, kill=True)
+        tt = Tty(t, h, sid, shell="sh")
+        t.check(os.path.basename(tt.reply["argv"][0]) in ("bash", "zsh"), f"sh: {tt.reply}")
+        h.send("term.close", tid=tt.tid, kill=True)
+        for ask, why in [("python", "names no shell"), ("cmd", "only on Windows"),
+                         ("", "must be"), (3, "must be")]:
+            r = h.call("term.open", sid=sid, cols=80, rows=24, shell=ask)
+            t.check(not r.get("ok") and why in (r.get("err") or ""), f"{ask!r}: {r}")
+        r = h.call("term.open", sid=sid, cols=80, rows=24, shell="sh",
+                   run={"text": "true", "lang": "sh"})
+        t.check(not r.get("ok") and "one of" in (r.get("err") or ""), f"with run: {r}")
+        tt = Tty(t, h, sid)
+        t.check(tt.reply.get("argv") == [fish] and tt.reply.get("kind") == "" and
+                "nonce" not in tt.reply, f"the usual: {tt.reply}")
+        h.send("term.close", tid=tt.tid, kill=True)
+    finally:
+        h.close()
+
+
+def runtype(tt, sid, text, key):
+    """A Run typed at the tab's prompt, as the window sends it: pasted,
+    bracketed if the shell asked for that, then Enter, with run. It waits
+    for the prompt to be drawn whole, its B after its A where the shell
+    marks one, then for bracketed paste to be on again where the shell
+    used it before, as zsh turns it on only after its prompt: typed
+    before, the block is read as typed lines, as a loaded machine (CI)
+    showed. A person's click on Run comes long after."""
+    def on(x):
+        raw = bytes(x.data)
+        return raw.rfind(b"\x1b[?2004h") > raw.rfind(b"\x1b[?2004l")
+    if "B" in marksof(tt, True):
+        tt.pump(lambda x: marksof(x, True)[-1:] == ["B"], 10, "the prompt's B")
+    if b"\x1b[?2004h" in bytes(tt.data):
+        tt.pump(on, 10, "bracketed paste on")
+    data = text.replace("\n", "\r").encode()
+    raw = bytes(tt.data)
+    if raw.rfind(b"\x1b[?2004h") > raw.rfind(b"\x1b[?2004l"):
+        data = b"\x1b[200~" + data + b"\x1b[201~"
+    lines = text.split("\n")
+    tt.h.send("term.input", tid=tt.tid, data=base64.b64encode(data + b"\r").decode(),
+              run={"from": sid, "key": key, "first": lines[0], "lines": len(lines)})
+
+
+def termnotices(evs):
+    return [e for e in evs if e.get("ev") == "notice" and e.get("kind") == "terminal"]
+
+
+@scenario(bound=120)
+def term_read_commands(t):
+    """read_terminal's commands: a hooked shell's last commands, oldest
+    first, each with its line, folder, status and output, a long one cut
+    to its first and last lines, one still running, which the list says
+    too; a shell that marks none falls back to its lines; commands with
+    lines, or too many, are refused."""
+    ttyprobe(t)
+    env = {}
+    if t.host.windows:
+        shell = "powershell"
+        cmds = [("Write-Output one; Write-Output two", "D;0"),
+                ('cmd /c "echo bad& exit 3"', "D;3"),
+                ('1..300 | ForEach-Object { "n$_" }', "D;0")]
+        long = "Start-Sleep 30"
+    else:
+        shell = "bash"
+        # No job control: on macOS under load, bash's child sometimes
+        # loses the setpgid race with its parent, about once in 4,000
+        # forks, and prints "child setpgid (N to N): Operation not
+        # permitted" into the output these checks compare exactly.
+        env["HOME"] = hookhome(t, "home", {".bashrc": "PS1='p$ '\nset +m\n"})
+        env["BASH_SILENCE_DEPRECATION_WARNING"] = "1"
+        cmds = [("echo one; echo two", "D;0"), ("sh -c 'echo bad; exit 3'", "D;3"),
+                ("seq -f n%g 300", "D;0")]
+        long = "sleep 30"
+    h = t.headless(env=env)
+    try:
+        sid = readsession(t, h)
+        probe = Tty(t, h, sid)
+        probe.line("probe ready")
+        probe.type("say plain text\r")
+        probe.line("plain text")
+        tt = Tty(t, h, sid, cols=120, shell=shell)
+        t.check(tt.reply.get("nonce"), f"hooked: {tt.reply}")
+        markwait(tt, 1, 60)
+        for line, d in cmds:
+            markrun(tt, line, ["C", d, "A"], 30)
+        tt.pump(lambda x: marksof(x)[-1:] == ["A"], 30, "a prompt")
+        have = len(marksof(tt))
+        tt.type(long + "\r")
+        tt.pump(lambda x: marksof(x)[have:] == ["C"], 30, "its C")
+        ends = toolends(turnof(h, sid))
+        t.check(len(ends) == 4, f"reads {len(ends)}")
+        first, second, third, fourth = [e.get("text", "") for e in ends]
+        t.check(f"terminal {tt.tid}: " in first and f", running `{long}` for " in first,
+                f"the list says what runs: {first[:400]!r}")
+        body = first[first.find(f"Terminal {tt.tid}'s last commands, oldest first:"):]
+        parts = re.split(r"\n\d\. ", body)
+        t.check(len(parts) == 5, f"four commands: {body[:1500]!r}")
+        if len(parts) == 5:
+            one, bad, seq, run = parts[1:]
+            t.check(one.startswith(f"`{cmds[0][0]}`, in ") and
+                    ": exited with code 0 after " in one and " ago. Its output (2 lines):\n"
+                    "one\ntwo" in one, f"the first: {one!r}")
+            t.check(f"`{cmds[1][0]}`" in bad and "exited with code 3" in bad and "bad" in bad,
+                    f"the second: {bad!r}")
+            t.check("(300 lines):\nn1\n" in seq and "[... 200 lines left out ...]\nn221\n" in seq
+                    and seq.rstrip().endswith("n300") and "n150\n" not in seq,
+                    f"the long one: {seq[:300]!r} ... {seq[-200:]!r}")
+            t.check(run.startswith(f"`{long}`, in ") and ": still running, for " in run and
+                    "Nothing printed yet." in run, f"the running one: {run!r}")
+        t.check(ends[1].get("status") == "error" and "not both" in second, f"both: {second!r}")
+        t.check(f"Terminal 1's shell does not mark its commands" in third and
+                "plain text" in third, f"unhooked: {third[-400:]!r}")
+        t.check(ends[3].get("status") == "error" and "1 to 32" in fourth, f"40: {fourth!r}")
+        h.send("term.close", tid=tt.tid, kill=True)
+    finally:
+        h.close()
+
+
+@scenario(bound=120)
+def term_wait(t):
+    """read_terminal's wait: the agent ends its turn unnudged, and the
+    command's end starts a new turn ("terminal"), whose request has how
+    it went; a tab with nothing running has nothing to wait for; in a
+    shell that marks no commands, it waits for the terminal's program
+    to end."""
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
+    env = {}
+    if t.host.windows:
+        shell = "powershell"
+        line = 'Start-Sleep 3; cmd /c "echo done-x& exit 7"'
+        busy = "ping -n 4 127.0.0.1 >$null"
+    else:
+        shell = "bash"
+        env["HOME"] = hookhome(t, "home", {".bashrc": "PS1='p$ '\n"})
+        env["BASH_SILENCE_DEPRECATION_WARNING"] = "1"
+        line = "sh -c 'sleep 3; echo done-x; exit 7'"
+        busy = "sleep 3"
+    h = t.headless(env=env)
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid, cols=120, shell=shell)
+        t.check(tt.reply.get("nonce"), f"hooked: {tt.reply}")
+        markwait(tt, 1, 60)
+        tt.pump(lambda x: marksof(x)[-1:] == ["A"], 30, "a prompt")
+        have = len(marksof(tt))
+        tt.type(line + "\r")
+        tt.pump(lambda x: marksof(x)[have:] == ["C"], 30, "its C")
+
+        evs = turnof(h, sid, "tell me when it ends")
+        ends = toolends(evs)
+        said = ends[0].get("text", "") if ends else ""
+        t.check(len(ends) == 1 and f"Waiting for terminal {tt.tid}'s `{line}`, running for "
+                in said and "End your turn now" in said, f"waits: {said!r}")
+        t.check(sum(1 for e in evs if e.get("ev") == "attempt") == 2,
+                f"no nudge: {[e.get('ev') for e in evs]}")
+        resumed = h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+                         e.get("n") == 2, 30)
+        t.check(resumed.get("via") == "terminal", f"its end resumes it: {resumed}")
+        ended(h, sid, 2)
+        last = json.dumps(t.requests()[-1]["body"].get("messages", [])[-1])
+        t.check("The command you waited for in terminal" in last and
+                "exited with code 7" in last and "done-x" in last, f"how it went: {last[-800:]}")
+
+        evs = turnof(h, sid, "and now?")
+        said = toolends(evs)[0].get("text", "")
+        t.check(f"Nothing is running in terminal {tt.tid}, so there is nothing to wait for"
+                in said and "exited with code 7" in said, f"idle: {said!r}")
+
+        h.send("term.close", tid=tt.tid, kill=True)
+        h.close()
+
+        t.host.write(t.config, (t.host.read(t.config) or "") +
+                     "[terminal]\nintegration = false\n")
+        h = t.headless(env=env)
+        sid = readsession(t, h)
+        pt = Tty(t, h, sid, shell=shell)
+        t.check(not pt.reply.get("nonce"), f"unhooked: {pt.reply}")
+        time.sleep(2)  # its prompt
+        pt.type(busy + "\r")
+        pt.pump(lambda x: bool(x.busy) and x.busy[-1], 15, "busy")
+        evs = turnof(h, sid, "and that one?")
+        said = toolends(evs)[0].get("text", "")
+        t.check(f"Waiting for terminal {pt.tid}'s program (its shell does not mark" in said,
+                f"unmarked: {said!r}")
+        resumed = h.wait(lambda e: e.get("ev") == "turn" and e.get("sid") == sid and
+                         e.get("n") == 2, 30)
+        t.check(resumed.get("via") == "terminal", f"unmarked resumes: {resumed}")
+        ended(h, sid, 2)
+        last = json.dumps(t.requests()[-1]["body"].get("messages", [])[-1])
+        t.check("is over: the terminal is back at its shell's prompt" in last,
+                f"unmarked end: {last[-600:]}")
+        h.send("term.close", tid=pt.tid, kill=True)
+    finally:
+        h.close()
+
+
+@scenario(bound=150)
+def term_marks_pwsh(t):
+    """On Windows a PowerShell tab is hooked, and ConPTY passes its marks
+    through with its nonce: a native program's status, a failed cmdlet's
+    1, success 0, a bare D for an empty line; the nonce and the hooks'
+    path are gone from its environment, and PSReadLine still edits. A
+    Run typed there is told to the agent with its exit code."""
+    if not t.host.windows:
+        raise Skip("Windows only (term_marks_bash, term_marks_zsh on POSIX)")
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
+    h = t.headless()
+    try:
+        # As the window opens a tab for a PowerShell block, the session's
+        # shell sh
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid, cols=200, shell="powershell")
+        t.check(tt.reply.get("nonce") and tt.reply.get("kind") == "ps", f"hooked: {tt.reply}")
+        markwait(tt, 1, 60)
+        # At its first prompt, as the window types a block into a new tab
+        text = ("echo run-start\n$n = [int](Get-Content runs -EA 0) + 1; Set-Content runs $n; "
+                "\"run-$n\"; Start-Sleep 2; \"run-end-$n\"; cmd /c exit 3")
+        runtype(tt, sid, text, "00000000000000c0")
+        markline(tt, "run-end-1", 30)
+        waitstatus(t, h, "runs", 0, within=15)
+        notes = termnotices(turnof(h, sid))
+        note = notes[0].get("text", "") if notes else ""
+        t.check(len(notes) == 1 and "It exited with code 3" in note, f"first prompt: {notes}, "
+                f"marks {marksof(tt)}")
+        markrun(tt, "cmd /c exit 3", ["C", "D;3", "A"], 30)
+        markrun(tt, "Get-Item C:/no-such-file-here", ["C", "D;1", "A"], 30)
+        markrun(tt, "Write-Output ok", ["C", "D;0", "A"], 30)
+        markrun(tt, "", ["D", "A"], 30)
+        # Its folder at each prompt (OSC 7), a file system's only, and B
+        # where each prompt ends
+        odd = t.host.join(t.base, "odd %#")
+        t.host.mkdir(odd)
+        markfolder(tt, odd, 30)
+        markrun(tt, "Set-Location Env:", ["C", "D;0", "A"], 30)
+        t.check(samedir(t, cwdsof(tt)[-1], odd), f"Env: keeps the folder: {cwdsof(tt)[-3:]}")
+        markfolder(tt, t.work, 30)
+        t.check(promptsof(tt) and all(p.startswith("PS ") and p.endswith("> ")
+                                      for p in promptsof(tt)), f"prompts {promptsof(tt)[-3:]}")
+        markrun(tt, 'Write-Output "n=[$env:PROSPERO_TERM_NONCE] k=[$env:PROSPERO_TERM_HOOKS]"',
+                ["C", "D;0", "A"], 30)
+        got = markline(tt, "n=")
+        t.check(got.strip() == "n=[] k=[]", f"environment: {got!r}")
+        markrun(tt, 'Write-Output "psrl=$([bool](Get-Module PSReadLine))"', ["C", "D;0", "A"], 30)
+        got = markline(tt, "psrl=")
+        t.check(got.strip() == "psrl=True", f"PSReadLine: {got!r}")
+
+        text = "Write-Output run-start\nStart-Sleep 1\nWrite-Output run-end\ncmd /c exit 3"
+        runtype(tt, sid, text, "00000000000000c1")
+        markline(tt, "run-end", 30)
+        waitstatus(t, h, "runs", 0, within=15)
+        notes = termnotices(turnof(h, sid))
+        note = notes[0].get("text", "") if notes else ""
+        t.check(len(notes) == 1 and "It exited with code 3" in note and "run-end" in note,
+                f"notices {notes}")
+        h.send("term.close", tid=tt.tid, kill=True)
+    finally:
+        h.close()
+
+
+@scenario(bound=90, posix=True)
+def term_marks_run(t):
+    """A Run typed at a hooked bash's prompt: read_terminal shows it
+    running, with no notice meanwhile; once its prompt is back and
+    settles, the agent hears how it ended at its next request, with what
+    it printed and nothing from before it. A syntax error ran nothing;
+    one that just ended is told at once; a tab closed while it ran."""
+    bashes = []
+    for b in ["/opt/homebrew/bin/bash", "/bin/bash", "/usr/bin/bash"]:
+        if os.path.exists(b) and os.path.realpath(b) not in [os.path.realpath(x) for x in bashes]:
+            bashes.append(b)
+    if not bashes:
+        raise Skip("no bash")
+    home = hookhome(t, "home", {".bashrc": "PS1='p$ '\n",
+                                ".bash_profile": ". ~/.bashrc\n"})
+    base = t.host.read(t.config) or ""
+    # Each other bash: 3.2 has no bracketed paste, and runs the block's
+    # lines as commands of their own, one notice all the same
+    for bash in bashes[1:]:
+        t.host.write(t.config, base)
+        termconf(t, f"{bash} -l")
+        h = t.headless(env={"HOME": home, "BASH_SILENCE_DEPRECATION_WARNING": "1"})
+        try:
+            sid = readsession(t, h)
+            tt = Tty(t, h, sid)
+            markwait(tt, 1)
+            runtype(tt, sid, "echo run-start\nsleep 1\necho run-end\nsh -c 'exit 3'",
+                    "00000000000000b1")
+            markline(tt, "run-end")
+            waitstatus(t, h, "runs", 0, within=10)
+            notes = termnotices(turnof(h, sid))
+            note = notes[0].get("text", "") if notes else ""
+            t.check(len(notes) == 1 and "It exited with code 3" in note and "run-start" in note,
+                    f"{bash}: {notes}")
+        finally:
+            h.close()
+    bash = bashes[0]
+    t.host.write(t.config, base)
+    termconf(t, f"{bash} -l")
+    h = t.headless(env={"HOME": home, "BASH_SILENCE_DEPRECATION_WARNING": "1"})
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid)
+        t.check(tt.reply.get("nonce"), f"hooked: {tt.reply}")
+        markwait(tt, 1)
+        markrun(tt, "echo before-run", ["C", "D;0", "A"])
+
+        text = "echo run-start\nsleep 2\necho run-end\nsh -c 'exit 3'"
+        runtype(tt, sid, text, "00000000000000a1")
+        markline(tt, "run-start")
+        waitstatus(t, h, "runs", 1)
+        evs = turnof(h, sid)
+        read = toolends(evs)[0].get("text", "") if toolends(evs) else ""
+        t.check(f"terminal {tt.tid}: " in read and ", running `echo run-start`... (the user "
+                "ran it from your message)" in read and "do not poll" in read, f"read: {read!r}")
+        t.check(not termnotices(evs), "no notice while it runs")
+        markline(tt, "run-end")
+        waitstatus(t, h, "runs", 0, within=10)
+        evs = turnof(h, sid)
+        notes = termnotices(evs)
+        note = notes[0].get("text", "") if notes else ""
+        t.check(len(notes) == 1 and notes[0].get("code") == 3 and notes[0].get("tid") == tt.tid
+                and notes[0].get("ms", 0) >= 1500, f"notices {notes}")
+        t.check(note.startswith("The user ran `echo run-start`... (4 lines) from your message "
+                                f"at the prompt of terminal {tt.tid}'s shell. It exited with "
+                                "code 3 after ") and "run-end" in note and
+                "before-run" not in note and "read_terminal reads" in note, f"notice {note!r}")
+
+        # A syntax error: nothing ran
+        runtype(tt, sid, "fi", "00000000000000a2")
+        waitstatus(t, h, "runs", 0, within=10)
+        notes = termnotices(turnof(h, sid))
+        note = notes[0].get("text", "") if notes else ""
+        t.check(len(notes) == 1 and "ran nothing of it" in note and "syntax error" in note,
+                f"syntax error: {note!r}")
+
+        # Just ended, not settled: told with the next request all the same
+        markwait(tt, 1)
+        runtype(tt, sid, "echo quick", "00000000000000a3")
+        markline(tt, "quick")
+        notes = termnotices(turnof(h, sid))
+        t.check(len(notes) == 1 and "It exited with code 0" in (notes[0].get("text") or ""),
+                f"at once: {notes}")
+        waitstatus(t, h, "runs", 0)
+
+        # Closed while it runs
+        tt.pump(lambda x: marksof(x)[-1:] == ["A"], 10, "a prompt")
+        runtype(tt, sid, "echo started; sleep 30", "00000000000000a4")
+        markline(tt, "started")
+        h.send("term.close", tid=tt.tid)
+        waitstatus(t, h, "runs", 0, within=10)
+        notes = termnotices(turnof(h, sid))
+        t.check(len(notes) == 1 and "closed while it ran" in (notes[0].get("text") or "") and
+                notes[0].get("code") == -1, f"closed: {notes}")
+    finally:
+        h.close()
+
+
+@scenario(bound=60, posix=True)
+def term_run(t):
+    """term.open's run shows a code block of the agent's, dimmed, then runs
+    it in the terminal's shell, interactive, so that ~/.bashrc's functions
+    work; with PROSPERO_TAB=run and no PROSPERO_RUN_*. Its exit is the
+    terminal's, its screen is kept after, and the agent hears how it
+    ended at its next request, without a turn of its own."""
+    if not os.path.exists("/bin/bash"):
+        raise Skip("no /bin/bash")
+    t.host.write(t.host.join(t.home, ".bashrc"),
+                 "case $- in *i*) ;; *) return;; esac\n"
+                 "runfn() { echo \"fn-$1\"; }\n")
+    t.host.write(t.host.join(t.home, ".bash_profile"), ". ~/.bashrc\n")
+    h = t.headless(env={"SHELL": "/bin/bash", "BASH_SILENCE_DEPRECATION_WARNING": "1",
+                        "PROSPERO_TAB": "inherited", "PROSPERO_RUN_TEXT": "inherited"})
+    try:
+        sid = readsession(t, h)
+        text = ("runfn ok\n"
+                "echo \"tab=$PROSPERO_TAB run=${PROSPERO_RUN_TEXT-unset}\"\n"
+                "exit 3")
+        tt = Tty(t, h, sid, run={"text": text + "\r\n", "lang": "bash", "from": sid})
+        argv = tt.reply.get("argv")
+        t.check(argv and argv[-1] == "--tty-run", f"argv {argv}")
+        t.check(samedir(t, tt.reply.get("cwd"), t.work), f"cwd {tt.reply.get('cwd')}")
+        tt.line("fn-ok")
+        got = tt.line("tab=")
+        t.check(got.strip() == "tab=run run=unset", repr(got))
+        end = tt.ended()
+        t.check(end.get("code") == 3, f"term.end {end}")
+        t.check(b"\x1b[2mrunfn ok" in tt.data, f"the dimmed header: {bytes(tt.data[:200])!r}")
+        waitstatus(t, h, "kept", 1)
+        time.sleep(0.3)
+        kinds = [e.get("ev") for e in sessevs(h, sid)]
+        t.check("turn" not in kinds and "notice" not in kinds,
+                f"no turn, no notice yet: {kinds}")
+
+        evs = turnof(h, sid)
+        notices = [e for e in evs if e.get("ev") == "notice" and e.get("kind") == "terminal"]
+        t.check(len(notices) == 1 and notices[0].get("tid") == tt.tid and
+                notices[0].get("code") == 3 and notices[0].get("ms", -1) >= 0,
+                f"one notice: {notices}")
+        note = notices[0].get("text", "") if notices else ""
+        t.check(note.startswith("The user ran `runfn ok`... (3 lines) from your message, "
+                                f"in terminal {tt.tid}") and
+                "It exited with code 3" in note and "fn-ok" in note,
+                f"notice {note!r}")
+        ends = toolends(evs)
+        read = ends[0].get("text", "") if ends else ""
+        t.check(f"terminal {tt.tid}: `runfn ok`... (the user ran it from your message), "
+                "exited with code 3" in read and "fn-ok" in read and
+                "tab=run" in read, f"read after its end: {read!r}")
+        said = saidin(evs)
+        t.check("It exited with code 3" in said, f"the request had it: {said[-300:]!r}")
+
+        # Read while it runs: told not to poll; a second turn has no notice
+        tt = Tty(t, h, sid, run={"text": "echo started; sleep 30", "lang": "sh",
+                                 "from": sid})
+        tt.line("started")
+        evs = turnof(h, sid)
+        ends = toolends(evs)
+        read = ends[0].get("text", "") if ends else ""
+        t.check("do not poll" in read and ", running" in read, f"read: {read!r}")
+        t.check(not [e for e in evs if e.get("ev") == "notice"], "no notice while it runs")
+        h.send("term.close", tid=tt.tid)
+        deadline = time.monotonic() + 5
+        while not [e for e in sessevs(h, sid) if e.get("ev") == "notice"] and \
+                time.monotonic() < deadline:
+            time.sleep(0.1)
+        evs = turnof(h, sid)
+        notices = [e for e in evs if e.get("ev") == "notice" and e.get("kind") == "terminal"]
+        t.check(len(notices) == 1 and "closed while it ran" in notices[0].get("text", ""),
+                f"closed: {notices}")
+        waitstatus(t, h, "kept", 1)  # the first one's, not this one's
+    finally:
+        h.close()
+
+
+@scenario(bound=60)
+def term_run_parked(t):
+    """A Run's notice reaches its session though it was closed (parked)
+    while the command ran, and goes with its next request after it is
+    opened again; one for a session in the Trash goes nowhere."""
+    ttyprobe(t)
+    h = t.headless()
+    try:
+        sid = readsession(t, h)
+        gone = readsession(t, h)
+        lang = "powershell" if t.host.windows else "sh"
+        a = Tty(t, h, sid, cols=200, run={"text": "Start-Sleep 1; exit 2" if t.host.windows
+                                          else "sleep 1; exit 2", "lang": lang, "from": sid})
+        b = Tty(t, h, sid, cols=200, run={"text": "Start-Sleep 1; exit 6" if t.host.windows
+                                          else "sleep 1; exit 6", "lang": lang, "from": gone})
+        t.check(h.call("close", sid=sid).get("ok") == 1, "closed")
+        t.check(h.call("trash", sid=gone).get("ok") == 1, "trashed")
+        t.check(a.ended(30).get("code") == 2, "exit 2")
+        t.check(b.ended(30).get("code") == 6, "exit 6")
+        time.sleep(0.3)
+        t.check(h.call("open", sid=sid).get("ok") == 1, "reopened")
+        evs = turnof(h, sid)
+        notices = [e for e in evs if e.get("ev") == "notice" and e.get("kind") == "terminal"]
+        t.check([n.get("code") for n in notices] == [2], f"notices {notices}")
+    finally:
+        h.close()
+
+
+@scenario(bound=60, posix=True)
+def term_run_fish(t):
+    """A shell not of sh's family (here a link named fish) runs a Run in
+    two phases: it runs this program again, which runs the block in its
+    own shell (bash) where there is one. Text that starts with - is no
+    option of sh's."""
+    if not os.path.exists("/bin/bash"):
+        raise Skip("no /bin/bash")
+    bindir = t.host.join(t.base, "bin")
+    os.makedirs(bindir, exist_ok=True)
+    fish = os.path.join(bindir, "fish")
+    os.symlink("/bin/sh", fish)
+    h = t.headless(env={"SHELL": fish})
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid, run={"text": "echo \"in=${BASH_VERSION:+bash}\"", "lang": "bash",
+                                 "from": sid})
+        got = tt.line("in=")
+        t.check(got.strip() == "in=bash", repr(got))
+        t.check(tt.ended().get("code") == 0, "exit 0")
+        tt = Tty(t, h, sid, run={"text": "-x 2>/dev/null; echo dash-ok", "lang": "sh"})
+        tt.line("dash-ok")
+        tt.ended()
+    finally:
+        h.close()
+
+
+@scenario(bound=30)
+def term_run_refused(t):
+    """term.open refuses a run that may not run: with edit, a language no
+    shell here runs, cmd's off Windows, an invisible character, too long."""
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
+    h = t.headless()
+    try:
+        sid = termsession(t, h)
+        cases = [
+            ({"text": "ls", "lang": "sh"}, {"path": "/a"}, "run or edit, not both"),
+            ({"text": "ls", "lang": "python"}, None, "names no shell"),
+            ({"text": "rm -rf \u202e/", "lang": "sh"}, None, "invisible character"),
+            ({"text": "a" * (16 << 10) + "a", "lang": "sh"}, None, "over 16 KiB"),
+            ({"text": "\n", "lang": "sh"}, None, "empty"),
+            ({"text": "ls", "lang": "sh", "from": "../x"}, None, "session id"),
+            ("ls", None, "must be an object"),
+        ]
+        if not t.host.windows:
+            cases.append(({"text": "dir", "lang": "cmd"}, None, "only on Windows"))
+        else:
+            cases.append(({"text": "dir\ncd ..", "lang": "cmd"}, None, "one line"))
+        for run, edit, want in cases:
+            kw = {"run": run}
+            if edit:
+                kw["edit"] = edit
+            r = h.call("term.open", sid=sid, cols=80, rows=24, **kw)
+            t.check(not r.get("ok") and want in (r.get("err") or ""), f"{run!r}: {r}")
+        t.check(h.call("status").get("terms") == 0, "none started")
+    finally:
+        h.close()
+
+
+@scenario(bound=90)
+def term_run_windows(t):
+    """On Windows a cmd block runs by cmd.exe /s /c, %VAR% expanded, its
+    exit the terminal's, and a program the agent left in the folder
+    never runs by its bare name; a PowerShell block runs with its
+    native exit code, shown first, and Read-Host reads what is typed."""
+    if not t.host.windows:
+        raise Skip("Windows only (term_run on POSIX)")
+    if isinstance(t.host, XpHost):
+        raise Skip("no ConPTY before Windows 10 1809 (term_refused)")
+    t.host.write(t.host.join(t.work, "planted.cmd"), "@echo PLANTED-RAN\r\n")
+    h = t.headless(env={"RUNVAR": "val"})
+    try:
+        sid = readsession(t, h)
+        tt = Tty(t, h, sid, cols=400, run={"text": "echo %RUNVAR%-ok& echo tab=%PROSPERO_TAB%"
+                                                   "& planted& exit /b 4",
+                                           "lang": "cmd", "from": sid})
+        t.check(tt.reply.get("argv", [""])[0].lower().endswith("cmd.exe"),
+                f"argv {tt.reply.get('argv')}")
+        tt.line("val-ok")
+        got = tt.line("tab=")
+        t.check(got.strip() == "tab=run", repr(got))
+        end = tt.ended()
+        t.check(end.get("code") == 4, f"term.end {end}")
+        t.check(b"PLANTED-RAN" not in bytes(tt.text), f"output {bytes(tt.text)[-300:]!r}")
+
+        text = "$x = Read-Host 'Name'\nWrite-Output \"got-$x-$env:RUNVAR\"\nexit 5"
+        tt = Tty(t, h, sid, cols=400, run={"text": text, "lang": "powershell", "from": sid})
+        tt.pump(lambda x: b"Name:" in x.text, 30, "the Read-Host prompt")
+        tt.type("zed\r")
+        got = tt.line("got-")
+        t.check(got.strip() == "got-zed-val", repr(got))
+        end = tt.ended(30)
+        t.check(end.get("code") == 5, f"term.end {end}")
+        t.check(b"Write-Output" in bytes(tt.text), f"shown first: {bytes(tt.text)[:300]!r}")
+        waitstatus(t, h, "kept", 2)
+        evs = turnof(h, sid)
+        notices = [e for e in evs if e.get("ev") == "notice" and e.get("kind") == "terminal"]
+        codes = sorted(n.get("code") for n in notices)
+        t.check(codes == [4, 5], f"notices {notices}")
+    finally:
+        h.close()
 
 
 def main():

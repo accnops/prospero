@@ -35,7 +35,7 @@
 // Desktop notifications: on macOS UserNotifications, through the
 // Objective-C runtime, which serves only the app bundle; on Linux the
 // desktop's org.freedesktop.Notifications, from a thread with a D-Bus
-// connection of its own (libdbus, as the portal watch loads it). Their
+// connection of its own (libdbus, through dbusload's table). Their
 // clicks and refusals come back as events of our own (toastevent).
 //
 // SDL reports the system's theme (macOS: the app's effective appearance;
@@ -46,7 +46,10 @@
 // Linux, SDL reads the portal's signal only when its event loop runs,
 // and an idle loop waits on the display connection alone, so a thread
 // of ours watches for the signal on a D-Bus connection of its own
-// (libdbus, loaded as SDL loads it) and brings the change in at once.
+// (libdbus, loaded as SDL loads it: dbusload) and brings the change in
+// at once. Ours also reads the scheme before the window opens, as SDL
+// takes the portal's "no preference" as unknown, which is GNOME's
+// default style, a light one (portaltheme).
 //
 // The window opens where it was last, its client area's place and size
 // fitted to the displays as they are (place.cpp), the title bar counted
@@ -69,7 +72,14 @@
 // This is free and unencumbered software released into the public domain.
 
 #include <dlfcn.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__aarch64__)
+#  include <sys/auxv.h>
+#endif
+#ifdef __APPLE__
+#  include <sys/sysctl.h>
+#endif
 
 #ifdef __APPLE__
 // The Objective-C runtime and AppKit's appearance names, declared by
@@ -167,12 +177,19 @@ struct GuiSdl {
     b32           gles;        // gl is OpenGL ES 3.0, not 3.2 core
     i32           keysc[ImGuiKey_NamedKey_COUNT];  // each key's scancode,
                                                    // as last pressed
+    f32           repdelay;    // the OS's key repeat (keyrepeat): seconds
+    f32           repgap;      // to the first repeat, and between repeats
+    i32           repsc;       // Linux: the key last pressed, by scancode,
+    i32           repn;        // its repeats so far, and its latest
+    u64           replast;     // event's timestamp (ns)
     SDL_Tray     *tray;
     TrayItem      items[3];
     u32           wakeevent;
     u32           trayevent;   // a tray menu pick: code is the TRAY_* item
     u32           toastevent;  // a toast's click, code its id, or its
                                // refusal, data1 why (a literal)
+    u32           awakeevent;  // the system could not be held awake,
+                               // data1 why (a literal)
     i32           wakeflag;    // atomic: a wake event is queued
     b32           inwatch;     // drawing from the event watch
     i32           framedark;   // the frame's theme: -1 unset, 0 light, 1 dark
@@ -183,6 +200,10 @@ struct GuiSdl {
     WinBox        normal;      // the window when last neither maximized,
                                // minimized nor full screen
     b32           max;         // maximized when last not full screen
+    DropLoad      dragload;    // what a drag over the window holds, as
+                               // far as known: macOS reads its pasteboard
+                               // as it enters (macdragload); Linux's
+                               // drags never say (DRAGLOAD_UNKNOWN)
     GlViewport    glviewport;
     GlClearColor  glclearcolor;
     GlClear       glclear;
@@ -228,134 +249,254 @@ static b32 sysdark(GuiSdl *p)
 }
 
 #ifdef __linux__
-// libdbus, as much as the portal watch needs, declared by hand
-using DbusInit     = u32   (*)();
-using DbusGet      = void *(*)(i32, void *);
-using DbusExit     = void  (*)(void *, u32);
-using DbusMatch    = void  (*)(void *, char const *, void *);
-using DbusRead     = u32   (*)(void *, i32);
-using DbusPop      = void *(*)(void *);
-using DbusIsSignal = u32   (*)(void *, char const *, char const *);
-using DbusIterInit = u32   (*)(void *, void *);
-using DbusIterNext = u32   (*)(void *);
-using DbusIterType = i32   (*)(void *);
-using DbusIterSub  = void  (*)(void *, void *);
-using DbusIterGet  = void  (*)(void *, void *);
-using DbusUnref    = void  (*)(void *);
-using DbusFlush    = void  (*)(void *);
+// libdbus, loaded as SDL loads it (dlopen: NEEDED and the glibc floor
+// stay as they are), as much as our own D-Bus clients need: the portal
+// watch, ShowItems, notifications and keep_awake, each a thread with a
+// private connection of its own. Loaded once, on the GUI's thread, by
+// whichever of them starts first, before it starts its thread, which
+// is how the table reaches the others' threads. Null if libdbus or any
+// of these is missing, dbuswhy saying which.
+struct Dbus {
+    void *(*get)(i32 bus, void *err);  // dbus_bus_get_private
+    void  (*exitondisc)(void *conn, u32 exit);
+    void  (*shut)(void *conn);         // dbus_connection_close
+    void  (*connunref)(void *conn);
+    void  (*match)(void *conn, char const *rule, void *err);
+    u32   (*read)(void *conn, i32 ms);  // dbus_connection_read_write
+    void *(*pop)(void *conn);
+    void  (*flush)(void *conn);
+    u32   (*fd)(void *conn, i32 *fd);
+    u32   (*send)(void *conn, void *msg, u32 *serial);
+    void *(*callw)(void *conn, void *msg, i32 ms, void *err);
+    void *(*newcall)(char const *dest, char const *path, char const *iface,
+                     char const *method);
+    u32   (*issignal)(void *msg, char const *iface, char const *name);
+    void  (*unref)(void *msg);         // dbus_message_unref
+    u32   (*iterinit)(void *msg, void *it);
+    u32   (*iternext)(void *it);
+    i32   (*itertype)(void *it);
+    void  (*itersub)(void *it, void *sub);
+    void  (*iterget)(void *it, void *value);
+    void  (*args)(void *msg, void *it);  // dbus_message_iter_init_append
+    u32   (*nest)(void *it, i32 type, char const *sig, void *sub);
+    u32   (*unnest)(void *it, void *sub);
+    u32   (*put)(void *it, i32 type, void const *value);
+};
+static Dbus *dbus;
+static Str   dbuswhy;
+static b32   dbustried;
 
 struct DbusIter {
     void *opaque[16];  // a DBusMessageIter, 72 bytes on 64-bit hosts
 };
 
-struct Portal {
-    GuiSdl      *p;
-    DbusGet      get;
-    DbusExit     exitondisc;
-    DbusMatch    match;
-    DbusRead     read;
-    DbusPop      pop;
-    DbusIsSignal issignal;
-    DbusIterInit iterinit;
-    DbusIterNext iternext;
-    DbusIterType itertype;
-    DbusIterSub  itersub;
-    DbusIterGet  iterget;
-    DbusUnref    unref;
-    DbusFlush    flush;
-};
+static Dbus *dbusload(Arena *perm)
+{
+    if (dbustried) {
+        return dbus;
+    }
+    dbustried = 1;
+    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
+    if (!h) {
+        dbuswhy = "libdbus is not installed";
+        return 0;
+    }
+    Dbus *d = alloc<Dbus>(perm);
+    u32 (*threadsinit)() = 0;
+    struct {
+        void       *slot;
+        char const *name;
+    } syms[] = {
+        {&threadsinit,   "dbus_threads_init_default"},
+        {&d->get,        "dbus_bus_get_private"},
+        {&d->exitondisc, "dbus_connection_set_exit_on_disconnect"},
+        {&d->shut,       "dbus_connection_close"},
+        {&d->connunref,  "dbus_connection_unref"},
+        {&d->match,      "dbus_bus_add_match"},
+        {&d->read,       "dbus_connection_read_write"},
+        {&d->pop,        "dbus_connection_pop_message"},
+        {&d->flush,      "dbus_connection_flush"},
+        {&d->fd,         "dbus_connection_get_unix_fd"},
+        {&d->send,       "dbus_connection_send"},
+        {&d->callw,      "dbus_connection_send_with_reply_and_block"},
+        {&d->newcall,    "dbus_message_new_method_call"},
+        {&d->issignal,   "dbus_message_is_signal"},
+        {&d->unref,      "dbus_message_unref"},
+        {&d->iterinit,   "dbus_message_iter_init"},
+        {&d->iternext,   "dbus_message_iter_next"},
+        {&d->itertype,   "dbus_message_iter_get_arg_type"},
+        {&d->itersub,    "dbus_message_iter_recurse"},
+        {&d->iterget,    "dbus_message_iter_get_basic"},
+        {&d->args,       "dbus_message_iter_init_append"},
+        {&d->nest,       "dbus_message_iter_open_container"},
+        {&d->unnest,     "dbus_message_iter_close_container"},
+        {&d->put,        "dbus_message_iter_append_basic"},
+    };
+    for (i32 i = 0; i < countof(syms); i++) {
+        void *f = dlsym(h, syms[i].name);
+        if (!f) {
+            dbuswhy = concat(perm, "libdbus lacks ", inistr(syms[i].name));
+            return 0;
+        }
+        __builtin_memcpy(syms[i].slot, &f, sizeof(f));  // into a function pointer
+    }
+    if (!threadsinit()) {
+        dbuswhy = "libdbus cannot be used from threads";
+        return 0;
+    }
+    dbus = d;
+    return d;
+}
+
+// A private connection to the session bus (0) or the system bus (1),
+// whose going away is no reason to exit, else null.
+static void *dbusconn(i32 bus)
+{
+    void *conn = dbus->get(bus, 0);
+    if (conn) {
+        dbus->exitondisc(conn, 0);
+    }
+    return conn;
+}
+
+static void dbusshut(void *conn)
+{
+    if (conn) {
+        dbus->shut(conn);
+        dbus->connunref(conn);
+    }
+}
 
 // The color-scheme of a SettingChanged signal: 1 dark, 2 light, 0 no
 // preference, or -1 if it is not that setting.
-static i32 portalscheme(Portal *d, void *msg)
+static i32 portalscheme(void *msg)
 {
     static char const *const want[] = {"org.freedesktop.appearance", "color-scheme"};
     DbusIter it = {};
-    if (!d->iterinit(msg, &it)) {
+    if (!dbus->iterinit(msg, &it)) {
         return -1;
     }
     for (i32 i = 0; i < 2; i++) {
         char const *s = 0;
-        if (d->itertype(&it) != 's') {
+        if (dbus->itertype(&it) != 's') {
             return -1;
         }
-        d->iterget(&it, &s);
-        if (!s || __builtin_strcmp(s, want[i]) || !d->iternext(&it)) {
+        dbus->iterget(&it, &s);
+        if (!s || __builtin_strcmp(s, want[i]) || !dbus->iternext(&it)) {
             return -1;
         }
     }
     DbusIter v = {};
-    if (d->itertype(&it) != 'v') {
+    if (dbus->itertype(&it) != 'v') {
         return -1;
     }
-    d->itersub(&it, &v);
+    dbus->itersub(&it, &v);
     u32 scheme = 0;
-    if (d->itertype(&v) != 'u') {
+    if (dbus->itertype(&v) != 'u') {
         return -1;
     }
-    d->iterget(&v, &scheme);
+    dbus->iterget(&v, &scheme);
     return (i32)scheme;
 }
 
+// The color-scheme the portal holds now, as portalscheme gives it: Read,
+// as SDL reads it at its start (ReadOne is newer), which wraps the value
+// in two variants, where ReadOne wraps it in one.
+static i32 portalread(void *conn)
+{
+    void *m = dbus->newcall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                            "org.freedesktop.portal.Settings", "Read");
+    if (!m) {
+        return -1;
+    }
+    char const *ns  = "org.freedesktop.appearance";
+    char const *key = "color-scheme";
+    DbusIter    it  = {};
+    dbus->args(m, &it);
+    b32   ok = dbus->put(&it, 's', &ns) && dbus->put(&it, 's', &key);
+    void *r  = ok ? dbus->callw(conn, m, 300, 0) : 0;  // SDL's own wait
+    dbus->unref(m);
+    if (!r) {
+        return -1;  // no portal, or none that answers
+    }
+    i32      scheme = -1;
+    DbusIter v[3]   = {};
+    i32      depth  = 0;
+    if (dbus->iterinit(r, &v[0])) {
+        for (; depth<2 && dbus->itertype(&v[depth])=='v'; depth++) {
+            dbus->itersub(&v[depth], &v[depth+1]);
+        }
+        if (dbus->itertype(&v[depth]) == 'u') {
+            u32 u = 0;
+            dbus->iterget(&v[depth], &u);
+            scheme = (i32)u;
+        }
+    }
+    dbus->unref(r);
+    return scheme;
+}
+
+// GuiSdl's portal from the portal's color-scheme: 1 (prefers dark) is
+// dark, and 2 (prefers light) and 0 (no preference) are light, as
+// GNOME's default style is light and is 0 to the portal. Else 0, as if
+// it said nothing, which leaves it to SDL (unknown, taken as dark).
+static i32 portaltheme(i32 scheme)
+{
+    switch (scheme) {
+    case 0:
+    case 2:  return 1;
+    case 1:  return 2;
+    default: return 0;
+    }
+}
+
+struct PortalWatch {
+    GuiSdl *p;
+    void   *conn;
+};
+
 static void portalthread(void *arg)
 {
-    Portal *d    = (Portal *)arg;
-    void   *conn = d->get(0, 0);  // the session bus, privately
-    if (!conn) {
-        return;  // no session bus: no portal to follow
-    }
-    d->exitondisc(conn, 0);  // the bus going away is no reason to exit
-    d->match(conn, "type='signal',interface='org.freedesktop.portal.Settings',"
-                   "member='SettingChanged',arg0='org.freedesktop.appearance',"
-                   "arg1='color-scheme'", 0);
-    d->flush(conn);
-    while (d->read(conn, -1)) {
-        for (void *m; (m = d->pop(conn));) {
-            i32 scheme = -1;
-            if (d->issignal(m, "org.freedesktop.portal.Settings", "SettingChanged")) {
-                scheme = portalscheme(d, m);
+    // What came in with portalwatch's Read is queued already, and read
+    // blocks on the socket alone: pop first, then wait for more.
+    PortalWatch *w = (PortalWatch *)arg;
+    do {
+        for (void *m; (m = dbus->pop(w->conn));) {
+            i32 theme = 0;
+            if (dbus->issignal(m, "org.freedesktop.portal.Settings", "SettingChanged")) {
+                theme = portaltheme(portalscheme(m));
             }
-            d->unref(m);
-            if (scheme >= 0) {
-                __atomic_store_n(&d->p->portal, scheme==2 ? 1 : 2, __ATOMIC_RELEASE);
+            dbus->unref(m);
+            if (theme) {
+                __atomic_store_n(&w->p->portal, theme, __ATOMIC_RELEASE);
                 SDL_Event e = {};
                 e.type = SDL_EVENT_SYSTEM_THEME_CHANGED;
                 e.common.timestamp = SDL_GetTicksNS();
                 SDL_PushEvent(&e);
             }
         }
-    }
+    } while (dbus->read(w->conn, -1));
 }
 
-// Start the portal watch, if libdbus is there to watch with.
+// Start the portal watch, if libdbus is there to watch with: on the GUI's
+// thread, before the window opens, so that the scheme read here is the
+// one it opens in (SDL's own read takes no preference as unknown). The
+// match goes first, so a change from here on reaches the thread.
 static void portalwatch(Os *os, Arena *perm, GuiSdl *p)
 {
-    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
-    if (!h) {
-        return;
+    void *conn = dbusload(perm) ? dbusconn(0) : 0;
+    if (!conn) {
+        return;  // no session bus: no portal to follow
     }
-    Portal  *d    = alloc<Portal>(perm);
-    DbusInit init = (DbusInit)dlsym(h, "dbus_threads_init_default");
-    d->p          = p;
-    d->get        = (DbusGet)dlsym(h, "dbus_bus_get_private");
-    d->exitondisc = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-    d->match      = (DbusMatch)dlsym(h, "dbus_bus_add_match");
-    d->read       = (DbusRead)dlsym(h, "dbus_connection_read_write");
-    d->pop        = (DbusPop)dlsym(h, "dbus_connection_pop_message");
-    d->issignal   = (DbusIsSignal)dlsym(h, "dbus_message_is_signal");
-    d->iterinit   = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
-    d->iternext   = (DbusIterNext)dlsym(h, "dbus_message_iter_next");
-    d->itertype   = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
-    d->itersub    = (DbusIterSub)dlsym(h, "dbus_message_iter_recurse");
-    d->iterget    = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
-    d->unref      = (DbusUnref)dlsym(h, "dbus_message_unref");
-    d->flush      = (DbusFlush)dlsym(h, "dbus_connection_flush");
-    b32 ok = init && d->get && d->exitondisc && d->match && d->read && d->pop &&
-             d->issignal && d->iterinit && d->iternext && d->itertype &&
-             d->itersub && d->iterget && d->unref && d->flush;
-    if (ok && init()) {
-        os_thread(os, portalthread, d);
-    }
+    dbus->match(conn, "type='signal',interface='org.freedesktop.portal.Settings',"
+                      "member='SettingChanged',arg0='org.freedesktop.appearance',"
+                      "arg1='color-scheme'", 0);
+    dbus->flush(conn);
+    p->portal = portaltheme(portalread(conn));  // no thread yet
+    PortalWatch *w = alloc<PortalWatch>(perm);
+    w->p    = p;
+    w->conn = conn;
+    os_thread(os, portalthread, w);
 }
 #endif
 
@@ -389,7 +530,8 @@ static bool SDLCALL sdlwatch(void *ud, SDL_Event *e)
     return 1;
 }
 
-static b32 sdlwindow(Os *, Gui *, GuiSdl *, Str title);
+static b32 sdlwindow(Os *, Gui *, GuiSdl *, Arena, Str title);
+static void keyrepeat(GuiSdl *, SDL_KeyboardEvent *);
 
 // Whether windows are Wayland's, whose compositor places them, so that
 // a window knows neither where it is nor how to move.
@@ -401,7 +543,11 @@ static b32 wayland()
 
 static u32 os_guilimits(Os *)
 {
-    return wayland() ? GUI_NOPLACE|GUI_NOSERIAL : 0;
+    u32 r = wayland() ? GUI_NOPLACE|GUI_NOSERIAL : 0;
+    #ifndef __APPLE__
+    r |= GUI_NODRAGLOAD;  // Linux's drags never say what they hold
+    #endif
+    return r;
 }
 
 static i32 os_guidisplays(Os *, WinBox *out, i32 max)
@@ -581,8 +727,13 @@ using ObjcBool = signed char;
 static char const reopentypes[] = "c@:@c";
 #endif
 
+static b32 macinert;  // checklist windows ignore real input (machandsoff)
+
 static ObjcBool shouldreopen(void *, void *, void *, ObjcBool)
 {
+    if (macinert) {
+        return 0;  // a real click on the Dock's icon, dropped
+    }
     SDL_Event e = {};
     e.type      = reopenevent;
     e.user.code = TRAY_OPEN;
@@ -656,6 +807,16 @@ static char const *cstring(void *ns)
     return ns ? objcsend<char const *>(ns, "UTF8String") : 0;
 }
 
+// An NSString of s by its length, which may hold a NUL, or nil if it
+// isn't UTF-8.
+static void *nsstringn(Str s)
+{
+    void *o = objcsend<void *>(objc_getClass("NSString"), "alloc");
+    o = objcsend<void *>(o, "initWithBytes:length:encoding:", (void *)s.data, (uz)s.len,
+                         (uz)4);  // NSUTF8StringEncoding
+    return o ? objcsend<void *>(o, "autorelease") : 0;
+}
+
 // The application menu's Settings... (Cmd+,), where macOS users look
 // for an app's settings. SDL adds it as "Preferences...", with no action
 // and so disabled: here it is renamed as macOS 13 names it, and made to
@@ -697,6 +858,55 @@ static void handlesettings(u32 trayevent)
     objc_autoreleasePoolPop(pool);
 }
 
+// The Window menu's Close (Cmd+W), as SDL makes it, would close the
+// window before the app saw the key. It keeps the key, its action taken
+// through the application's delegate, as Settings... is: for the app's
+// own window it posts a tray event (TRAY_CLOSEKEY), and the app closes
+// the front file tab while Files has the focus, else the window
+// (menukeys); any other window, such as the About panel, closes as
+// Close closed it.
+static u32 closeevent;
+
+static void closeaction(void *, void *, void *sender)
+{
+    void *app = objcsend<void *>(objc_getClass("NSApplication"), "sharedApplication");
+    void *key = app ? objcsend<void *>(app, "keyWindow") : 0;
+    void *cls = objc_getClass("SDL3Window");
+    if (key && cls && objcsend<bool>(key, "isKindOfClass:", cls)) {
+        SDL_Event e = {};
+        e.type      = closeevent;
+        e.user.code = TRAY_CLOSEKEY;
+        SDL_PushEvent(&e);
+    } else if (key) {
+        objcsend<void>(key, "performClose:", sender);
+    }
+}
+
+static void handleclose(u32 trayevent)
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *app  = objcsend<void *>(objc_getClass("NSApplication"), "sharedApplication");
+    void *bar  = app ? objcsend<void *>(app, "mainMenu") : 0;
+    void *dlg  = app ? objcsend<void *>(app, "delegate") : 0;
+    void *sel  = sel_registerName("performClose:");
+    for (iz t = 0, nt = bar && dlg ? objcsend<iz>(bar, "numberOfItems") : 0; t < nt; t++) {
+        void *top  = objcsend<void *>(bar, "itemAtIndex:", t);
+        void *menu = top ? objcsend<void *>(top, "submenu") : 0;
+        for (iz i = 0, n = menu ? objcsend<iz>(menu, "numberOfItems") : 0; i < n; i++) {
+            void       *it  = objcsend<void *>(menu, "itemAtIndex:", i);
+            char const *key = cstring(objcsend<void *>(it, "keyEquivalent"));
+            if (key && !__builtin_strcmp(key, "w") && objcsend<void *>(it, "action") == sel) {
+                closeevent = trayevent;
+                class_addMethod(object_getClass(dlg), sel_registerName("prosperoClose:"),
+                                (void *)closeaction, "v@:@");
+                objcsend<void>(it, "setTarget:", dlg);
+                objcsend<void>(it, "setAction:", sel_registerName("prosperoClose:"));
+            }
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
 // Dictation apps (Wispr Flow, superwhisper) put their text on the
 // clipboard and post Cmd+V, as a V whose flags alone hold Cmd, with no
 // Cmd key event before it. SDL learns of modifiers from flagsChanged
@@ -713,8 +923,15 @@ enum : uz {
 };
 
 struct NsPoint { double x, y; };
+struct NsRange { uz loc, len; };
+struct NsRect  { double x, y, w, h; };
+enum : uz { NSNOTFOUND = (uz)I64MAX };
 static void (*macsendevent)(void *, void *, void *);
 static b32    macmodsent;  // a key's modifiers were sent, to let go
+static b32    macsynth;    // macflagpaste's own events are being sent
+static i32    mackeydepth; // key downs being dispatched (a11y_macos.cpp)
+static void  *macdropsoon; // a text input whose input method to tell, after the key
+static void   mackeydone();
 
 static uz sdlmodflags()
 {
@@ -736,13 +953,19 @@ static void macsend(void *self, void *sel, void *ev)
 {
     uz   type = objcsend<uz>(ev, "type");
     b32  key  = type==NSKEYDOWN || type==NSKEYUP;
+    if (macinert && !macsynth && (key || type==NSFLAGSCHANGED)) {
+        return;  // a real key, which a checklist's window ignores
+    }
     uz   mods = key ? objcsend<uz>(ev, "modifierFlags") : 0;
     iz   win  = key ? objcsend<iz>(ev, "windowNumber") : 0;
     if (key && (mods&NSMODMASK)!=sdlmodflags()) {
         macsendevent(self, sel, nskeyevent(NSFLAGSCHANGED, mods, win, "", 0));
         macmodsent = 1;
     }
+    mackeydepth += type==NSKEYDOWN;
     macsendevent(self, sel, ev);
+    mackeydepth -= type==NSKEYDOWN;
+    mackeydone();
     if (type==NSKEYUP && macmodsent) {
         macmodsent = 0;
         uz now = objcsend<uz>(objc_getClass("NSEvent"), "modifierFlags");
@@ -752,6 +975,9 @@ static void macsend(void *self, void *sel, void *ev)
 
 extern "C" void *class_getInstanceMethod(void *, void *);
 extern "C" void *method_setImplementation(void *, void *);
+
+static void axmacinit(Gui *);  // a11y_macos.cpp
+static void macimedropped();   // a11y_macos.cpp
 
 static void handlemodflags()
 {
@@ -765,6 +991,381 @@ static void handlemodflags()
     }
 }
 
+// What a drag holds, before its drop. AppKit lets the window read the
+// drag's pasteboard as it enters, which SDL never does, so SDL's window
+// class gets its own draggingEntered: and draggingUpdated:. Each lets
+// SDL's run (which sends the drag's positions), then answers no
+// (NSDragOperationNone) where the core would refuse a drop at that point
+// (gui_dragrefuse), so Finder shows no badge and the drag snaps back,
+// and else SDL's own answer (Generic or Copy). A draggingEnded: is added
+// that calls SDL's draggingExited:, which ends SDL's drag and sends its
+// DROP_COMPLETE, as SDL's drops that fail (no type it wants, no data)
+// never do; after a real drop it is a second end, which changes
+// nothing. Installed once, before any window exists, as handlemodflags
+// is: a second time would save its own methods as SDL's.
+enum : uz {
+    NSDRAGNONE    = 0,
+    NSDRAGCOPY    = 1,
+    NSDRAGGENERIC = 4,
+    NSDRAGMOVE    = 16,
+};
+using MacDragOp = uz (*)(void *, void *, void *);
+static GuiSdl   *macdragp;
+static MacDragOp macdragentered;  // SDL's own
+static MacDragOp macdragupdated;
+static void    (*macdragended)(void *, void *, void *);  // NSWindow's, or null
+
+extern "C" void *method_getImplementation(void *);
+
+// What the drag info's pasteboard holds: an item with a file URL is a
+// file, a folder if the URL ends in '/', which NSURL writes for a
+// directory, a file reference URL (Finder's) too. Only the first
+// DROPLOAD_SCAN items are read (dropload). Nothing resolves or stats
+// a URL, so a folder on a share never holds up the drag. No file URL:
+// text if an item holds text, else something else.
+static DropLoad macdragload(void *info)
+{
+    void    *pool  = objc_autoreleasePoolPush();
+    void    *pb    = objcsend<void *>(info, "draggingPasteboard");
+    void    *items = pb ? objcsend<void *>(pb, "pasteboardItems") : 0;
+    uz       n     = items ? objcsend<uz>(items, "count") : 0;
+    uz       scan  = n<(uz)DROPLOAD_SCAN ? n : (uz)DROPLOAD_SCAN;
+    void    *furl  = nsstring("public.file-url");
+    void    *text  = nsstring("public.utf8-plain-text");
+    i32      files = 0;
+    i32      dirs  = 0;
+    b32      words = 0;
+    for (uz i = 0; i < scan; i++) {
+        void       *it  = objcsend<void *>(items, "objectAtIndex:", i);
+        char const *url = cstring(objcsend<void *>(it, "stringForType:", furl));
+        if (url) {
+            uz len = __builtin_strlen(url);
+            files++;
+            dirs += len && url[len-1]=='/';
+        } else {
+            void *types = objcsend<void *>(it, "types");
+            words |= types && objcsend<ObjcBool>(types, "containsObject:", text);
+        }
+    }
+    objc_autoreleasePoolPop(pool);
+    return dropload(n>(uz)I64MAX ? I64MAX : (i64)n, (i32)scan, files, dirs, words);
+}
+
+// The answer to a drag at the info's point, SDL's own (r) unless the
+// core would refuse a drop there. The point is in the window's own
+// coordinates, its origin at the bottom left, as SDL turns it.
+static uz macdragverdict(void *self, void *info, uz r)
+{
+    GuiSdl *p   = macdragp;
+    void   *win = p && p->window
+                  ? SDL_GetPointerProperty(SDL_GetWindowProperties(p->window),
+                                           SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0)
+                  : 0;
+    if (r==NSDRAGNONE || !win || win!=self) {
+        return r;  // nothing taken, or not the app's window
+    }
+    i32     h  = 0;
+    SDL_GetWindowSize(p->window, 0, &h);
+    NsPoint at = objcsend<NsPoint>(info, "draggingLocation");
+    f32     x  = (f32)at.x;
+    f32     y  = (f32)(h - at.y);
+    b32     in = x>=0 && y>=0;  // else over the title bar
+    return gui_dragrefuse(p->gui, x, y, in, p->dragload) ? NSDRAGNONE : r;
+}
+
+static uz macdragenter(void *self, void *sel, void *info)
+{
+    if (macdragp) {
+        macdragp->dragload = macdragload(info);
+    }
+    uz r = macdragentered(self, sel, info);
+    // SDL sends nothing as a drag enters: its first position, now, so
+    // the place shows from the start
+    macdragupdated(self, sel_registerName("draggingUpdated:"), info);
+    return macdragverdict(self, info, r);
+}
+
+static uz macdragupdate(void *self, void *sel, void *info)
+{
+    return macdragverdict(self, info, macdragupdated(self, sel, info));
+}
+
+static void macdragend(void *self, void *sel, void *info)
+{
+    objcsend<void>(self, "draggingExited:", info);
+    if (macdragended) {
+        macdragended(self, sel, info);
+    }
+}
+
+static void handledrags(GuiSdl *p)
+{
+    void *cls = objc_getClass("SDL3Window");
+    void *in  = sel_registerName("draggingEntered:");
+    void *up  = sel_registerName("draggingUpdated:");
+    void *end = sel_registerName("draggingEnded:");
+    void *mi  = cls ? class_getInstanceMethod(cls, in) : 0;
+    void *mu  = cls ? class_getInstanceMethod(cls, up) : 0;
+    if (!mi || !mu || macdragentered || macdragupdated) {
+        return;
+    }
+    macdragp       = p;
+    macdragentered = (MacDragOp)method_setImplementation(mi, (void *)macdragenter);
+    macdragupdated = (MacDragOp)method_setImplementation(mu, (void *)macdragupdate);
+    // NSWindow's own, inherited, is chained to; should SDL ever define
+    // one, it is replaced, and chained to likewise
+    void *me = class_getInstanceMethod(cls, end);
+    macdragended = me ? (void (*)(void *, void *, void *))method_getImplementation(me) : 0;
+    if (!class_addMethod(cls, end, (void *)macdragend, "v@:@")) {
+        method_setImplementation(me, (void *)macdragend);
+    }
+}
+
+// The checklist's drag (GEV_DRAG), as Finder's or an editor's comes: a
+// drag info of a class made here (ProsperoDragInfo), over a pasteboard of
+// its own holding a file URL per path or the words, handed to the
+// window's own dragging methods, SDL's and those above. It lasts from
+// its first move over the window to its leaving or drop, or until one
+// holding something else comes. A drop goes through SDL's own
+// performDragOperation:, as AppKit calls it only where the drag was
+// taken, which reads the pasteboard and sends its files.
+static void  *macdraginfo;  // the drag info, made once
+static void  *macdragpb;    // the drag's pasteboard, retained, or null
+static u64    macdraghash;  // what it holds
+static f32    macdragx;     // where, in the window's coordinates
+static f32    macdragy;
+
+static void *macinfopb(void *, void *)
+{
+    return macdragpb;
+}
+
+static NsPoint macinfoloc(void *, void *)
+{
+    i32 h = 0;
+    if (macdragp && macdragp->window) {
+        SDL_GetWindowSize(macdragp->window, 0, &h);
+    }
+    return {macdragx, h - (f64)macdragy};
+}
+
+static uz macinfomask(void *, void *)
+{
+    return NSDRAGCOPY|NSDRAGGENERIC|NSDRAGMOVE;  // as Finder allows
+}
+
+// Ends the checklist's drag, if any: left, or dropped where taken.
+static void macdragstop(void *win, b32 drop)
+{
+    if (!macdragpb) {
+        return;
+    }
+    if (drop) {
+        objcsend<ObjcBool>(win, "performDragOperation:", macdraginfo);
+    } else {
+        objcsend<void>(win, "draggingExited:", macdraginfo);
+    }
+    objcsend<void>(win, "draggingEnded:", macdraginfo);
+    objcsend<void>(macdragpb, "releaseGlobally");
+    objcsend<void>(macdragpb, "release");
+    macdragpb = 0;
+}
+
+static void macdrag(GuiSdl *p, GuiEvent *ge)
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *win  = SDL_GetPointerProperty(SDL_GetWindowProperties(p->window),
+                                        SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0);
+    if (!macdraginfo) {
+        void *cls = objc_allocateClassPair(objc_getClass("NSObject"), "ProsperoDragInfo", 0);
+        if (cls) {
+            class_addMethod(cls, sel_registerName("draggingPasteboard"), (void *)macinfopb,
+                            "@@:");
+            class_addMethod(cls, sel_registerName("draggingLocation"), (void *)macinfoloc,
+                            "{CGPoint=dd}@:");
+            class_addMethod(cls, sel_registerName("draggingSourceOperationMask"),
+                            (void *)macinfomask, "Q@:");
+            objc_registerClassPair(cls);
+            macdraginfo = objcsend<void *>(objcsend<void *>(cls, "alloc"), "init");
+        }
+    }
+    if (!win || !macdraginfo || !macdragentered) {
+        ge->x = -1;  // no word of the drag to give
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
+    u64 held = hash(ge->text) ^ (u64)ge->key;
+    if (macdragpb && (ge->button==0 || held!=macdraghash)) {
+        macdragstop(win, 0);
+    }
+    if (ge->button == 0) {
+        ge->x = 0;
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+
+    // The window's coordinates are ImGui's; the title bar's point is
+    // above them, as the platform has it
+    macdragx = ge->x;
+    macdragy = ge->y;
+    uz answer = NSDRAGNONE;
+    if (!macdragpb) {
+        void *list = objcsend<void *>(objc_getClass("NSMutableArray"), "array");
+        char const *item = ge->text.cdata;  // NUL-separated
+        char const *end  = item + ge->text.len;
+        for (; item && item<end; item += __builtin_strlen(item) + 1) {
+            void *ns = nsstring(item);
+            objcsend<void>(list, "addObject:", ge->key ? ns
+                : objcsend<void *>(objc_getClass("NSURL"), "fileURLWithPath:", ns));
+        }
+        void *pb = objcsend<void *>(objc_getClass("NSPasteboard"), "pasteboardWithUniqueName");
+        if (!pb) {
+            ge->x = -1;
+            objc_autoreleasePoolPop(pool);
+            return;
+        }
+        macdragpb   = objcsend<void *>(pb, "retain");
+        macdraghash = held;
+        objcsend<iz>(macdragpb, "clearContents");
+        objcsend<ObjcBool>(macdragpb, "writeObjects:", list);
+        answer = objcsend<uz>(win, "draggingEntered:", macdraginfo);
+        if (ge->button == 2) {
+            answer = objcsend<uz>(win, "draggingUpdated:", macdraginfo);
+        }
+    } else {
+        answer = objcsend<uz>(win, "draggingUpdated:", macdraginfo);
+    }
+    if (ge->button == 2) {
+        macdragstop(win, answer != NSDRAGNONE);
+    }
+    ge->x = answer != NSDRAGNONE;
+    objc_autoreleasePoolPop(pool);
+}
+
+// Tell the input method serving the window's text input to drop what it
+// composes, before SDL replaces that view (os_guiimereset): Cocoa has no
+// other way to say so, and a view taken away may get the text committed
+// to it instead. Dictation, too, keeps its marked text until told.
+// Meanwhile, and while SDL then takes the view away, a commit from it,
+// an unmarkText or text from no key, commits nothing (a11y_macos.cpp).
+static b32 macdiscarding;
+
+static void macdiscardof(void *resp)
+{
+    void *ctx = objcsend<void *>(resp, "inputContext");
+    if (ctx) {
+        b32 was = macdiscarding;
+        macdiscarding = 1;
+        objcsend<void>(ctx, "discardMarkedText");
+        macdiscarding = was;
+    }
+}
+
+static void macdiscard(SDL_Window *w)
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *win  = SDL_GetPointerProperty(SDL_GetWindowProperties(w),
+                                        SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0);
+    void *resp = win ? objcsend<void *>(win, "firstResponder") : 0;
+    void *cls  = objc_getClass("SDL3TranslatorResponder");
+    if (resp && cls && objcsend<ObjcBool>(resp, "isKindOfClass:", cls)) {
+        macdiscardof(resp);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+// A key's dispatch is over: an input method whose marked text the key
+// ended (a11y_macos.cpp, Dictation's) is told now, not from inside its
+// own handling of the key.
+static void mackeydone()
+{
+    if (!mackeydepth && macdropsoon) {
+        void *resp = macdropsoon;
+        macdropsoon = 0;
+        void *pool = objc_autoreleasePoolPush();
+        macdiscardof(resp);
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+// The checklist's Dictation (GEV_NSTEXT): calls to the window's text
+// input as Dictation makes them, through AppKit's NSTextInputClient, so
+// the text input's methods (a11y_macos.cpp, over SDL's) run as they
+// would for it. The checklist's window is never key, so text input is
+// started here, until kind 4: SDL would drop the text, but the text
+// model takes it.
+// Kind 5 asks NSAccessibility instead, as Voice Control would: of the
+// window and its content view, through the wrappers to AppKit's own.
+static b32 macnststarted;
+
+static void macnstext(SDL_Window *w, GuiEvent *ge)
+{
+    if ((i32)ge->x == 4) {
+        if (macnststarted) {
+            SDL_StopTextInput(w);
+        }
+        macnststarted = 0;
+        return;
+    } else if ((i32)ge->x == 5) {
+        void *pool = objc_autoreleasePoolPush();
+        void *win  = SDL_GetPointerProperty(SDL_GetWindowProperties(w),
+                                            SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0);
+        void *view = win ? objcsend<void *>(win, "contentView") : 0;
+        void *role = nsstring("AXRole");
+        if (!view) {
+            ge->x = -2;
+        } else {
+            objcsend<void *>(win, "accessibilityAttributeValue:", role);
+            objcsend<void *>(view, "accessibilityAttributeValue:", role);
+            objcsend<void *>(win, "accessibilityAttributeNames");
+        }
+        objc_autoreleasePoolPop(pool);
+        return;
+    } else if (!SDL_TextInputActive(w)) {
+        macnststarted = SDL_StartTextInput(w);
+    }
+    void *pool = objc_autoreleasePoolPush();
+    void *win  = SDL_GetPointerProperty(SDL_GetWindowProperties(w),
+                                        SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0);
+    void *resp = win ? objcsend<void *>(win, "firstResponder") : 0;
+    void *cls  = objc_getClass("SDL3TranslatorResponder");
+    void *s    = nsstringn(ge->text);
+    if (!resp || !cls || !s || !objcsend<ObjcBool>(resp, "isKindOfClass:", cls)) {
+        ge->x = -2;
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
+    NsRange none = {NSNOTFOUND, 0};
+    NsRange got  = {};
+    switch ((i32)ge->x) {
+    case 0:
+        objcsend<void>(resp, "insertText:replacementRange:", s, none);
+        break;
+    case 1:
+        objcsend<void>(resp, "setMarkedText:selectedRange:replacementRange:", s,
+                       NsRange{objcsend<uz>(s, "length"), 0}, none);
+        break;
+    case 2:
+        objcsend<void>(resp, "unmarkText");
+        break;
+    case 3:
+        objcsend<NsRange>(resp, "selectedRange");
+        objcsend<NsRange>(resp, "markedRange");
+        objcsend<ObjcBool>(resp, "hasMarkedText");
+        objcsend<void *>(resp, "attributedSubstringForProposedRange:actualRange:",
+                         NsRange{0, 1}, &got);
+        #if __arm64__  // elsewhere a struct this size comes by objc_msgSend_stret
+        objcsend<NsRect>(resp, "firstRectForCharacterRange:actualRange:", NsRange{0, 0}, &got);
+        #endif
+        objcsend<uz>(resp, "characterIndexForPoint:", NsPoint{});
+        objcsend<void *>(resp, "validAttributesForMarkedText");
+        objcsend<void>(resp, "doCommandBySelector:", sel_registerName("noop:"));
+        break;
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
 // The checklist's paste as dictation apps post it (GEV_FLAGPASTE), sent
 // to the application as AppKit would: Cmd only in V's flags.
 static void macflagpaste(GuiEvent *ge)
@@ -776,10 +1377,12 @@ static void macflagpaste(GuiEvent *ge)
         return (m&SDL_KMOD_GUI ? KEY_CMD : 0) | (m&SDL_KMOD_CTRL ? KEY_CTRL : 0) |
                (m&SDL_KMOD_SHIFT ? KEY_SHIFT : 0) | (m&SDL_KMOD_ALT ? KEY_ALT : 0);
     };
+    macsynth = 1;
     objcsend<void>(app, "sendEvent:", nskeyevent(NSKEYDOWN, (uz)1<<20, 0, "v", (unsigned short)9));
     ge->x = (f32)mods();
     objcsend<void>(app, "sendEvent:", nskeyevent(NSKEYUP, (uz)1<<20, 0, "v", (unsigned short)9));
     ge->y = (f32)mods();
+    macsynth = 0;
     objc_autoreleasePoolPop(pool);
 }
 
@@ -846,6 +1449,12 @@ static void macliprace(SDL_Window *w, GuiEvent *ge)
         objcsend<void>(center, "postNotificationName:object:", key, win);
         objc_autoreleasePoolPop(p);
     }
+    if (macinert) {
+        // It never really became key, and SDL's keyboard focus, which
+        // has ImGui read the real mouse, goes as it came
+        objcsend<void>(center, "postNotificationName:object:",
+                       nsstring("NSWindowDidResignKeyNotification"), win);
+    }
     i64 last = objcsend<i64>(macracepb, "changeCount");
     method_setImplementation(m, was);
     kill(pid, SIGTERM);
@@ -855,6 +1464,162 @@ static void macliprace(SDL_Window *w, GuiEvent *ge)
     ge->x = (f32)n;
     ge->y = (f32)(last - first);
     objc_autoreleasePoolPop(pool);
+}
+
+// A checklist on the Mac, hands off (PROSPERO_TEST_HANDSOFF=1, which
+// tests/gui.py sets): it shares the desktop with its user, so it keeps
+// to a pasteboard of its own, and its windows ignore real input.
+//
+// The pasteboard: SDL's Cocoa clipboard asks +[NSPasteboard
+// generalPasteboard] each time, so that method answers a named
+// pasteboard of this process's, from before SDL_Init until after
+// SDL_Quit. Text, images, clears, and SDL's read of the types as the
+// window becomes key all land there, through SDL's real code. The
+// clipboard race (macliprace) swaps the method again within, and puts
+// this back. PROSPERO_TEST_CLIPBOARD=1 keeps the real one.
+//
+// The windows (unless PROSPERO_TEST_INPUT=1): never key, transparent to
+// the mouse, so that clicks and scrolls go to what is underneath; real
+// keys dropped as the application receives them (macsend); never the
+// active app (macnofront); an empty menu bar; the Dock's icon and the
+// tray's menu do nothing. Synthetic input, which the checklist pushes
+// into SDL's queue, is unaffected.
+extern "C" void *NSPasteboardNameGeneral;  // NSString *
+static void *macownpb;    // the private pasteboard, retained, or null
+static void *macownwas;   // generalPasteboard's own implementation
+static i64   macownmark[2];  // change counts at GEV_CLIPOWN's mark
+
+static void *macowngeneral(void *, void *)
+{
+    return macownpb;
+}
+
+static void machandsoff(Os *os, Arena scratch)
+{
+    if (!os_getenv(os, &scratch, "PROSPERO_TEST_HANDSOFF").len) {
+        return;
+    }
+    macinert = !os_getenv(os, &scratch, "PROSPERO_TEST_INPUT").len;
+    if (os_getenv(os, &scratch, "PROSPERO_TEST_CLIPBOARD").len) {
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    char  name[64];
+    snprintf(name, sizeof(name), "com.nullprogram.prospero.checklist.%d", (int)getpid());
+    void *pb = objcsend<void *>(objc_getClass("NSPasteboard"), "pasteboardWithName:",
+                                nsstring(name));
+    void *m  = class_getClassMethod(objc_getClass("NSPasteboard"),
+                                    sel_registerName("generalPasteboard"));
+    if (pb && m) {
+        macownpb = objcsend<void *>(pb, "retain");
+        objcsend<iz>(macownpb, "clearContents");
+        macownwas = method_setImplementation(m, (void *)macowngeneral);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+// After SDL_Quit, or a failed SDL_Init: the general pasteboard as it was.
+static void machandsoffend()
+{
+    if (!macownpb) {
+        return;
+    }
+    void *m = class_getClassMethod(objc_getClass("NSPasteboard"),
+                                   sel_registerName("generalPasteboard"));
+    method_setImplementation(m, macownwas);
+    objcsend<void>(macownpb, "releaseGlobally");
+    objcsend<void>(macownpb, "release");
+    macownpb  = 0;
+    macownwas = 0;
+}
+
+// The real general pasteboard's change count, by its name, past the
+// swapped method.
+static i64 macrealcount()
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *pb   = objcsend<void *>(objc_getClass("NSPasteboard"), "pasteboardWithName:",
+                                  NSPasteboardNameGeneral);
+    i64   n    = pb && pb!=macownpb ? objcsend<i64>(pb, "changeCount") : -1;
+    objc_autoreleasePoolPop(pool);
+    return n;
+}
+
+// GEV_CLIPOWN: down 0 marks both change counts, down 1 gives how far
+// each moved since.
+static void macclipown(GuiEvent *ge)
+{
+    i64 real = macrealcount();
+    if (!macownpb || real<0) {
+        ge->x = -1;
+        return;
+    }
+    i64 own = objcsend<i64>(macownpb, "changeCount");
+    if (!ge->down) {
+        macownmark[0] = own;
+        macownmark[1] = real;
+    } else {
+        ge->x = (f32)(own - macownmark[0]);
+        ge->y = (f32)(real - macownmark[1]);
+    }
+}
+
+// Never in front: macOS activates a new process launched while the app
+// that launched it, in the end, is in front (a terminal, or the agent's
+// app), and the hand-off may too, so activation goes straight back to
+// the app in front before, as it changes. Real keys that come meanwhile
+// are dropped (macsend).
+static void *macfront;  // the latest other app in front, retained
+
+static void macfrontset(void *app)
+{
+    if (app && objcsend<i32>(app, "processIdentifier")!=(i32)getpid() && app!=macfront) {
+        objcsend<void *>(app, "retain");
+        if (macfront) {
+            objcsend<void>(macfront, "release");
+        }
+        macfront = app;
+    }
+}
+
+static void macnofront()
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *ws   = objcsend<void *>(objc_getClass("NSWorkspace"), "sharedWorkspace");
+    macfrontset(objcsend<void *>(ws, "frontmostApplication"));
+    objcsend<void *>(objcsend<void *>(ws, "notificationCenter"),
+        "addObserverForName:object:queue:usingBlock:",
+        nsstring("NSWorkspaceDidActivateApplicationNotification"), (void *)0, (void *)0,
+        ^(void *note) {
+            void *info = objcsend<void *>(note, "userInfo");
+            macfrontset(objcsend<void *>(info, "objectForKey:",
+                                         nsstring("NSWorkspaceApplicationKey")));
+        });
+    objcsend<void *>(objcsend<void *>(objc_getClass("NSNotificationCenter"), "defaultCenter"),
+        "addObserverForName:object:queue:usingBlock:",
+        nsstring("NSApplicationDidBecomeActiveNotification"), (void *)0, (void *)0,
+        ^(void *) {
+            if (macfront && !objcsend<ObjcBool>(macfront, "isTerminated")) {
+                objcsend<ObjcBool>(macfront, "activateWithOptions:", (uz)0);
+            } else {
+                objcsend<void>(objcsend<void *>(objc_getClass("NSApplication"),
+                                                "sharedApplication"), "deactivate");
+            }
+        });
+    objc_autoreleasePoolPop(pool);
+}
+
+// An empty menu bar, which offers nothing after a Cmd+Tab.
+static void macnomenu()
+{
+    void *app  = objcsend<void *>(objc_getClass("NSApplication"), "sharedApplication");
+    void *menu = objcsend<void *>(objcsend<void *>(objc_getClass("NSMenu"), "alloc"), "init");
+    if (app && menu) {
+        objcsend<void>(app, "setMainMenu:", menu);
+    }
+    if (menu) {
+        objcsend<void>(menu, "release");
+    }
 }
 
 static void macwillpresent(void *, void *, void *, void *, void (^done)(uz))
@@ -1064,7 +1829,8 @@ static b32 sdlfailed(Os *os, Arena t, Str what, Str why = {})
     return 0;
 }
 
-static b32 os_guiopen(Os *os, Gui *g, Str title)
+// arenalint: frame ok, as title is a literal
+static b32 os_guiopen(Os *os, Gui *g, Arena scratch, Str title)
 {
     GuiSdl *p = (GuiSdl *)os->gui;
     if (p) {
@@ -1072,7 +1838,7 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
         dockicon(1);
         #endif
         p->framedark = -1;
-        if (!sdlwindow(os, g, p, title)) {
+        if (!sdlwindow(os, g, p, scratch, title)) {
             return 0;
         }
         SDL_DestroyWindow(p->waiter);
@@ -1081,6 +1847,7 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
     }
     p = alloc<GuiSdl>(&g->perm);
     p->gui = g;
+    keyrepeat(p, 0);
     SDL_SetHint(SDL_HINT_POLL_SENTINEL, "0");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");  // sigthread's job
     // A click that activates the window also reaches what it lands on,
@@ -1095,6 +1862,14 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
     // elsewhere on macOS: SDL turns that off unless asked, as it reads
     // the hint once, in SDL_Init
     SDL_SetHint(SDL_HINT_MAC_SCROLL_MOMENTUM, "1");
+    // No press and hold: a held key repeats, as terminals have it (vi's
+    // motions), rather than bringing up the accent picker. SDL registers
+    // ApplePressAndHoldEnabled by this hint in SDL_Init, over any default
+    // registered before it; the user's own setting for the app still
+    // wins. AppKit reads it once, at the first held key, so it can't
+    // follow the terminal's focus: the text fields lose the picker too,
+    // keeping dead keys.
+    SDL_SetHint(SDL_HINT_MAC_PRESS_AND_HOLD, "0");
     if (g->drive) {
         // Synthetic input must not compete with the real mouse, which
         // the backend reads directly while the window has focus.
@@ -1102,26 +1877,38 @@ static b32 os_guiopen(Os *os, Gui *g, Str title)
     }
     #ifdef __APPLE__
     nopersist();
+    machandsoff(os, scratch);
     #endif
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        return sdlfailed(os, g->frame, "no display (Wayland or X11)");
+        #ifdef __APPLE__
+        machandsoffend();
+        #endif
+        return sdlfailed(os, scratch, "no display (Wayland or X11)");
     }
-    p->wakeevent  = SDL_RegisterEvents(3);
+    p->wakeevent  = SDL_RegisterEvents(4);
     p->trayevent  = p->wakeevent + 1;
     p->toastevent = p->wakeevent + 2;
+    p->awakeevent = p->wakeevent + 3;
     p->framedark = -1;
     #ifdef __APPLE__
     handlereopen(p->trayevent);
     handlesettings(p->trayevent);
+    handleclose(p->trayevent);
     handlemodflags();
+    handledrags(p);
+    if (macinert) {
+        macnomenu();
+        macnofront();
+    }
+    axmacinit(g);
     #endif
-    if (!sdlwindow(os, g, p, title)) {
+    #ifdef __linux__
+    portalwatch(os, &g->perm, p);  // before the window takes its theme
+    #endif
+    if (!sdlwindow(os, g, p, scratch, title)) {
         return 0;
     }
     os_thread(os, sigthread, 0);
-    #ifdef __linux__
-    portalwatch(os, &g->perm, p);
-    #endif
     return 1;
 }
 
@@ -1140,10 +1927,14 @@ static void glattrs(b32 es)
 
 // The window, its GL context, and ImGui's backends for them, which
 // os_guished takes down again.
-static b32 sdlwindow(Os *os, Gui *g, GuiSdl *p, Str title)
+// arenalint: frame ok, as title is os_guiopen's
+static b32 sdlwindow(Os *os, Gui *g, GuiSdl *p, Arena scratch, Str title)
 {
     SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
                             SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+    #ifdef __APPLE__
+    flags |= macinert ? SDL_WINDOW_NOT_FOCUSABLE : 0;  // never key (machandsoff)
+    #endif
     // Where it was last, if anywhere, fitted to the displays once it
     // exists and its borders are known, before it shows. Else its first
     // size, at the primary display's scale: X11's windows are in pixels,
@@ -1161,7 +1952,7 @@ static b32 sdlwindow(Os *os, Gui *g, GuiSdl *p, Str title)
     i32 w = geom.box.w;
     i32 h = geom.box.h;
     flags |= geom.max ? SDL_WINDOW_MAXIMIZED : 0;
-    Arena t = g->frame;
+    Arena t = scratch;
     glattrs(0);
     p->gles   = 0;
     p->window = SDL_CreateWindow(cstr0(&t, title), w, h, flags);
@@ -1237,6 +2028,14 @@ static b32 sdlwindow(Os *os, Gui *g, GuiSdl *p, Str title)
     }
     #ifdef __APPLE__
     g->clickthrough = firstmouse(p->window);
+    if (macinert) {
+        // Clicks and scrolls go to what is underneath (machandsoff)
+        void *win = SDL_GetPointerProperty(SDL_GetWindowProperties(p->window),
+                                           SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0);
+        if (win) {
+            objcsend<void>(win, "setIgnoresMouseEvents:", (ObjcBool)1);
+        }
+    }
     #else
     g->clickthrough = SDL_GetHintBoolean(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, 0);
     #endif
@@ -1272,7 +2071,72 @@ static i32 inputkind(SDL_Event *e)
          ? INPUT_WINDOW : INPUT_OTHER;
 }
 
+// The OS's key repeat, which ImGui's own repeat follows (os_guikeyrepeat).
+// macOS says what System Settings has, asked again at each press so a
+// change counts at once. Linux, through SDL, has no way to ask (Wayland
+// sends it to SDL alone, X11 would need Xlib), so it is learned from the
+// repeats SDL delivers, by their timestamps: the first after a press is
+// the delay, each one after it the interval. Until a key has repeated it
+// is GNOME's default.
+static void keyrepeat(GuiSdl *p, SDL_KeyboardEvent *k)
+{
+    if (!k) {
+        p->repdelay = 0.5f;
+        p->repgap   = 0.03f;
+    }
+    #ifdef __APPLE__
+    if (!k || !k->repeat) {
+        void *ev = objc_getClass("NSEvent");
+        f64   d  = objcsend<f64>(ev, "keyRepeatDelay");
+        f64   r  = objcsend<f64>(ev, "keyRepeatInterval");
+        p->repdelay = d>0 ? (f32)d : p->repdelay;
+        p->repgap   = r>0 ? (f32)r : p->repgap;
+    }
+    #else
+    if (!k) {
+        return;
+    }
+    if (!k->repeat || (i32)k->scancode!=p->repsc) {
+        p->repsc   = (i32)k->scancode;
+        p->replast = k->timestamp;
+        p->repn    = 0;
+        return;
+    }
+    f32 dt = (f32)(i64)(k->timestamp - p->replast) / 1e9f;
+    p->replast = k->timestamp;
+    if (!p->repn++) {
+        p->repdelay = dt>=0.05f && dt<=5 ? dt : p->repdelay;
+    } else {
+        p->repgap   = dt>=0.005f && dt<=2 ? dt : p->repgap;
+    }
+    #endif
+}
+
+static void os_guikeyrepeat(Os *os, f32 *delay, f32 *interval)
+{
+    GuiSdl *p = (GuiSdl *)os->gui;
+    *delay    = p->repdelay;
+    *interval = p->repgap;
+}
+
 // Closing and quitting are requests the core may decline.
+// An editing key, unmodified, which an input method takes while it
+// composes.
+static b32 composekey(SDL_Event *e)
+{
+    if (e->key.mod & (SDL_KMOD_CTRL|SDL_KMOD_ALT|SDL_KMOD_GUI)) {
+        return 0;
+    }
+    switch (e->key.key) {
+    case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_BACKSPACE: case SDLK_DELETE:
+    case SDLK_TAB:    case SDLK_ESCAPE:   case SDLK_LEFT:      case SDLK_RIGHT:
+    case SDLK_UP:     case SDLK_DOWN:     case SDLK_HOME:      case SDLK_END:
+    case SDLK_PAGEUP: case SDLK_PAGEDOWN: case SDLK_SPACE:
+        return 1;
+    }
+    return 0;
+}
+
 static void dispatch(Os *os, GuiSdl *p, SDL_Event *e)
 {
     Gui *g = p->gui;
@@ -1280,7 +2144,7 @@ static void dispatch(Os *os, GuiSdl *p, SDL_Event *e)
         takewake(p);
         return;
     } else if (e->type == p->trayevent) {
-        gui_tray(g, e->user.code);
+        gui_tray(g, g->frame, e->user.code);
         return;
     } else if (e->type == p->toastevent) {
         if (e->user.data1) {
@@ -1289,10 +2153,13 @@ static void dispatch(Os *os, GuiSdl *p, SDL_Event *e)
             gui_toasted(g, e->user.code);
         }
         return;
+    } else if (e->type == p->awakeevent) {
+        gui_awakefail(g, inistr((char const *)e->user.data1));
+        return;
     } else if (!p->window) {
         // Shed: what is left is quitting (a signal, a logout)
         if (e->type == SDL_EVENT_QUIT) {
-            gui_close(g);
+            gui_close(g, g->frame);
         }
         return;
     }
@@ -1303,18 +2170,47 @@ static void dispatch(Os *os, GuiSdl *p, SDL_Event *e)
             guilog(g, e->type==SDL_EVENT_QUIT ? Str("drive: SDL quit event")
                                               : Str("drive: SDL close event"));
         }
-        gui_close(g);
+        gui_close(g, g->frame);
         return;
     case SDL_EVENT_SYSTEM_THEME_CHANGED:
         gui_systheme(g, sysdark(p));
         return;
     case SDL_EVENT_DROP_FILE:
         if (e->drop.data) {
-            // No window: opened in the application (macOS's open events)
+            // No window: opened in the application (macOS's open events).
+            // A window's drop is at a point in its coordinates, as the
+            // backend's MousePos is; the checklist's has none (-1, -1)
+            b32 app = !e->drop.windowID;
+            b32 at  = !app && e->drop.x>=0 && e->drop.y>=0;
             gui_drop(g, {(u8 *)e->drop.data, (iz)SDL_strlen(e->drop.data)},
-                     !e->drop.windowID);
+                     app, e->drop.x, e->drop.y, at);
         }
         return;
+    case SDL_EVENT_DROP_POSITION:
+        // A drag over the window, at a point in its coordinates, as the
+        // backend's MousePos is; the checklist's over the title bar at
+        // a point above it. No window: not a drag
+        if (e->drop.windowID) {
+            b32 at = e->drop.x>=0 && e->drop.y>=0;
+            gui_dragover(g, DRAG_OVER, e->drop.x, e->drop.y, at, p->dragload.kind,
+                         p->dragload.n, p->dragload.dirs);
+        }
+        return;
+    case SDL_EVENT_DROP_COMPLETE:
+        // Dropped, or gone: it left the window, or was cancelled
+        if (e->drop.windowID) {
+            gui_dragover(g, DRAG_LEAVE, 0, 0, 0, 0, 0, 0);
+        }
+        return;
+    #ifndef __APPLE__
+    case SDL_EVENT_DROP_TEXT:
+        // Linux's drags say nothing of what they hold, so the drop of
+        // text, a line an event, could not be refused first
+        if (e->drop.windowID) {
+            gui_droptext(g);
+        }
+        return;
+    #endif
     case SDL_EVENT_WINDOW_RESIZED:
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_EXPOSED:
@@ -1346,11 +2242,24 @@ static void dispatch(Os *os, GuiSdl *p, SDL_Event *e)
             e->type==SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
         sdlplaced(os, p);
     }
+    // An input method's composition, which ImGui's backend ignores: the
+    // core draws it (ime.cpp). It ends with typed text, which commits
+    // it, or the window's focus lost, though SDL may not say so.
+    if (e->type == SDL_EVENT_TEXT_EDITING) {
+        gui_preedit(g, inistr(e->edit.text), e->edit.start, e->edit.length);
+        return;
+    } else if (e->type==SDL_EVENT_TEXT_INPUT || e->type==SDL_EVENT_WINDOW_FOCUS_LOST) {
+        gui_preedit(g, {}, 0, 0);
+    } else if (e->type==SDL_EVENT_KEY_DOWN && composekey(e) && gui_composing(g)) {
+        g->woke |= WOKE_OTHER;  // the input method's: Wayland's D-Bus path
+        return;                 // passes them on (Cocoa and X11 don't)
+    }
     if (e->type == SDL_EVENT_KEY_DOWN) {
         ImGuiKey k = ImGui_ImplSDL3_KeyEventToImGuiKey(e->key.key, e->key.scancode);
         if (ImGui::IsNamedKey(k)) {
             p->keysc[k - ImGuiKey_NamedKey_BEGIN] = (i32)e->key.scancode;
         }
+        keyrepeat(p, &e->key);
     }
     if (ImGui_ImplSDL3_ProcessEvent(e)) {
         gui_input(g, inputkind(e));
@@ -1440,6 +2349,7 @@ static void os_guiraise(Os *os)
 // SDL's Wayland backend activates a window it shows with the token in
 // the environment, then removes it from there. Elsewhere it would only
 // linger, for the engine's commands to inherit.
+// arenalint: frame ok, as token is kept in g
 static void os_guitoken(Os *os, Str token)
 {
     if (os->gui && wayland() && token.len) {
@@ -1461,6 +2371,35 @@ static void os_guiflash(Os *os, i32 how)
                                                     SDL_FLASH_UNTIL_FOCUSED);
 }
 
+// A text key's scancode before it is first pressed (keysc): letters and
+// digits by the layout, which the backend names them by, and the rest by
+// the position its fallback names them by. Menukeys asks of zoom keys a
+// frame before their first press, since a route holds from the next.
+static SDL_Scancode sdlkeyscan(i32 key)
+{
+    if (key>=ImGuiKey_A && key<=ImGuiKey_Z) {
+        return SDL_GetScancodeFromKey((SDL_Keycode)(SDLK_A + (key - ImGuiKey_A)), 0);
+    } else if (key>=ImGuiKey_0 && key<=ImGuiKey_9) {
+        return SDL_GetScancodeFromKey((SDL_Keycode)(SDLK_0 + (key - ImGuiKey_0)), 0);
+    }
+    switch (key) {
+    case ImGuiKey_GraveAccent:  return SDL_SCANCODE_GRAVE;
+    case ImGuiKey_Minus:        return SDL_SCANCODE_MINUS;
+    case ImGuiKey_Equal:        return SDL_SCANCODE_EQUALS;
+    case ImGuiKey_LeftBracket:  return SDL_SCANCODE_LEFTBRACKET;
+    case ImGuiKey_RightBracket: return SDL_SCANCODE_RIGHTBRACKET;
+    case ImGuiKey_Oem102:       return SDL_SCANCODE_NONUSBACKSLASH;
+    case ImGuiKey_Backslash:    return SDL_SCANCODE_BACKSLASH;
+    case ImGuiKey_Semicolon:    return SDL_SCANCODE_SEMICOLON;
+    case ImGuiKey_Apostrophe:   return SDL_SCANCODE_APOSTROPHE;
+    case ImGuiKey_Comma:        return SDL_SCANCODE_COMMA;
+    case ImGuiKey_Period:       return SDL_SCANCODE_PERIOD;
+    case ImGuiKey_Slash:        return SDL_SCANCODE_SLASH;
+    case ImGuiKey_Space:        return SDL_SCANCODE_SPACE;
+    default:                    return SDL_SCANCODE_UNKNOWN;
+    }
+}
+
 static u32 os_guikeycp(Os *os, i32 key, b32 shift)
 {
     GuiSdl *p = (GuiSdl *)os->gui;
@@ -1468,6 +2407,7 @@ static u32 os_guikeycp(Os *os, i32 key, b32 shift)
         return 0;
     }
     SDL_Scancode sc = (SDL_Scancode)p->keysc[key - ImGuiKey_NamedKey_BEGIN];
+    sc = sc ? sc : sdlkeyscan(key);
     if (!sc) {
         return 0;
     }
@@ -1485,9 +2425,17 @@ static void os_guiimereset(Os *os)
     if (!p || !p->window || !SDL_TextInputActive(p->window)) {
         return;
     }
+    #ifdef __APPLE__
+    macdiscarding = 1;
+    macdiscard(p->window);
+    #endif
     SDL_ClearComposition(p->window);
     SDL_StopTextInput(p->window);
     SDL_StartTextInput(p->window);
+    #ifdef __APPLE__
+    macdiscarding = 0;
+    macimedropped();
+    #endif
 }
 
 static b32 os_guialtgr(Os *)
@@ -1557,6 +2505,24 @@ static void os_guiinject(Os *os, GuiEvent *ge)
         ge->x = -1;
         #endif
         return;
+    } else if (ge->kind == GEV_CLIPOWN) {
+        #ifdef __APPLE__
+        macclipown(ge);
+        #else
+        ge->x = -1;
+        #endif
+        return;
+    } else if (ge->kind == GEV_NSTEXT) {
+        #ifdef __APPLE__
+        if (p->window) {
+            macnstext(p->window, ge);
+        } else {
+            ge->x = -2;
+        }
+        #else
+        ge->x = -1;
+        #endif
+        return;
     } else if (ge->kind == GEV_TOAST) {
         // As the platform's click or refusal sends it
         e.type       = p->toastevent;
@@ -1580,7 +2546,10 @@ static void os_guiinject(Os *os, GuiEvent *ge)
         e.type            = ge->down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
         e.button.windowID = id;
         e.button.which    = 1;
-        e.button.button   = ge->button ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+        e.button.button   = ge->button==4 ? SDL_BUTTON_X2
+                          : ge->button==3 ? SDL_BUTTON_X1
+                          : ge->button==2 ? SDL_BUTTON_MIDDLE
+                          : ge->button ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
         e.button.down     = ge->down;
         e.button.clicks   = 1;
         e.button.x        = ge->x;
@@ -1623,6 +2592,17 @@ static void os_guiinject(Os *os, GuiEvent *ge)
             {SDLK_LEFT,   SDL_SCANCODE_LEFT},
             {SDLK_D,      SDL_SCANCODE_D},
             {SDLK_K,      SDL_SCANCODE_K},
+            {SDLK_O,      SDL_SCANCODE_O},
+            {SDLK_W,      SDL_SCANCODE_W},
+            {SDLK_F3,     SDL_SCANCODE_F3},
+            {SDLK_F10,    SDL_SCANCODE_F10},
+            {SDLK_Z,      SDL_SCANCODE_Z},
+            {SDLK_RIGHT,  SDL_SCANCODE_RIGHT},
+            {SDLK_LEFTBRACKET,  SDL_SCANCODE_LEFTBRACKET},
+            {SDLK_RIGHTBRACKET, SDL_SCANCODE_RIGHTBRACKET},
+            {SDLK_L,      SDL_SCANCODE_L},
+            {SDLK_F1,     SDL_SCANCODE_F1},
+            {SDLK_DELETE, SDL_SCANCODE_DELETE},
         };
         e.type         = ge->down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
         e.key.windowID = id;
@@ -1639,13 +2619,25 @@ static void os_guiinject(Os *os, GuiEvent *ge)
         e.text.windowID = id;
         e.text.text     = ge->text.cdata;  // a literal: outlives dispatch
         break;
+    case GEV_EDITING:
+        e.type          = SDL_EVENT_TEXT_EDITING;
+        e.edit.windowID = id;
+        e.edit.text     = ge->text.cdata;  // a literal: outlives dispatch
+        e.edit.start    = (i32)ge->x;
+        e.edit.length   = (i32)ge->y;
+        break;
     case GEV_RESIZE:
         SDL_SetWindowSize(p->window, (i32)ge->x, (i32)ge->y);
         return;
     case GEV_MODALSIZE:
         // What SDL sends from macOS's live-resize loop, 60 times a second
-        // while the user drags: the watch draws from these.
+        // while the user drags: the watch draws from these. Paced, and the
+        // main loop kept waiting, as in the real loop: no frame of its own
+        // comes between them, only after, for the exposes left queued.
         for (i32 i = 0; i < (i32)ge->x; i++) {
+            if (i) {
+                SDL_Delay(16);
+            }
             SDL_Event x = {};
             x.type            = SDL_EVENT_WINDOW_EXPOSED;
             x.window.windowID = id;
@@ -1667,13 +2659,56 @@ static void os_guiinject(Os *os, GuiEvent *ge)
         p->drivetheme = ge->x<0 ? 0 : ge->x>0 ? 2 : 1;
         e.type = SDL_EVENT_SYSTEM_THEME_CHANGED;
         break;
-    case GEV_DROP:
-        e.type          = SDL_EVENT_DROP_FILE;
-        e.drop.windowID = id;
-        e.drop.x        = ge->x;
-        e.drop.y        = ge->y;
-        e.drop.data     = ge->text.cdata;  // outlives dispatch
-        break;
+    case GEV_DROP: {
+        // An event a path, as SDL sends a drop of several files, each
+        // path ending in a NUL, outliving dispatch
+        char const *path = ge->text.cdata;
+        char const *end  = path + ge->text.len;
+        e.type             = SDL_EVENT_DROP_FILE;
+        e.drop.windowID    = id;
+        e.drop.x           = ge->down ? ge->x : -1;  // else at no point
+        e.drop.y           = ge->down ? ge->y : -1;
+        e.common.timestamp = SDL_GetTicksNS();
+        for (; path < end; path += SDL_strlen(path) + 1) {
+            e.drop.data = path;
+            SDL_PushEvent(&e);
+        }
+    } return;
+    case GEV_DRAG: {
+        #ifdef __APPLE__
+        // Through the window's own dragging methods, which read what it
+        // holds and may refuse it
+        macdrag(p, ge);
+        #else
+        // As SDL sends a drag, every event at its point (the title bar's
+        // above the window): positions as it moves, then as it drops,
+        // its files (or text) and its end, or its end alone as it
+        // leaves. What it holds is never said before the drop, so the
+        // platform is never told to refuse it.
+        e.drop.windowID    = id;
+        e.drop.x           = ge->x;
+        e.drop.y           = ge->y;
+        e.common.timestamp = SDL_GetTicksNS();
+        if (ge->button == 1) {
+            e.type = SDL_EVENT_DROP_POSITION;
+            SDL_PushEvent(&e);
+        } else if (ge->button == 2) {
+            char const *item = ge->text.cdata;  // NUL-separated, outliving dispatch
+            char const *end  = item + ge->text.len;
+            e.type = ge->key ? SDL_EVENT_DROP_TEXT : SDL_EVENT_DROP_FILE;
+            for (; item && item<end; item += SDL_strlen(item) + 1) {
+                e.drop.data = item;
+                SDL_PushEvent(&e);
+            }
+        }
+        if (ge->button != 1) {
+            e.type      = SDL_EVENT_DROP_COMPLETE;
+            e.drop.data = 0;
+            SDL_PushEvent(&e);
+        }
+        ge->x = -1;
+        #endif
+    } return;
     }
     e.common.timestamp = SDL_GetTicksNS();
     SDL_PushEvent(&e);
@@ -1736,6 +2771,11 @@ static void os_guished(Os *os)
 // inside the system's menu loop.
 static void SDLCALL traypick(void *ud, SDL_TrayEntry *)
 {
+    #ifdef __APPLE__
+    if (macinert) {
+        return;  // a real pick, which a checklist ignores (machandsoff)
+    }
+    #endif
     TrayItem *t = (TrayItem *)ud;
     SDL_Event e = {};
     e.type      = t->p->trayevent;
@@ -1743,6 +2783,7 @@ static void SDLCALL traypick(void *ud, SDL_TrayEntry *)
     SDL_PushEvent(&e);
 }
 
+// arenalint: frame ok, as tip is a literal
 static b32 os_trayopen(Os *os, Str tip)
 {
     GuiSdl *p = (GuiSdl *)os->gui;
@@ -1902,6 +2943,173 @@ static void os_guiunmap(Os *, Str data)
     }
 }
 
+
+// The built-in model's needs: cores, memory, disk, and no throttling
+
+#ifdef __APPLE__
+static i64 sysctlint(char const *name)
+{
+    i64 v   = 0;
+    uz  len = sizeof(v);
+    if (sysctlbyname(name, &v, &len, 0, 0) || !len || len>sizeof(v)) {
+        return 0;
+    }
+    if (len == 4) {
+        i32 w = 0;
+        copybytes(&w, &v, 4);
+        return w;
+    }
+    return v;
+}
+
+static i32 os_guicores(Os *, Arena)
+{
+    i64 n = sysctlint("hw.perflevel0.physicalcpu");  // Apple silicon's P cores
+    n = n>0 ? n : sysctlint("hw.physicalcpu");
+    return n>0 && n<4096 ? (i32)n : 1;
+}
+
+static i64 os_guiram(Os *)
+{
+    return sysctlint("hw.memsize");
+}
+#else
+// A small sysfs file's text, or a null string.
+static Str sysfsread(Arena *a, char const *path)
+{
+    i32 fd = open(path, O_RDONLY|O_CLOEXEC);
+    if (fd < 0) {
+        return {};
+    }
+    u8 *buf = alloc<u8>(a, 4096);
+    iz  n   = read(fd, buf, 4096);
+    close(fd);
+    return n>0 ? Str(buf, n) : Str{};
+}
+
+// Whether cpu is in a list such as "0-7,16-23", the kernel's cpulist.
+static b32 incpulist(Str list, i64 cpu)
+{
+    while (list.len) {
+        Cut c  = cut(list, ',');
+        list   = c.tail;
+        Cut r  = cut(trim(c.head), '-');
+        i64 lo = parseint(trim(r.head)).val;
+        i64 hi = r.ok ? parseint(trim(r.tail)).val : lo;
+        if (cpu>=lo && cpu<=hi) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Physical cores: the logical processors that come first among their
+// core's siblings, and on a hybrid Intel processor only the P cores'
+// (cpu_core's), else 1.
+static i32 os_guicores(Os *, Arena scratch)
+{
+    i64 cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    Str pcore = sysfsread(&scratch, "/sys/devices/cpu_core/cpus");
+    i32 n = 0;
+    for (i64 i = 0; i < cpus && i < 4096; i++) {
+        Arena a = scratch;
+        Buf   b(&a, 96);
+        print(&b, "/sys/devices/system/cpu/cpu");
+        print(&b, i);
+        print(&b, "/topology/thread_siblings_list");
+        putbyte(&b, 0);
+        Str sib = sysfsread(&a, (char const *)finish(&b).data);
+        if (!sib.len) {
+            continue;  // offline, or not there to say
+        }
+        Cut first = cut(cut(trim(sib), ',').head, '-');
+        if (parseint(trim(first.head)).val==i && (!pcore.len || incpulist(trim(pcore), i))) {
+            n++;
+        }
+    }
+    if (!n && cpus>0) {
+        n = (i32)(cpus<4096 ? cpus : 4096);
+    }
+    return n>0 ? n : 1;
+}
+
+static i64 os_guiram(Os *)
+{
+    i64 pages = sysconf(_SC_PHYS_PAGES);
+    i64 size  = sysconf(_SC_PAGESIZE);
+    return pages>0 && size>0 ? pages*size : 0;
+}
+#endif
+
+static i64 os_guidiskfree(Os *, Arena scratch, Str path)
+{
+    struct statvfs v;
+    if (hasnul(path) || statvfs(cstr(&scratch, path), &v)) {
+        return -1;
+    }
+    return (i64)v.f_bavail * (i64)v.f_frsize;
+}
+
+#ifdef __APPLE__
+// Interactive QoS, which the scheduler keeps on the performance cores:
+// a worker left on an efficiency core holds up every barrier.
+static void os_guithreadfast(Os *)
+{
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+#else
+static void os_guithreadfast(Os *) {}
+#endif
+
+#ifdef __APPLE__
+// NSProcessInfo's activity for work the user asked for, which keeps
+// App Nap from slowing the process while its window is hidden, but lets
+// the system sleep when idle (NSActivityUserInitiatedAllowingIdleSystemSleep).
+static void *busytoken;
+
+static void os_guibusy(Os *, b32 on)
+{
+    using Get   = void *(*)(void *, void *);
+    using Cstr  = void *(*)(void *, void *, char const *);
+    using Begin = void *(*)(void *, void *, u64, void *);
+    using End   = void  (*)(void *, void *, void *);
+    if (on == (busytoken != 0)) {
+        return;
+    }
+    void *pool = objc_autoreleasePoolPush();
+    void *info = ((Get)(void *)objc_msgSend)(objc_getClass("NSProcessInfo"),
+                                             sel_registerName("processInfo"));
+    if (on) {
+        void *why = ((Cstr)(void *)objc_msgSend)(objc_getClass("NSString"),
+                                                 sel_registerName("stringWithUTF8String:"),
+                                                 "Running the built-in model");
+        void *t = ((Begin)(void *)objc_msgSend)(info,
+                                                sel_registerName("beginActivityWithOptions:reason:"),
+                                                0x00EFFFFFull, why);
+        busytoken = t ? ((Get)(void *)objc_msgSend)(t, sel_registerName("retain")) : 0;
+    } else {
+        ((End)(void *)objc_msgSend)(info, sel_registerName("endActivity:"), busytoken);
+        ((Get)(void *)objc_msgSend)(busytoken, sel_registerName("release"));
+        busytoken = 0;
+    }
+    objc_autoreleasePoolPop(pool);
+}
+#else
+static void os_guibusy(Os *, b32) {}
+#endif
+
+#if defined(__linux__) && defined(__aarch64__)
+static b32 os_guiarmdot(Os *)
+{
+    return !!(getauxval(AT_HWCAP) & (1ul<<20));  // HWCAP_ASIMDDP
+}
+#else
+static b32 os_guiarmdot(Os *)
+{
+    return 1;  // Apple's processors all have it, and x86 doesn't ask
+}
+#endif
+
 #ifdef __APPLE__
 // CoreText's cascade list from Helvetica, the fonts it falls back on, in
 // the order of the user's preferred languages (System Settings, Language
@@ -1983,17 +3191,28 @@ static Slice<FontFile> os_guifonts(Os *os, Arena *a, Arena scratch, Str statedir
                 find(loc, "Hant")>=0 ? Str("zh-tw") : Str("zh-cn");
     Str langs[] = {first, "zh-cn", "ja", "ko", "zh-tw"};
 
-    DeployConf c = {};
+    // The mailbox in a region of its own: an fc-match given up on (stuck
+    // past its kill, as on a dead network font directory) may still post
+    // to it from its reader and waiter threads, so then it is never
+    // released, unlike this thread's scratch
+    Region *mr = os_reserve(os, 1<<20);
+    if (!mr) {
+        return {};
+    }
+    Arena      ma = newarena(mr);
+    DeployConf c  = {};
     c.localstate = statedir;
     Deploy d = {};
     d.os   = os;
     d.conf = &c;
-    d.mb   = newmailbox(&scratch, 1<<16, 0, 0);
+    d.mb   = newmailbox(&ma, 1<<16, 0, 0);
     d.env  = os_environ(os, &scratch);
     if (!d.mb) {
+        os_release(os, mr);
         return {};
     }
-    Slice<FontFile> r = {};
+    b32             stuck = 0;
+    Slice<FontFile> r     = {};
     for (iz i = 0; i < countof(langs); i++) {
         if (!langs[i].len || (i && langs[i]==first)) {
             continue;
@@ -2005,6 +3224,7 @@ static Slice<FontFile> os_guifonts(Os *os, Arena *a, Arena scratch, Str statedir
         argv = push(&scratch, argv, concat(&scratch, ":lang=", langs[i]));
         DeployRun run = deployrun(&d, &scratch, argv, 5*SEC);
         Cut       l   = cut(run.out, '\n');
+        stuck |= run.timeout;
         if (run.code || !l.head.len) {
             continue;
         }
@@ -2012,6 +3232,9 @@ static Slice<FontFile> os_guifonts(Os *os, Arena *a, Arena scratch, Str statedir
         ff.path  = clone(a, l.head);
         ff.index = (i32)parseint(trim(cut(l.tail, '\n').head)).val;
         r = push(a, r, ff);
+    }
+    if (!stuck) {
+        os_release(os, mr);
     }
     return r;
 }
@@ -2214,15 +3437,6 @@ static b32 os_guishow(Os *, Arena scratch, Str file)
 }
 
 #elif defined(__linux__)
-// libdbus, as much as ShowItems needs, beside the portal watch's
-using DbusClose    = void  (*)(void *);
-using DbusNewCall  = void *(*)(char const *, char const *, char const *, char const *);
-using DbusIterApp  = void  (*)(void *, void *);
-using DbusIterOpen = u32   (*)(void *, i32, char const *, void *);
-using DbusIterEnd  = u32   (*)(void *, void *);
-using DbusIterPut  = u32   (*)(void *, i32, void const *);
-using DbusCallWait = void *(*)(void *, void *, i32, void *);
-
 // A file to show, its URL and its directory's, which a thread shows,
 // then frees: in one allocation of SDL's.
 struct ShowFile {
@@ -2235,48 +3449,28 @@ struct ShowFile {
 // it; with no answer, its directory opened instead.
 static void showthread(void *arg)
 {
-    ShowFile *sf = (ShowFile *)arg;
-    b32       ok = 0;
-    void     *h  = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
-    if (h) {
-        DbusInit     init    = (DbusInit)dlsym(h, "dbus_threads_init_default");
-        DbusGet      get     = (DbusGet)dlsym(h, "dbus_bus_get_private");
-        DbusExit     noexit  = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-        DbusClose    shut    = (DbusClose)dlsym(h, "dbus_connection_close");
-        DbusUnref    connrel = (DbusUnref)dlsym(h, "dbus_connection_unref");
-        DbusNewCall  newcall = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
-        DbusIterApp  args    = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
-        DbusIterOpen nest    = (DbusIterOpen)dlsym(h, "dbus_message_iter_open_container");
-        DbusIterEnd  unnest  = (DbusIterEnd)dlsym(h, "dbus_message_iter_close_container");
-        DbusIterPut  put     = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
-        DbusCallWait callw   = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
-        DbusUnref    msgrel  = (DbusUnref)dlsym(h, "dbus_message_unref");
-        b32 have = init && get && noexit && shut && connrel && newcall && args && nest &&
-                   unnest && put && callw && msgrel;
-        void *conn = have && init() ? get(0, 0) : 0;  // the session bus
-        if (conn) {
-            noexit(conn, 0);
-            void *m = newcall("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
-                              "org.freedesktop.FileManager1", "ShowItems");
-            if (m) {
-                DbusIter    it  = {};
-                DbusIter    arr = {};
-                char const *url = sf->url;
-                char const *id  = "";
-                args(m, &it);
-                ok = nest(&it, 'a', "s", &arr) && put(&arr, 's', &url) &&
-                     unnest(&it, &arr) && put(&it, 's', &id);
-                void *r = ok ? callw(conn, m, 10000, 0) : 0;
-                ok = r != 0;
-                if (r) {
-                    msgrel(r);
-                }
-                msgrel(m);
-            }
-            shut(conn);
-            connrel(conn);
+    ShowFile *sf   = (ShowFile *)arg;
+    b32       ok   = 0;
+    void     *conn = dbus ? dbusconn(0) : 0;
+    void     *m    = conn ? dbus->newcall("org.freedesktop.FileManager1",
+                                          "/org/freedesktop/FileManager1",
+                                          "org.freedesktop.FileManager1", "ShowItems") : 0;
+    if (m) {
+        DbusIter    it  = {};
+        DbusIter    arr = {};
+        char const *url = sf->url;
+        char const *id  = "";
+        dbus->args(m, &it);
+        ok = dbus->nest(&it, 'a', "s", &arr) && dbus->put(&arr, 's', &url) &&
+             dbus->unnest(&it, &arr) && dbus->put(&it, 's', &id);
+        void *r = ok ? dbus->callw(conn, m, 10000, 0) : 0;
+        ok = r != 0;
+        if (r) {
+            dbus->unref(r);
         }
+        dbus->unref(m);
     }
+    dbusshut(conn);
     if (!ok) {
         SDL_OpenURL(sf->dir);
     }
@@ -2289,9 +3483,6 @@ static void showthread(void *arg)
 // pipe, and it waits on that and the bus at once. A notification
 // replaces the toast's last, by its number there; a click on it comes as
 // the server's ActionInvoked, "default", and its closing unmaps it.
-using DbusFd   = u32 (*)(void *, i32 *);
-using DbusSend = u32 (*)(void *, void *, u32 *);
-
 enum : i32 {
     TOASTQ    = 16,  // requests queued, at most
     TOASTLIVE = 32,  // toasts the thread knows the server's numbers of
@@ -2314,27 +3505,6 @@ struct Toaster {
     i32          ids[TOASTLIVE];
     u32          nids[TOASTLIVE];
     b32          markup;  // the server reads the body as markup
-    DbusGet      get;
-    DbusExit     exitondisc;
-    DbusMatch    match;
-    DbusRead     read;
-    DbusPop      pop;
-    DbusIsSignal issignal;
-    DbusIterInit iterinit;
-    DbusIterNext iternext;
-    DbusIterType itertype;
-    DbusIterSub  itersub;
-    DbusIterGet  iterget;
-    DbusUnref    unref;
-    DbusFlush    flush;
-    DbusNewCall  newcall;
-    DbusIterApp  args;
-    DbusIterOpen nest;
-    DbusIterEnd  unnest;
-    DbusIterPut  put;
-    DbusCallWait callw;
-    DbusSend     send;
-    DbusFd       fd;
 };
 static Toaster *toaster;
 
@@ -2361,26 +3531,26 @@ static i32 toasterslot(Toaster *t, i32 id, u32 nid)
 // The server's capabilities: whether it is there, and reads markup.
 static b32 toastercaps(Toaster *t, void *conn)
 {
-    void *m = t->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+    void *m = dbus->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                          "org.freedesktop.Notifications", "GetCapabilities");
-    void *r = m ? t->callw(conn, m, 5000, 0) : 0;
+    void *r = m ? dbus->callw(conn, m, 5000, 0) : 0;
     if (m) {
-        t->unref(m);
+        dbus->unref(m);
     }
     if (!r) {
         return 0;
     }
     DbusIter it  = {};
     DbusIter arr = {};
-    if (t->iterinit(r, &it) && t->itertype(&it)=='a') {
-        t->itersub(&it, &arr);
-        for (b32 more = 1; more && t->itertype(&arr)=='s'; more = t->iternext(&arr)) {
+    if (dbus->iterinit(r, &it) && dbus->itertype(&it)=='a') {
+        dbus->itersub(&it, &arr);
+        for (b32 more = 1; more && dbus->itertype(&arr)=='s'; more = dbus->iternext(&arr)) {
             char const *cap = 0;
-            t->iterget(&arr, &cap);
+            dbus->iterget(&arr, &cap);
             t->markup |= cap && !__builtin_strcmp(cap, "body-markup");
         }
     }
-    t->unref(r);
+    dbus->unref(r);
     return 1;
 }
 
@@ -2403,7 +3573,7 @@ static u32 toasternotify(Toaster *t, void *conn, u32 nid, char const *title, cha
         esc[n] = 0;
         body = esc;
     }
-    void *m = t->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+    void *m = dbus->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                          "org.freedesktop.Notifications", "Notify");
     if (!m) {
         return 0;
@@ -2413,37 +3583,37 @@ static u32 toasternotify(Toaster *t, void *conn, u32 nid, char const *title, cha
     char const *acts[]  = {"default", "Open"};
     i32         expire  = -1;
     DbusIter    it = {}, arr = {}, dict = {};
-    t->args(m, &it);
-    b32 ok = t->put(&it, 's', &app) && t->put(&it, 'u', &nid) && t->put(&it, 's', &icon) &&
-             t->put(&it, 's', &title) && t->put(&it, 's', &body) &&
-             t->nest(&it, 'a', "s", &arr) && t->put(&arr, 's', &acts[0]) &&
-             t->put(&arr, 's', &acts[1]) && t->unnest(&it, &arr) &&
-             t->nest(&it, 'a', "{sv}", &dict) && t->unnest(&it, &dict) &&
-             t->put(&it, 'i', &expire);
-    void *r = ok ? t->callw(conn, m, 5000, 0) : 0;
-    t->unref(m);
+    dbus->args(m, &it);
+    b32 ok = dbus->put(&it, 's', &app) && dbus->put(&it, 'u', &nid) && dbus->put(&it, 's', &icon) &&
+             dbus->put(&it, 's', &title) && dbus->put(&it, 's', &body) &&
+             dbus->nest(&it, 'a', "s", &arr) && dbus->put(&arr, 's', &acts[0]) &&
+             dbus->put(&arr, 's', &acts[1]) && dbus->unnest(&it, &arr) &&
+             dbus->nest(&it, 'a', "{sv}", &dict) && dbus->unnest(&it, &dict) &&
+             dbus->put(&it, 'i', &expire);
+    void *r = ok ? dbus->callw(conn, m, 5000, 0) : 0;
+    dbus->unref(m);
     u32 got = 0;
     if (r) {
         DbusIter ri = {};
-        if (t->iterinit(r, &ri) && t->itertype(&ri)=='u') {
-            t->iterget(&ri, &got);
+        if (dbus->iterinit(r, &ri) && dbus->itertype(&ri)=='u') {
+            dbus->iterget(&ri, &got);
         }
-        t->unref(r);
+        dbus->unref(r);
     }
     return got;
 }
 
 static void toasterclose(Toaster *t, void *conn, u32 nid)
 {
-    void *m = t->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+    void *m = dbus->newcall("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
                          "org.freedesktop.Notifications", "CloseNotification");
     if (m) {
         DbusIter it = {};
-        t->args(m, &it);
-        if (t->put(&it, 'u', &nid)) {
-            t->send(conn, m, 0);
+        dbus->args(m, &it);
+        if (dbus->put(&it, 'u', &nid)) {
+            dbus->send(conn, m, 0);
         }
-        t->unref(m);
+        dbus->unref(m);
     }
 }
 
@@ -2453,10 +3623,10 @@ static u32 toasterargs(Toaster *t, void *m, char const **s)
     DbusIter it  = {};
     u32      nid = 0;
     *s = 0;
-    if (t->iterinit(m, &it) && t->itertype(&it)=='u') {
-        t->iterget(&it, &nid);
-        if (t->iternext(&it) && t->itertype(&it)=='s') {
-            t->iterget(&it, s);
+    if (dbus->iterinit(m, &it) && dbus->itertype(&it)=='u') {
+        dbus->iterget(&it, &nid);
+        if (dbus->iternext(&it) && dbus->itertype(&it)=='s') {
+            dbus->iterget(&it, s);
         }
     }
     return nid;
@@ -2465,19 +3635,18 @@ static u32 toasterargs(Toaster *t, void *m, char const **s)
 static void toasterthread(void *arg)
 {
     Toaster *t    = (Toaster *)arg;
-    void    *conn = t->get(0, 0);  // the session bus, privately
+    void    *conn = dbusconn(0);
     if (!conn || !toastercaps(t, conn)) {
         __atomic_store_n(&t->failed, 1, __ATOMIC_RELEASE);
         toasterpush(t, -1, conn ? "no notification server answers"
                                 : "there is no session bus");
         return;
     }
-    t->exitondisc(conn, 0);
-    t->match(conn, "type='signal',sender='org.freedesktop.Notifications',"
+    dbus->match(conn, "type='signal',sender='org.freedesktop.Notifications',"
                    "path='/org/freedesktop/Notifications'", 0);
-    t->flush(conn);
+    dbus->flush(conn);
     i32 busfd = -1;
-    t->fd(conn, &busfd);
+    dbus->fd(conn, &busfd);
     for (;;) {
         ToastReq reqs[TOASTQ];
         os_lock(&t->lock);
@@ -2509,26 +3678,26 @@ static void toasterthread(void *arg)
                 t->nids[slot] = 0;
             }
         }
-        t->flush(conn);
+        dbus->flush(conn);
 
-        if (!t->read(conn, 0)) {
+        if (!dbus->read(conn, 0)) {
             return;  // the bus went away
         }
-        for (void *m; (m = t->pop(conn));) {
+        for (void *m; (m = dbus->pop(conn));) {
             char const *s = 0;
-            if (t->issignal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
+            if (dbus->issignal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
                 i32 slot = toasterslot(t, 0, toasterargs(t, m, &s));
                 if (slot>=0 && t->nids[slot] && s && !__builtin_strcmp(s, "default")) {
                     toasterpush(t, t->ids[slot], 0);
                 }
-            } else if (t->issignal(m, "org.freedesktop.Notifications", "NotificationClosed")) {
+            } else if (dbus->issignal(m, "org.freedesktop.Notifications", "NotificationClosed")) {
                 i32 slot = toasterslot(t, 0, toasterargs(t, m, &s));
                 if (slot>=0 && t->nids[slot]) {
                     t->ids[slot]  = 0;
                     t->nids[slot] = 0;
                 }
             }
-            t->unref(m);
+            dbus->unref(m);
         }
 
         struct pollfd fds[2] = {};
@@ -2548,41 +3717,11 @@ static Str linuxtoastprep(Os *os, GuiSdl *p)
     if (toaster) {
         return {};
     }
-    void *h = dlopen("libdbus-1.so.3", RTLD_NOW|RTLD_LOCAL);
-    if (!h) {
-        return "libdbus is not installed";
+    if (!dbusload(&p->gui->perm)) {
+        return dbuswhy;
     }
-    Toaster *t    = alloc<Toaster>(&p->gui->perm);
-    DbusInit init = (DbusInit)dlsym(h, "dbus_threads_init_default");
-    t->p          = p;
-    t->get        = (DbusGet)dlsym(h, "dbus_bus_get_private");
-    t->exitondisc = (DbusExit)dlsym(h, "dbus_connection_set_exit_on_disconnect");
-    t->match      = (DbusMatch)dlsym(h, "dbus_bus_add_match");
-    t->read       = (DbusRead)dlsym(h, "dbus_connection_read_write");
-    t->pop        = (DbusPop)dlsym(h, "dbus_connection_pop_message");
-    t->issignal   = (DbusIsSignal)dlsym(h, "dbus_message_is_signal");
-    t->iterinit   = (DbusIterInit)dlsym(h, "dbus_message_iter_init");
-    t->iternext   = (DbusIterNext)dlsym(h, "dbus_message_iter_next");
-    t->itertype   = (DbusIterType)dlsym(h, "dbus_message_iter_get_arg_type");
-    t->itersub    = (DbusIterSub)dlsym(h, "dbus_message_iter_recurse");
-    t->iterget    = (DbusIterGet)dlsym(h, "dbus_message_iter_get_basic");
-    t->unref      = (DbusUnref)dlsym(h, "dbus_message_unref");
-    t->flush      = (DbusFlush)dlsym(h, "dbus_connection_flush");
-    t->newcall    = (DbusNewCall)dlsym(h, "dbus_message_new_method_call");
-    t->args       = (DbusIterApp)dlsym(h, "dbus_message_iter_init_append");
-    t->nest       = (DbusIterOpen)dlsym(h, "dbus_message_iter_open_container");
-    t->unnest     = (DbusIterEnd)dlsym(h, "dbus_message_iter_close_container");
-    t->put        = (DbusIterPut)dlsym(h, "dbus_message_iter_append_basic");
-    t->callw      = (DbusCallWait)dlsym(h, "dbus_connection_send_with_reply_and_block");
-    t->send       = (DbusSend)dlsym(h, "dbus_connection_send");
-    t->fd         = (DbusFd)dlsym(h, "dbus_connection_get_unix_fd");
-    b32 ok = init && t->get && t->exitondisc && t->match && t->read && t->pop &&
-             t->issignal && t->iterinit && t->iternext && t->itertype && t->itersub &&
-             t->iterget && t->unref && t->flush && t->newcall && t->args && t->nest &&
-             t->unnest && t->put && t->callw && t->send && t->fd;
-    if (!ok || !init()) {
-        return "libdbus lacks what notifications need";
-    }
+    Toaster *t = alloc<Toaster>(&p->gui->perm);
+    t->p       = p;
     os_lockinit(&t->lock);
     if (!os_eventinit(&t->wake) || !os_thread(os, toasterthread, t)) {
         return "notifications could not start";
@@ -2642,6 +3781,7 @@ static b32 os_guishow(Os *os, Arena scratch, Str file)
     sf->dir = sf->url + ul;
     SDL_memcpy(sf->url, url, (size_t)ul);
     SDL_memcpy(sf->dir, du, (size_t)dl);
+    dbusload(&((GuiSdl *)os->gui)->gui->perm);  // else the directory, as it would
     if (!os_thread(os, showthread, sf)) {
         SDL_free(sf);
         return os_guireveal(os, scratch, dir);
@@ -2655,6 +3795,221 @@ static b32 os_guishow(Os *os, Arena scratch, Str file)
     iz i = file.len;
     for (; i>1 && file[i-1]!='/'; i--) {}
     return os_guireveal(os, scratch, takehead(file, i>1 ? i-1 : i));
+}
+#endif
+
+// Holding the system awake while a session works ([ui] keep_awake): on
+// macOS an NSProcessInfo activity, on Linux the desktop portal's Inhibit
+// from a thread of its own (below).
+#ifdef __APPLE__
+// NSActivityUserInitiated, which keeps the system from idle sleep
+// (NSActivityIdleSystemSleepDisabled) and leaves the display to its own.
+static void *awaketoken;
+
+static Str os_guiawake(Os *, b32 on)
+{
+    void *pool = objc_autoreleasePoolPush();
+    void *info = objcsend<void *>(objc_getClass("NSProcessInfo"), "processInfo");
+    if (on) {
+        void *t = objcsend<void *>(info, "beginActivityWithOptions:reason:",
+                                   (u64)0x00FFFFFF, nsstring("An agent is working"));
+        awaketoken = t ? objcsend<void *>(t, "retain") : 0;
+    } else if (awaketoken) {
+        objcsend<void>(info, "endActivity:", awaketoken);
+        objcsend<void>(awaketoken, "release");
+        awaketoken = 0;
+    }
+    objc_autoreleasePoolPop(pool);
+    return on && !awaketoken ? Str("NSProcessInfo began no activity") : Str{};
+}
+
+#elif defined(__linux__)
+// The desktop portal's Inhibit of suspending, which GNOME and KDE honor
+// for their own idle suspend, lasts while its request is open and the
+// connection that asked is there: so a thread of its own holds one for
+// as long as it holds, and closes the request to let go. Where there is
+// no portal, or no Inhibit (wlroots' has none), logind's idle inhibitor
+// instead, a descriptor that holds until closed, which logind's
+// IdleAction honors, though GNOME's idle suspend does not. Not both:
+// KDE's PowerDevil takes a logind idle inhibitor as keeping the display
+// on too. So a portal whose backend fails after answering with its
+// request (a signal tells of it), or inhibits only the screensaver
+// (xdg-desktop-portal-gtk without GNOME's session manager), holds
+// nothing, unknown here. The GUI's thread only says what it wants and
+// wakes the thread, so a slow bus never holds up the window; a failure
+// of both comes back as awakeevent.
+struct Awaker {
+    Event        wake;
+    i32          want;   // atomic: hold, or let go
+    u32          event;  // the window's awakeevent
+};
+static Awaker *awaker;
+
+// Call m, then let it go: the reply's first argument, if of type, into
+// out (a string's copied, at most len bytes with its NUL); 0 on failure.
+static b32 awakecall(void *conn, void *m, i32 type, void *out, iz len)
+{
+    void *r = dbus->callw(conn, m, 5000, 0);
+    dbus->unref(m);
+    if (!r) {
+        return 0;
+    }
+    DbusIter it = {};
+    b32      ok = !type;
+    if (type && dbus->iterinit(r, &it) && dbus->itertype(&it)==type) {
+        if (type == 'o') {
+            char const *s = 0;
+            dbus->iterget(&it, &s);
+            iz n = s ? (iz)__builtin_strlen(s) : 0;
+            ok = n>0 && n<len;
+            if (ok) {
+                SDL_memcpy(out, s, (size_t)n+1);
+            }
+        } else {
+            dbus->iterget(&it, out);  // a descriptor: a duplicate, ours to close
+            ok = 1;
+        }
+    }
+    dbus->unref(r);
+    return ok;
+}
+
+// The portal's Inhibit of suspending, its request's path into req.
+static b32 awakeportal(void *conn, char *req, iz len)
+{
+    void *m = dbus->newcall("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                         "org.freedesktop.portal.Inhibit", "Inhibit");
+    if (!m) {
+        return 0;
+    }
+    char const *window = "";
+    u32         flags  = 4;  // suspend
+    char const *key    = "reason";
+    char const *why    = "An agent is working";
+    DbusIter it = {}, dict = {}, entry = {}, var = {};
+    dbus->args(m, &it);
+    b32 ok = dbus->put(&it, 's', &window) && dbus->put(&it, 'u', &flags) &&
+             dbus->nest(&it, 'a', "{sv}", &dict) && dbus->nest(&dict, 'e', 0, &entry) &&
+             dbus->put(&entry, 's', &key) && dbus->nest(&entry, 'v', "s", &var) &&
+             dbus->put(&var, 's', &why) && dbus->unnest(&entry, &var) &&
+             dbus->unnest(&dict, &entry) && dbus->unnest(&it, &dict);
+    if (!ok) {
+        dbus->unref(m);
+        return 0;
+    }
+    return awakecall(conn, m, 'o', req, len);
+}
+
+static void awakeunportal(void *conn, char const *req)
+{
+    void *m = dbus->newcall("org.freedesktop.portal.Desktop", req,
+                         "org.freedesktop.portal.Request", "Close");
+    if (m) {
+        awakecall(conn, m, 0, 0, 0);
+    }
+}
+
+// logind's idle inhibitor, a descriptor, else -1.
+static i32 awakelogind()
+{
+    void *conn = dbusconn(1);
+    void *m    = conn ? dbus->newcall("org.freedesktop.login1", "/org/freedesktop/login1",
+                                   "org.freedesktop.login1.Manager", "Inhibit") : 0;
+    i32   fd   = -1;
+    if (m) {
+        char const *what = "idle";
+        char const *who  = "Prospero";
+        char const *why  = "An agent is working";
+        char const *mode = "block";
+        DbusIter it = {};
+        dbus->args(m, &it);
+        if (dbus->put(&it, 's', &what) && dbus->put(&it, 's', &who) &&
+                dbus->put(&it, 's', &why) && dbus->put(&it, 's', &mode)) {
+            if (!awakecall(conn, m, 'h', &fd, 0)) {
+                fd = -1;
+            }
+        } else {
+            dbus->unref(m);
+        }
+    }
+    dbusshut(conn);
+    return fd;
+}
+
+static void awakethread(void *arg)
+{
+    Awaker *w    = (Awaker *)arg;
+    b32     on   = 0;
+    void   *conn = 0;   // the portal's caller, while it holds
+    char    req[256];   //   and its request
+    i32     fd   = -1;  // else logind's inhibitor
+    for (;;) {
+        b32 want = __atomic_load_n(&w->want, __ATOMIC_ACQUIRE);
+        if (want && !on) {
+            conn = dbusconn(0);
+            if (conn && !awakeportal(conn, req, countof(req))) {
+                dbusshut(conn);
+                conn = 0;
+            }
+            fd = conn ? -1 : awakelogind();
+            if (!conn && fd<0) {
+                SDL_Event e = {};
+                e.type       = w->event;
+                e.user.data1 = (void *)"neither the desktop portal nor logind "
+                                       "would inhibit sleep";
+                e.common.timestamp = SDL_GetTicksNS();
+                SDL_PushEvent(&e);
+            }
+        } else if (!want && on) {
+            if (conn) {
+                awakeunportal(conn, req);
+            }
+            dbusshut(conn);
+            conn = 0;
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        on = want;
+        os_wait(&w->wake, -1);
+    }
+}
+
+static Str awakestart(Os *os)
+{
+    GuiSdl *p = (GuiSdl *)os->gui;
+    if (!p) {
+        return "there is no window";
+    } else if (!dbusload(&p->gui->perm)) {
+        return dbuswhy;
+    }
+    Awaker *w = alloc<Awaker>(&p->gui->perm);
+    w->event  = p->awakeevent;
+    if (!os_eventinit(&w->wake) || !os_thread(os, awakethread, w)) {
+        return "its thread could not start";
+    }
+    awaker = w;
+    return {};
+}
+
+static Str os_guiawake(Os *os, b32 on)
+{
+    if (!awaker) {
+        Str why = on ? awakestart(os) : Str{};
+        if (!awaker) {
+            return why;
+        }
+    }
+    __atomic_store_n(&awaker->want, on, __ATOMIC_RELEASE);
+    os_signal(&awaker->wake);
+    return {};
+}
+
+#else
+static Str os_guiawake(Os *, b32 on)
+{
+    return on ? Str("not supported here") : Str{};
 }
 #endif
 
@@ -2703,4 +4058,7 @@ static void os_guiclose(Os *os)
     os_trayclose(os);
     os->gui = 0;
     SDL_Quit();
+    #ifdef __APPLE__
+    machandsoffend();
+    #endif
 }

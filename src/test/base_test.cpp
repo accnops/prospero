@@ -23,16 +23,22 @@ static void test_base(Test *t)
 {
     Arena a = t->perm;
 
-    // A region-backed arena commits in grains as it grows, and a scratch
-    // copy's growth is visible to the arena it was copied from.
+    // A region-backed arena commits in grains as it grows, doubling from
+    // 64 KiB to 1 MiB, and a scratch copy's growth is visible to the arena
+    // it was copied from.
     {
         Os     *os = newos(&a, 1<<12);
         iz      mb = (iz)1<<20;
-        Region *r  = os_reserve(os, 4*mb);
+        iz      kb = (iz)1<<10;
+        Region *r  = os_reserve(os, 8*mb);
         Arena   g  = newarena(r);
         expect(t, "arena.empty", istr(&a, g.end - g.beg), "0");
         alloc<u8>(&g, 100);
-        expect(t, "arena.grain", istr(&a, r->committed), istr(&a, mb));
+        expect(t, "arena.grain", istr(&a, r->committed), istr(&a, 64*kb));
+        allocbytes(&g, 64*kb);
+        expect(t, "arena.double", istr(&a, r->committed), istr(&a, 128*kb));
+        allocbytes(&g, 200*kb);
+        expect(t, "arena.again", istr(&a, r->committed), istr(&a, 512*kb));
         {
             Arena tmp = g;
             allocbytes(&tmp, 2*mb);
@@ -40,8 +46,10 @@ static void test_base(Test *t)
         }
         allocbytes(&g, mb);
         expect(t, "arena.parent", istr(&a, g.end - r->base), istr(&a, 3*mb));
+        allocbytes(&g, 2*mb);
+        expect(t, "arena.mib", istr(&a, r->committed), istr(&a, 4*mb));
         expect(t, "arena.fits", istr(&a, fits(&g, 2*mb)), "1");
-        expect(t, "arena.nofit", istr(&a, fits(&g, 4*mb)), "0");
+        expect(t, "arena.nofit", istr(&a, fits(&g, 6*mb)), "0");
         Arena fixed = {g.beg, g.beg+10};
         expect(t, "arena.fixed", istr(&a, fits(&fixed, 11)), "0");
 
@@ -51,6 +59,38 @@ static void test_base(Test *t)
         expect(t, "arena.exact", istr(&a, fits(&g, 100)), "0");
         expect(t, "arena.nearly", istr(&a, fits(&g, 99)), "1");
         allocbytes(&g, 99);
+        os_release(os, r);
+    }
+
+    // Decommit: only explicit, only past the arena's beg (and keep),
+    // only when worth DECOMMIT_MIN, the arena's end following; growth
+    // commits again from the cut (#124)
+    {
+        Os     *os  = newos(&a, 1<<12);
+        iz      mb  = (iz)1<<20;
+        Region *r   = os_reserve(os, 64*mb);
+        Arena   g   = newarena(r);
+        i64     was = g_decommits;
+        u8     *p   = allocbytes(&g, 40*mb);
+        iz      cut = 10*mb + 5;
+        p[cut-1] = 0x5a;
+        g.beg = r->base + cut;
+        arenadecommit(&g, 8*mb);
+        expect(t, "decommit.keep", istr(&a, r->committed), istr(&a, 18*mb + 5));
+        expect(t, "decommit.end", istr(&a, g.end - r->base), istr(&a, 18*mb + 5));
+        arenadecommit(&g, 0);
+        expect(t, "decommit.cut", istr(&a, r->committed), istr(&a, cut));
+        expect(t, "decommit.kept", istr(&a, p[cut-1]), "90");
+        expect(t, "decommit.calls", istr(&a, g_decommits-was), "2");
+        allocbytes(&g, 2*mb);
+        expect(t, "decommit.small", istr(&a, r->committed), istr(&a, 13*mb));
+        arenadecommit(&g, 0);
+        expect(t, "decommit.notworth", istr(&a, r->committed), istr(&a, 13*mb));
+        allocbytes(&g, 20*mb);
+        expect(t, "decommit.regrow", istr(&a, r->committed), istr(&a, 33*mb));
+        regiondecommit(r, 0);
+        expect(t, "decommit.region", istr(&a, r->committed), "0");
+        expect(t, "decommit.calls2", istr(&a, g_decommits-was), "3");
         os_release(os, r);
     }
 
@@ -132,6 +172,13 @@ static void test_base(Test *t)
     expect(t, "equalfold", istr(&a, equalfold("Content-Type", "content-TYPE")), "1");
     expect(t, "equalfold.diff", istr(&a, equalfold("ab", "ac")), "0");
     expect(t, "equalfold.len", istr(&a, equalfold("ab", "a")), "0");
+    {
+        Buf pb(&a, 64);
+        printpad(&pb, 7, 3);
+        putbyte(&pb, ' ');
+        printpad(&pb, -7, 3);
+        expect(t, "printpad", finish(&pb), "007 -07");
+    }
     expect(t, "join", join(&a, "a/b", "c"), "a/b/c");
     expect(t, "join.empty", join(&a, "", "c"), "c");
     expect(t, "join.dot", join(&a, ".", "c"), "c");
@@ -145,5 +192,14 @@ static void test_base(Test *t)
         i32 c   = utf8decode(s, &off);
         expect(t, "utf8.roundtrip", istr(&a, c), istr(&a, points[i]));
         expect(t, "utf8.length", istr(&a, off), istr(&a, s.len));
+    }
+
+    // What utf8decode makes of F5..F7 leads, encoded again: replaced
+    {
+        Str s   = "\xf7\xbf\xbf\xbf";
+        iz  off = 0;
+        u8  buf[4];
+        Str e   = {buf, utf8encode(buf, utf8decode(s, &off))};
+        expect(t, "utf8.beyond", e, "\xef\xbf\xbd");
     }
 }

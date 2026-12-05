@@ -166,6 +166,8 @@ struct RemoteSess {
     b32  attended;
 };
 
+struct RemoteDeploy;
+
 struct Remote {
     Os               *os;
     RemoteConf        conf;
@@ -208,8 +210,10 @@ struct Remote {
     Str               cmds;     // and its hello's cmds and caps, as JSON
     Str               caps;     // arrays, null if it gave none
     Str               home;     // its hello's: where ~ is there
+    b32               nopty;    // and its pty 0: no pseudoconsoles (XP)
     i32               need;     // NEED_*: why deploying would help
     b32               deploying;
+    RemoteDeploy     *deploy;   // while deploying: its outcome, once done
     b32               deployed; // tried once: never again
     b32               redeploy; // deploy once this stream ends
     i32               cancel;   // stops a deployment (atomic)
@@ -220,9 +224,10 @@ struct Remote {
     iz                room;     // the link's, as of the last pass (atomic)
 };
 
-static void remoteemit(Remote *r, Str line)
+// A line for the frontend: 0 if it could not take it, too long.
+static b32 remoteemit(Remote *r, Str line)
 {
-    mailpost(r->out, MAIL_OUT, r->conf.outid, line, 1);
+    return mailpost(r->out, MAIL_OUT, r->conf.outid, line, 1);
 }
 
 static void remotestatus(Remote *r, Arena scratch, i32 state, Str msg, i64 retry)
@@ -243,6 +248,9 @@ static void remotestatus(Remote *r, Arena scratch, i32 state, Str msg, i64 retry
     }
     if (state==RS_UP && r->home.len) {
         putstrkey(&w.json, "home", r->home);
+    }
+    if (state==RS_UP && r->nopty) {
+        putintkey(&w.json, "pty", 0);  // for the window's why (hostcaps)
     }
     if (state==RS_UP && r->cmds.len) {
         putkey(&w.json, "cmds");
@@ -633,6 +641,8 @@ struct RemoteDeploy {
     DeployConf conf;
     Region    *perm;     // kept: a child may post to its mailbox late
     Region    *scratch;
+    Str        outcome;  // REMOTE_DEPLOYED's data, once done is set
+    i32        done;     // atomic
 };
 
 static void remotedeploythread(void *arg)
@@ -646,7 +656,12 @@ static void remotedeploythread(void *arg)
     putbyte(&b, (u8)d.ok);
     print(&b, d.ok ? d.path : d.err);
     os_release(r->os, rd->scratch);
-    mailpost(r->in, REMOTE_DEPLOYED, 0, finish(&b), 0);
+    // The outcome stays here, the post only a wake: a non-blocking post
+    // is dropped once anything else was, and deploying would stay set
+    // for good (remotedeployed reads it after each take)
+    rd->outcome = finish(&b);
+    __atomic_store_n(&rd->done, 1, __ATOMIC_RELEASE);
+    mailpost(r->in, REMOTE_DEPLOYED, 0, {}, 0);
 }
 
 // Deploy an engine there, once, then connect to it.
@@ -677,6 +692,7 @@ static void remotedeploy(Remote *r, Arena scratch, Str why)
         return;
     }
     r->deploying = 1;
+    r->deploy    = rd;
     Str msg = concat(&scratch, "deploying an engine: ", why);
     remotestatus(r, scratch, RS_DEPLOYING, msg, -1);
 }
@@ -913,6 +929,7 @@ static void remoterecord(Remote *r, Arena scratch, Str line)
         if (jsonstr(jsonget(rec.root, "home")) != r->home) {
             r->home = clone(&r->perm, jsonstr(jsonget(rec.root, "home")));
         }
+        r->nopty = !jsonint(jsonget(rec.root, "pty"), 1);  // an older host's has none
         r->cmds = remotenames(r, scratch, r->cmds, jsonget(rec.root, "cmds"));
         r->caps = remotenames(r, scratch, r->caps, jsonget(rec.root, "caps"));
         r->hellook = 1;
@@ -989,7 +1006,10 @@ static void remoterecord(Remote *r, Arena scratch, Str line)
         if (rec.seq <= s->lastseq) {
             return;  // the frontend has it
         }
-        s->lastseq = rec.seq;
+        if (remoteemit(r, line)) {
+            s->lastseq = rec.seq;  // only once it has it
+        }
+        return;
     }
     remoteemit(r, line);
 }
@@ -1176,19 +1196,8 @@ static void remotethread(void *arg)
                 }
                 break;
             case REMOTE_DEPLOYED:
-                r->deploying = 0;
-                if (rec.data.len && rec.data[0]) {
-                    r->need     = NEED_NONE;
-                    r->fresh    = 1;  // starting a host of the new engine
-                    r->tries    = 0;
-                    r->backoffs = 0;
-                    r->retryat  = os_ticks(os);
-                } else {
-                    Str err = cuthead(rec.data, rec.data.len>0);
-                    r->why = concat(&r->perm, "cannot deploy an engine: ", err);
-                    remoteend(r, a, RS_FAILED, r->why);
-                }
-                break;
+                break;  // a wake: the outcome is read below
+
             case MAIL_OUT:
                 remoteemit(r, rec.data);  // a deployment's progress
                 break;
@@ -1197,6 +1206,23 @@ static void remotethread(void *arg)
                     remotedown(r, a, "the host closed the connection", -1);
                 }
                 break;
+            }
+        }
+        RemoteDeploy *rd = r->deploy;
+        if (!r->done && rd && __atomic_load_n(&rd->done, __ATOMIC_ACQUIRE)) {
+            Str out = rd->outcome;
+            r->deploy    = 0;
+            r->deploying = 0;
+            if (out.len && out[0]) {
+                r->need     = NEED_NONE;
+                r->fresh    = 1;  // starting a host of the new engine
+                r->tries    = 0;
+                r->backoffs = 0;
+                r->retryat  = os_ticks(os);
+            } else {
+                Str err = cuthead(out, out.len>0);
+                r->why = concat(&r->perm, "cannot deploy an engine: ", err);
+                remoteend(r, scratch, RS_FAILED, r->why);
             }
         }
         if (!r->done && (asked & REMOTE_DROP) && r->live && !r->closing) {
@@ -1506,7 +1532,8 @@ static i32 connectmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
     rc.config  = config;
     rc.envpath = cfgownpath(cfg, &perm);
 
-    Mailbox *out = newmailbox(&perm, 4<<20, 0, 0);
+    // Room for the longest line a host sends, a whole frame
+    Mailbox *out = newmailbox(&perm, FRAME_MAX + ((iz)1<<16), 0, 0);
     Remote  *r   = out ? newremote(os, &perm, &rc, out) : 0;
     if (!r || !remotego(r)) {
         hostsay(os, scratch, "cannot start");

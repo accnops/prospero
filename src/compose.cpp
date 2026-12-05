@@ -33,6 +33,9 @@ enum : i32 {
     SLASH_WORKTREE,
     SLASH_BACKGROUND,
     SLASH_SHELL,
+    SLASH_EFFORT,
+    SLASH_PAUSE,
+    SLASH_CONTINUE,
     SLASH_COUNT,
 };
 
@@ -56,6 +59,10 @@ static SlashInfo slashinfo[] = {
                             "in a new worktree, on a branch of its own"},
     {"/background", "",     "Let the running command or subagents go on in the background, and the agent with them"},
     {"/shell",   "[NAME]",  "Switch this session's shell, or pick one from a list"},
+    {"/effort",  "[LEVEL]", "Set how much this session's model thinks, or pick from a list "
+                            "(default: the model's own)"},
+    {"/pause",   "",        "Let the agent finish its reply, then hold it until /continue"},
+    {"/continue", "",       "Resume a paused agent, or go on after Stop, without a message"},
 };
 static_assert(countof(slashinfo) == SLASH_COUNT);
 
@@ -123,6 +130,13 @@ static Slash parseslash(Str text)
     case SLASH_BACKGROUND:
         if (r.arg.len) {
             r.err = "/background takes nothing";
+        }
+        break;
+    case SLASH_PAUSE:
+    case SLASH_CONTINUE:
+        if (r.arg.len) {
+            r.err = r.cmd==SLASH_PAUSE ? Str("/pause takes nothing")
+                                       : Str("/continue takes nothing: send a message to say more");
         }
         break;
     }
@@ -614,9 +628,11 @@ static b32 mentionqueue(MentionEdit *e, iz beg, iz end, Str was, Str text)
 struct SkillItem {
     Str name;
     Str desc;
-    Str path;     // its SKILL.md, empty if built in
+    Str path;     // its SKILL.md, empty if built in or another computer's
     b32 hidden;   // never offered to the agent: the user's alone
     b32 builtin;  // Prospero's own
+    Str from;     // the computer that shares it with a thin engine, which
+                  // fetches it first (skill.fetch)
 };
 
 // Whether a command has a skill's name, which it then keeps.
@@ -676,6 +692,14 @@ static Slice<i32> slashpicks(Arena *a, Str text, Slice<SkillItem> skills)
     for (iz i = 0; i < skills.len; i++) {
         if (startswith(skills[i].name, word) && !slashtaken(skills[i].name)) {
             r = push(a, r, SLASH_COUNT + (i32)i);
+            if (skills[i].name==word && r.len>1) {
+                // The word typed whole comes first, so that it is the pick
+                i32 x = r[r.len-1];
+                for (iz k = r.len-1; k > 0; k--) {
+                    r[k] = r[k-1];
+                }
+                r[0] = x;
+            }
         }
     }
     return r;
@@ -693,6 +717,34 @@ static SlashInfo slashpickinfo(Arena *a, i32 pick, Slice<SkillItem> skills)
     r.args = "[args]";
     r.desc = k->desc.len ? k->desc : Str("(a skill)");
     return r;
+}
+
+
+// What Tab makes of the box's first word, with the popup's picks and
+// its highlighted one (sel). As a shell does, a word that more than one
+// pick starts with goes as far as they all agree, with no space, so
+// that Tab never chooses for the user; once it can go no further, or
+// once the user has moved the highlight, Tab takes the pick, with a
+// space after it if it takes arguments.
+static Str slashtab(Arena *a, Str text, Slice<i32> picks, i32 sel, Slice<SkillItem> skills)
+{
+    if (sel<0 || sel>=picks.len) {
+        return text;
+    }
+    if (!sel && picks.len>1) {
+        Str common = slashpickinfo(a, picks[0], skills).name;
+        for (iz i = 1; i < picks.len; i++) {
+            Str n = slashpickinfo(a, picks[i], skills).name;
+            iz  k = 0;
+            for (; k<common.len && k<n.len && common[k]==n[k]; k++) {}
+            common = takehead(common, k);
+        }
+        if (common.len > text.len) {
+            return common;
+        }
+    }
+    SlashInfo c = slashpickinfo(a, picks[sel], skills);
+    return c.args.len ? concat(a, c.name, " ") : c.name;
 }
 
 
@@ -779,23 +831,8 @@ static b32 draftloads(DraftClock *c)
 }
 
 
-// The external editor
-
-// A string quoted for sh: one word, whatever it holds.
-static Str shquote(Arena *a, Str s)
-{
-    Buf b(a, s.len + 16);
-    putbyte(&b, '\'');
-    for (iz i = 0; i < s.len; i++) {
-        if (s[i] == '\'') {
-            print(&b, "'\\''");
-        } else {
-            putbyte(&b, s[i]);
-        }
-    }
-    putbyte(&b, '\'');
-    return finish(&b);
-}
+// The external editor: its presets, quoting and command lines are
+// editjump.cpp's, shared with the engine
 
 // The command that edits the draft: [ui] editor, else $VISUAL, else
 // $EDITOR, else on macOS the default text editor in a new instance,
@@ -952,19 +989,23 @@ static TermRun termargv(Arena *a, i32 os, Str prog, Str dir, Slice<Str> cmd,
         }
         return r;
     } else if (os==TERM_WIN && equalfold(name, "wt")) {
-        // Windows Terminal splits its own command line on semicolons
-        r.argv = push(a, r.argv, prog);
-        r.argv = push(a, r.argv, Str("-d"));
-        r.argv = push(a, r.argv, dir);
-        for (iz i = 0; i < cmd.len; i++) {
-            Buf b(a, cmd[i].len + 8);
-            for (iz k = 0; k < cmd[i].len; k++) {
-                if (cmd[i][k] == ';') {
+        // Windows Terminal splits its own command line on semicolons,
+        // the directory's too: each escaped
+        auto wtword = [&](Str w) {
+            Buf b(a, 2*w.len);
+            for (iz k = 0; k < w.len; k++) {
+                if (w[k] == ';') {
                     putbyte(&b, '\\');
                 }
-                putbyte(&b, cmd[i][k]);
+                putbyte(&b, w[k]);
             }
-            r.argv = push(a, r.argv, finish(&b));
+            return finish(&b);
+        };
+        r.argv = push(a, r.argv, prog);
+        r.argv = push(a, r.argv, Str("-d"));
+        r.argv = push(a, r.argv, wtword(dir));
+        for (iz i = 0; i < cmd.len; i++) {
+            r.argv = push(a, r.argv, wtword(cmd[i]));
         }
         return r;
     }
@@ -995,14 +1036,24 @@ static TermRun termargv(Arena *a, i32 os, Str prog, Str dir, Slice<Str> cmd,
 }
 
 // The command that opens a shell in dir on a remote over ssh: a login
-// shell there, or on Windows cmd.exe, in a terminal of its own (-t).
+// shell there, or on Windows cmd.exe, in a terminal of its own (-t). A
+// destination's own port (host:port) goes as -p (sshdest). None for a
+// Windows folder cmd.exe cannot hold in quotes: it expands %NAME% there.
 static Slice<Str> termssh(Arena *a, Str ssh, Str dest, Str dir, b32 windows)
 {
     Slice<Str> r = {};
+    if (windows && cmdwordok(dir)==CMDWORD_CMD) {
+        return r;
+    }
+    SshDest    d = sshdest(a, dest);
     r = push(a, r, ssh);
     r = push(a, r, Str("-t"));
+    if (d.port.len) {
+        r = push(a, r, Str("-p"));
+        r = push(a, r, d.port);
+    }
     r = push(a, r, Str("--"));
-    r = push(a, r, dest);
+    r = push(a, r, d.dest);
     if (windows) {
         r = push(a, r, concat(a, concat(a, "cmd /k cd /d \"", dir), "\""));
     } else {

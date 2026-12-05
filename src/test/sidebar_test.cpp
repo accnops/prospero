@@ -35,6 +35,10 @@ static Str siderows(Arena *a, SideIn *in, Slice<SideRow> rows)
         case SROW_DONE:
             print(&b, "D");
             break;
+        case SROW_FOLDER:
+            print(&b, "F ");
+            print(&b, r->folder.len ? r->label : Str("-"));
+            break;
         }
         if (r->kind != SROW_SESSION) {
             putbyte(&b, ' ');
@@ -139,6 +143,56 @@ static void test_sidebar(Test *t)
         *upsert(&d.folds, "d:this:p", &a) = 0;
         expect(t, "sidebar.doneopen", siderows(&a, &d, sidetree(&a, &d)),
                "S p\n D 6\n  S k1\n  S k2\n  S k3\n   S k3x\n  S k4\n  S k5\n");
+
+        // Between turns with background jobs is not finished (#99), but
+        // does not hold the session open as work or a question does
+        d.sess[1].jobs = 1;  // k4
+        expect(t, "sidebar.donejobs", siderows(&a, &d, sidetree(&a, &d)),
+               "S p\n S k4\n D 5\n  S k1\n  S k2\n  S k3\n   S k3x\n  S k5\n");
+        *upsert(&d.folds, "s:this:p", &a) = 1;
+        expect(t, "sidebar.donejobsfold", siderows(&a, &d, sidetree(&a, &d)), "S p+\n");
+        *upsert(&d.folds, "s:this:p", &a) = 0;
+
+        // With byat, the finished by their subtrees' latest time, most
+        // recent first (#99); those kept still as they came
+        d.byat = 1;
+        i64 at[] = {30, 70, 60, 20, 50, 10, 0};  // k5 k4 k3x k3 k2 k1 p
+        for (iz i = 0; i < countof(at); i++) {
+            d.sess[i].at = at[i];
+        }
+        expect(t, "sidebar.doneat", siderows(&a, &d, sidetree(&a, &d)),
+               "S p\n S k4\n D 5\n  S k3\n   S k3x\n  S k2\n  S k5\n  S k1\n");
+        d.sess[0].shown = 1;  // k5 kept: kept ones still oldest first
+        expect(t, "sidebar.doneatkept", siderows(&a, &d, sidetree(&a, &d)),
+               "S p\n S k4\n S k5\n D 4\n  S k3\n   S k3x\n  S k2\n  S k1\n");
+        d.sess[0].shown = 0;
+        d.byat = 0;
+        expect(t, "sidebar.doneatoff", siderows(&a, &d, sidetree(&a, &d)),
+               "S p\n S k4\n D 5\n  S k1\n  S k2\n  S k3\n   S k3x\n  S k5\n");
+    }
+
+    // Finished subagents on another host than their root's, another
+    // clock, come after the rest with byat, as they came
+    {
+        SideIn d = {};
+        d.hosts = push(&a, d.hosts, SideHost{"this", 1, 0});
+        d.hosts = push(&a, d.hosts, SideHost{"remote:r", 1, 0});
+        d.sess  = push(&a, d.sess, sidesess(0, "k4", "p", {}, 0));
+        d.sess  = push(&a, d.sess, sidesess(1, "r2", "p", {}, 0));
+        d.sess  = push(&a, d.sess, sidesess(0, "k3", "p", {}, 0));
+        d.sess  = push(&a, d.sess, sidesess(1, "r1", "p", {}, 0));
+        d.sess  = push(&a, d.sess, sidesess(0, "k2", "p", {}, 0));
+        d.sess  = push(&a, d.sess, sidesess(0, "p", {}, {}, 0));
+        d.sess[1].phost = 1;
+        d.sess[3].phost = 1;
+        i64 at[] = {10, 90, 30, 80, 20, 0};  // k4 r2 k3 r1 k2 p
+        for (iz i = 0; i < countof(at); i++) {
+            d.sess[i].at = at[i];
+        }
+        d.byat = 1;
+        *upsert(&d.folds, "d:this:p", &a) = 0;
+        expect(t, "sidebar.doneataway", siderows(&a, &d, sidetree(&a, &d)),
+               "S p\n D 5\n  S k3\n  S k2\n  S k4\n  S r1@\n  S r2@\n");
     }
 
     // Two hosts: headings, every host listed always even if empty, a
@@ -434,6 +488,157 @@ static void test_sidebar(Test *t)
         r.byat = 1;
         expect(t, "sidebar.atsections", siderows(&a, &r, sidetree(&a, &r)),
                "G B 2\n S b2\n S g2\nG A 1\n S g1\nS n1\nS n2\nA 2\n S x1\n S x2\n");
+    }
+
+    // By folder: no groups, a heading for each folder in the order of
+    // its newest root, sessions of no folder under their own; subagents
+    // under their parents whatever their folder; Archived as before
+    {
+        SideIn r = {};
+        r.hosts = push(&a, r.hosts, SideHost{"this", 1, 0});
+        r.sess  = push(&a, r.sess, sidesess(0, "p3", {}, "G", 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "k", "p3", {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "q2", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "n", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "p1", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "x", {}, {}, 1));
+        r.sess[0].folder = "/src/p";
+        r.sess[1].folder = "/elsewhere";
+        r.sess[2].folder = "/src/q";
+        r.sess[4].folder = "/src/p";
+        r.sess[5].folder = "/src/z";
+        r.byfolder = 1;
+        expect(t, "sidebar.folders", siderows(&a, &r, sidetree(&a, &r)),
+               "F p 3\n S p3\n  S k\n S p1\nF q 1\n S q2\nF - 1\n S n\nA 1+\n");
+
+        // With byat, a folder ranks by its newest root
+        i64 at[] = {1, 2, 3, 9, 4, 0};
+        for (iz i = 0; i < countof(at); i++) {
+            r.sess[i].at = at[i];
+        }
+        r.byat = 1;
+        expect(t, "sidebar.foldersat", siderows(&a, &r, sidetree(&a, &r)),
+               "F - 1\n S n\nF p 3\n S p1\n S p3\n  S k\nF q 1\n S q2\nA 1+\n");
+
+        // Folded, and open while something under it asks
+        *upsert(&r.folds, "f:this:/src/p", &a) = 1;
+        expect(t, "sidebar.foldersfold", siderows(&a, &r, sidetree(&a, &r)),
+               "F - 1\n S n\nF p 3+\nF q 1\n S q2\nA 1+\n");
+        r.sess[1].asks = 1;
+        expect(t, "sidebar.foldersasks", siderows(&a, &r, sidetree(&a, &r)),
+               "F - 1\n S n\nF p 3!\n S p1\n S p3!\n  S k\nF q 1\n S q2\nA 1+\n");
+    }
+
+    // Held (#95): a folder whose newest session goes to the Trash keeps
+    // its place while the GUI holds the rows; a new folder takes its own
+    {
+        SideIn r = {};
+        r.hosts = push(&a, r.hosts, SideHost{"this", 1, 0});
+        r.sess  = push(&a, r.sess, sidesess(0, "a", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "a2", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "b", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "c", {}, {}, 0));
+        Str folder[] = {"/a", "/a", "/b", "/c"};
+        i64 at[]     = {9, 1, 5, 3};
+        for (iz i = 0; i < countof(at); i++) {
+            r.sess[i].folder = folder[i];
+            r.sess[i].at     = at[i];
+        }
+        r.byfolder = 1;
+        r.byat     = 1;
+        expect(t, "sidebar.heldbefore", siderows(&a, &r, sidetree(&a, &r)),
+               "F a 2\n S a\n S a2\nF b 1\n S b\nF c 1\n S c\n");
+        u64 held[] = {hash("f:this:/a"), hash("f:this:/b"), hash("f:this:/c")};
+        r.sess[0].trashed = 1;
+        expect(t, "sidebar.heldfree", siderows(&a, &r, sidetree(&a, &r)),
+               "F b 1\n S b\nF c 1\n S c\nF a 1\n S a2\nT 1+\n");
+        r.held = {held, countof(held)};
+        expect(t, "sidebar.held", siderows(&a, &r, sidetree(&a, &r)),
+               "F a 1\n S a2\nF b 1\n S b\nF c 1\n S c\nT 1+\n");
+        r.sess = push(&a, r.sess, sidesess(0, "d", {}, {}, 0));
+        r.sess[r.sess.len-1].folder = "/d";
+        r.sess[r.sess.len-1].at     = 7;
+        expect(t, "sidebar.heldnew", siderows(&a, &r, sidetree(&a, &r)),
+               "F d 1\n S d\nF a 1\n S a2\nF b 1\n S b\nF c 1\n S c\nT 1+\n");
+    }
+
+    // A Shift-click's picks (#95): the rows between, those that may be
+    // picked, in the clicked one's place (the Trash or not)
+    {
+        SideIn r = {};
+        r.hosts = push(&a, r.hosts, SideHost{"this", 1, 0});
+        r.sess  = push(&a, r.sess, sidesess(0, "a", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "k", "a", {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "b", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "c", {}, {}, 1));
+        r.sess  = push(&a, r.sess, sidesess(0, "t", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(0, "u", {}, {}, 0));
+        r.sess[4].trashed = 1;
+        r.sess[5].trashed = 1;
+        for (iz i = 0; i < r.sess.len; i++) {
+            r.sess[i].pick = i != 1;  // not the subagent
+        }
+        *upsert(&r.folds, "a", &a) = 0;  // Archived and the Trash open
+        *upsert(&r.folds, "t", &a) = 0;
+        Slice<SideRow> rows = sidetree(&a, &r);
+        expect(t, "sidebar.pickrows", siderows(&a, &r, rows),
+               "S a\n S k\nS b\nA 1\n S c\nT 2\n S t\n S u\n");
+        struct { Str name; i32 from, to; Str want; } cases[] = {
+            {"sidebar.pickdown",  0,  3, "0 2 3 "},  // past the subagent, into Archived
+            {"sidebar.pickup",    3,  0, "0 2 3 "},  // in the rows' order either way
+            {"sidebar.pickother", 0,  4, "4 "},      // the anchor not in the Trash
+            {"sidebar.picktrash", 4,  5, "4 5 "},
+            {"sidebar.picknone", -1,  2, "2 "},      // no anchor
+            {"sidebar.pickself",  2,  2, "2 "},
+        };
+        for (iz c = 0; c < countof(cases); c++) {
+            Slice<i32> p = sidepickrange(&a, &r, rows, cases[c].from, cases[c].to);
+            Buf        b(&a, 64);
+            for (iz i = 0; i < p.len; i++) {
+                print(&b, (i64)p[i]);
+                putbyte(&b, ' ');
+            }
+            expect(t, cases[c].name, finish(&b), cases[c].want);
+        }
+        // An anchor folded away counts as none
+        *upsert(&r.folds, "a", &a) = 1;
+        rows = sidetree(&a, &r);
+        Slice<i32> p = sidepickrange(&a, &r, rows, 3, 2);
+        expect(t, "sidebar.pickfolded", istr(&a, p.len==1 && p[0]==2), "1");
+        expect(t, "sidebar.pickhidden", istr(&a, sidepickrange(&a, &r, rows, 0, 3).len), "0");
+    }
+
+    // By folder under host headings: each host's own folders
+    {
+        SideIn r = {};
+        r.hosts = push(&a, r.hosts, SideHost{"this", 1, 0});
+        r.hosts = push(&a, r.hosts, SideHost{"remote:vm", 1, 0});
+        r.sess  = push(&a, r.sess, sidesess(0, "a", {}, {}, 0));
+        r.sess  = push(&a, r.sess, sidesess(1, "b", {}, {}, 0));
+        r.sess[0].folder = "/w/p";
+        r.sess[1].folder = "/w/p";
+        r.heads    = 1;
+        r.byfolder = 1;
+        expect(t, "sidebar.foldershosts", siderows(&a, &r, sidetree(&a, &r)),
+               "H this 1\n F p 1\n  S a\nH remote:vm 1\n F p 1\n  S b\n");
+    }
+
+    // A folder's label: its last segment, with those before it that
+    // tell it apart from the others
+    {
+        Str        f[] = {"/home/u/src/harness", "/old/harness", "/home/u/src/w64",
+                          "C:\\work\\w64", "/x", "/"};
+        Slice<Str> fs  = {f, countof(f)};
+        expect(t, "sidebar.label0", sidelabel(&a, fs, 0), "src/harness");
+        expect(t, "sidebar.label1", sidelabel(&a, fs, 1), "old/harness");
+        expect(t, "sidebar.label2", sidelabel(&a, fs, 2), "src/w64");
+        expect(t, "sidebar.label3", sidelabel(&a, fs, 3), "work\\w64");
+        expect(t, "sidebar.label4", sidelabel(&a, fs, 4), "x");
+        expect(t, "sidebar.label5", sidelabel(&a, fs, 5), "/");
+        Str        g[] = {"/a/b", "/x/a/b"};
+        Slice<Str> gs  = {g, countof(g)};
+        expect(t, "sidebar.label6", sidelabel(&a, gs, 0), "/a/b");
+        expect(t, "sidebar.label7", sidelabel(&a, gs, 1), "x/a/b");
     }
 }
 

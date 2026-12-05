@@ -27,6 +27,7 @@ by quitting are gone, with no engine process left behind.
   uv run tests/gui.py --prospero build/prospero --mode launch [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode firstrun [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode changes [--shots DIR]
+  uv run tests/gui.py --prospero build/prospero --mode builtin [--shots DIR]
   uv run tests/gui.py --prospero build/prospero --mode containers [--image IMAGE]
       (a real Docker or Podman, running, with IMAGE, a Linux one, already
       pulled; a Linux engine for it in the engines directory)
@@ -48,9 +49,17 @@ goes on. The enginestop
 mode kills the engine process mid-turn and mid-ask: the GUI must stop
 counting either, and quit at once when closed. The compose mode runs
 the compose box's checklist, with [ui] editor a test script (an editor
-that appends a line, one that exits 1, and one cancelled), then the GUI
-again, to find each session's draft back from its engine; no draft file
-for the editor may be left over. The plan mode makes a session in plan
+that appends a line, one that exits 1, and one cancelled), and leaves
+Files tabs in a session and with none, then the GUI again, to find each
+session's draft back from its engine and the tabs back as they were,
+only the shown one read, beside Files records appended to the layout
+file in between (a session gone, a remote's, a duplicate); no draft
+file for the editor may be left over. The remote mode connects a remote
+host "r" (this computer through a stand-in for ssh, or --ssh's), makes
+a session there and works in it, its files read there, then runs the
+GUI again (--remote-again): the Files tabs left in that session wait in
+the layout file until r is connected again and lists it, then are back
+as they were, read there. The plan mode makes a session in plan
 mode from the new session dialog, its agent refused a change, then
 asking to approve its plan: kept planning with a note, revised by hand
 with Edit plan ([ui] editor a test script, here only), then approved;
@@ -87,17 +96,33 @@ what it printed meanwhile once it's back, and quitting hangs it up too.
 
 Every checklist starts as a first run, its state directory fresh: the
 window at its first size, and Help in front, then View → Layout → Standard. The
-firstrun mode's configuration names no model and no remote host, so
-Settings and Hosts are in front with Help, and its display is too
-small for the first size (--display), so the window opens maximized.
+firstrun mode's configuration has no endpoint, no model and no remote
+host, so Settings is in front with Help, the empty transcript
+offers to set up a model, and its button opens the Add endpoint dialog;
+its display is too small for the first size (--display), so the window
+opens maximized.
 
-On Linux without a display it runs under xvfb-run. --serve only runs the
-provider and writes the configuration, for a GUI started elsewhere (a
-Windows console session): it prints the directories and waits.
+The builtin mode's one endpoint is of kind builtin, the window's own
+model, which PROSPERO_TEST_BUILTIN=fake answers for: a turn streams, a
+second session's waits in line behind it, and one cancelled while it
+streams ends so. Then a thin host r, added as Settings would, runs a
+session's turn on it, relayed by this computer.
+
+On Linux without a display it makes a desktop of its own
+(tests/headless.py: Xvfb at --screen, openbox or --wm, and a session
+bus), as many at once as tests/slots.py has slots. Otherwise it first
+waits for any other checklist on this desktop
+(~/.cache/prospero-gui.lock), since two at once share the clipboard and
+the pointer. MODES gives each mode's
+timeout, and --modes-json prints it for tests/vm.py.
 """
 
 import argparse
+import atexit
+import base64
+import fnmatch
 import difflib
+import hashlib
 import json
 import os
 import random
@@ -105,27 +130,33 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
+import zlib
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fake_provider  # noqa: E402
+import headless  # noqa: E402
+import slots  # noqa: E402
 import pids as P  # noqa: E402
 
 
-def e2econfig(url, model):
+def e2econfig(url, model, builtin=False):
+    where = "kind = builtin\n" if builtin else f"url = {url}\n"
     return (
         "# The end-to-end checklist's configuration\n"
         "endpoint = local\n"
         f"model = {model}\n"
         "\n"
-        "# The router\n"
+        "# The model's host\n"
         "[endpoint local]\n"
-        f"url = {url}\n"
+        f"{where}"
         "idle_timeout = 120\n"
         "\n"
         "# Asks wait a little, and the temporary directory asks too\n"
@@ -175,12 +206,43 @@ printf -- '- Revised by hand.\\n' >> "$1"
 """
 
 
+# The remote mode's fake gvim, found on [tools] path_prepend: Open in
+# editor and Edit plan run it here with the file's scp:// address there,
+# which, far being this machine, names a file here; it revises the file
+# as the plan mode's editor does
+FAR_GVIM = """#!/bin/sh
+for f in "$@"; do :; done
+case $f in scp://*//*) f=/${f#scp://*//};; esac
+sleep 1
+printf -- '- Revised by hand.\\n' >> "$f"
+"""
+
+
 # The drive mode's editor: Open in editor in Settings adds a model to
 # the configuration file by hand, which the diff of the file allows for
 CONFIG_EDITED = "\n# Added in the editor\n[model edited-by-hand]\ntemperature = 0.3\n"
 CONFIG_EDITOR = """#!/bin/sh
 sleep 1
 printf '\\n# Added in the editor\\n[model edited-by-hand]\\ntemperature = 0.3\\n' >> "$1"
+"""
+
+
+# The terminal mode's fake terminal editor, mg by name (a terminal editor
+# Prospero knows, which no system ships): it prints its arguments, then
+# takes a line, 'w TEXT' to write TEXT as its file (its last argument)
+# and exit 0, or 'q N' to exit N
+MG_EDITOR = """#!/bin/sh
+printf 'fake mg'
+for a in "$@"; do printf ' [%s]' "$a"; done
+printf '\\n'
+for f in "$@"; do :; done
+while IFS= read -r line; do
+    case $line in
+    "w "*) printf '%s\\n' "${line#w }" >"$f"; exit 0;;
+    "q "*) exit "${line#q }";;
+    esac
+done
+exit 1
 """
 
 
@@ -202,11 +264,12 @@ def composeconfig(editor, nonce):
     )
 
 
-def config(url, model, ask=3, extra=""):
+def config(url, model, ask=3, extra="", top=""):
     return (
         "# The GUI checklist's configuration\n"
         f"endpoint = fake\n"
         f"model = {model}\n"
+        f"{top}"
         "colour = blue  # unknown: the settings window lists the warning\n"
         "\n"
         "# The fake provider: a first byte may take longer than the GUI's\n"
@@ -227,16 +290,22 @@ def config(url, model, ask=3, extra=""):
 
 
 def firstconfig(url):
-    """The firstrun mode's: an endpoint, but no model and no remote, and
-    the endpoint lists none, nothing listening there (one that listed a
-    model would be enough to start with, closing Settings and Hosts)."""
-    return (
-        "# A first run's configuration: nothing says which model, and the\n"
-        "# endpoint lists none\n"
-        "[endpoint fake]\n"
-        "url = http://127.0.0.1:9/\n"
-        "connect_timeout = 2\n"
-    )
+    """The firstrun mode's: nothing configured, no endpoint, no model and
+    no remote, as Prospero's own first run has it."""
+    return "# A first run's configuration: nothing set up\n"
+
+
+def builtinenv(url):
+    """The builtin mode's environment: the window answers for its model
+    without it (PROSPERO_TEST_BUILTIN=fake), and its file is 3 MiB of
+    zeros from the fake provider, sent at 1 MiB a second, by way of a
+    redirect, as Hugging Face's go to its CDN."""
+    n = 3 << 20
+    to = urllib.parse.quote(f"/fake/bytes?n={n}&rate={1 << 20}", safe="")
+    return {"PROSPERO_TEST_BUILTIN": "fake",
+            "PROSPERO_TEST_BUILTIN_URL": f"{url}/fake/moved?to={to}",
+            "PROSPERO_TEST_BUILTIN_SIZE": str(n),
+            "PROSPERO_TEST_BUILTIN_SHA256": hashlib.sha256(bytes(n)).hexdigest()}
 
 
 def m4config(url, nonce):
@@ -329,6 +398,107 @@ def bigfiles(host, prefix, n, lines):
                    "".join(f"file {i} line {j}: {fill}\n" for j in range(lines)))
 
 
+def memsummary(text):
+    """PROSPERO_MEMLOG's lines summed up: the system's figures and the
+    regions' at the first, the peak and the last, and the sites that
+    grew most from first to last."""
+    recs = [json.loads(l) for l in text.splitlines() if l.startswith("{")]
+    if not recs:
+        print("memsoak: the memory log is empty")
+        return
+    mib = lambda v: "?" if v is None or v < 0 else f"{v / (1 << 20):.0f}"
+    first, last = recs[0], recs[-1]
+    key = "commit" if first.get("commit", -1) >= 0 else "resident"
+    peak = max(recs, key=lambda r: r.get(key, -1))
+    for name, r in (("first", first), ("peak", peak), ("last", last)):
+        gauges = " ".join(f"{k} {r[k]}" for k in r if k not in
+                          ("time", "commit", "resident", "regions", "reserved",
+                           "committed", "sites"))
+        print(f"memsoak: {name}: commit {mib(r.get('commit'))} MiB, resident "
+              f"{mib(r.get('resident'))} MiB, regions {r.get('regions')} with "
+              f"{mib(r.get('committed'))} MiB committed; {gauges}")
+    site = lambda r: {f"{s[0]}:{s[1]}": s for s in r.get("sites", [])}
+    a, b = site(first), site(last)
+    grew = sorted(b, key=lambda k: b[k][4] - (a[k][4] if k in a else 0), reverse=True)
+    for k in grew[:10]:
+        was = a[k][4] if k in a else 0
+        print(f"memsoak:   {k:24} x{b[k][2]:<4} {mib(was):>5} -> {mib(b[k][4]):>5} MiB")
+
+
+def pngfixture(w, h):
+    """A PNG, w by h, of a gradient: small enough for a Windows command
+    line (Remote.write), and shown as an image in Files."""
+    raw = b"".join(b"\x00" + bytes(v for x in range(w) for v in
+                                   (x*255//(w - 1), y*255//(h - 1), 128))
+                   for y in range(h))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data)))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+# A PNG that ends in its header, which Files says it cannot show
+BADPNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00"
+
+
+def filesfixtures(host):
+    """The Files pane's files, in work/files: numbered lines, with a blank
+    one each 50 (lines 6, 56, ..., 256 among them, at a chunk's end); a
+    400-column line among short ones (long.txt, and wide.txt the same);
+    two files of one name; Markdown, guide.md and manual.md with "##
+    Middle" at line 203; a BOM and CRLF; a binary file; and more lines
+    than are kept; an image (CHK_FILEIMAGE's 40 by 30) and a PNG cut
+    short; and two the window's file workers stall (FSSTALL), a slow one
+    and a dead one."""
+    d = lambda *p: host.path("work", "files", *p)
+    for sub in ("a", "b"):
+        host.mkdir(d(sub))
+    host.write(d("pixels.png"), pngfixture(40, 30))
+    host.write(d("stallslow.txt"), "slow\n")
+    host.write(d("stalldead.txt"), "dead\n")
+    host.write(d("corrupt.png"), BADPNG)
+    host.write(d("a", "x.c"), "int a(void) { return 1; }\n")
+    host.write(d("b", "x.c"), "int b(void) { return 2; }\n")
+    host.write(d("notes.md"), "# Notes\n\nSee [the lines](lines.txt).\n\n" +
+               "".join(f"Paragraph {n}.\n\n" for n in range(1, 151)))
+    host.write(d("blob.bin"), "\x7fELF\x00\x01\x02binary\n")
+    middle = ("# Guide\n\n" + "".join(f"Paragraph {n}.\n\n" for n in range(1, 101)) +
+              "## Middle\n\n" + "".join(f"More {n}.\n\n" for n in range(1, 101)))
+    host.write(d("guide.md"), middle)
+    host.write(d("manual.md"), middle)
+    host.write(d("wide.txt"), "".join(
+        ("long" + " abcdefghi"*40 if n == 100 else f"short {n}") + "\n" for n in range(1, 301)))
+    if isinstance(host, Remote):
+        host.h.sh(
+            f"awk 'BEGIN {{ for (n = 1; n <= 3000; n++) print n%50==6 ? \"\" : \"line \" n }}'"
+            f" > {d('lines.txt')}\n"
+            f"awk 'BEGIN {{ for (n = 1; n <= 300; n++) {{ s = \"short \" n; if (n == 100) "
+            f"{{ s = \"long\"; for (i = 0; i < 40; i++) s = s \" abcdefghi\" }} print s }} }}'"
+            f" > {d('long.txt')}\n"
+            f"awk 'BEGIN {{ for (n = 1; n <= 100100; n++) print \"huge \" n }}'"
+            f" > {d('huge.txt')}\n"
+            f"printf '\\357\\273\\277first\\r\\nsecond\\r\\nthird\\r\\n' > {d('crlf.txt')}\n")
+        return
+    host.write(d("lines.txt"), "".join("\n" if n%50 == 6 else f"line {n}\n"
+                                       for n in range(1, 3001)))
+    host.write(d("long.txt"), "".join(
+        ("long" + " abcdefghi"*40 if n == 100 else f"short {n}") + "\n" for n in range(1, 301)))
+    host.write(d("huge.txt"), "".join(f"huge {n}\n" for n in range(1, 100101)))
+    with open(d("crlf.txt"), "wb") as f:
+        f.write(b"\xef\xbb\xbffirst\r\nsecond\r\nthird\r\n")
+    if os.name != "nt":
+        # Links inside the folder that inline code names, never followed
+        # by its unasked check: out of it to /dev and to a FIFO, and one
+        # staying inside
+        fifo = host.path("outside.fifo")
+        os.mkfifo(fifo)
+        os.symlink("/dev", d("out"))
+        os.symlink(fifo, d("pipe"))
+        os.symlink("a/x.c", d("in.c"))
+
+
 def alive(pid):
     return P.alive(pid)
 
@@ -381,7 +551,7 @@ def docktype(pid):
 
 
 def guipid(prospero, state):
-    """The GUI process: the harness, not xvfb-run, not the engine."""
+    """The GUI process: the harness, not the engine."""
     try:
         out = subprocess.run(["ps", "-eo", "pid=,args="], capture_output=True,
                              text=True).stdout
@@ -491,6 +661,26 @@ class Meter:
         return ", ".join(out)
 
 
+# Skill directories under ~ that the engine reads as the user's own
+# (skills.cpp), which would otherwise join every session of the run.
+HOMESKILLS = {".claude", ".agents", ".cursor", ".codex"}
+
+
+def standinhome(home):
+    """HOME as the real one, a link to each of its entries, but without
+    the user's own skills: else they join the run's sessions, longer
+    prompts and longer lists in Info, and the checklist fails on a
+    desktop whose user has skills (drive did on the Mac). The cache stays
+    the real one's (uv; the desktop lock is already taken)."""
+    real = os.path.expanduser("~")
+    os.makedirs(home)
+    for name in os.listdir(real):
+        if name not in HOMESKILLS:
+            os.symlink(os.path.join(real, name), os.path.join(home, name))
+    os.environ.setdefault("XDG_CACHE_HOME", os.path.join(real, ".cache"))
+    os.environ["HOME"] = home
+
+
 class Local:
     """The GUI here, its directories in a temporary one."""
 
@@ -507,6 +697,8 @@ class Local:
         tmp = os.path.join(self.root, "tmp")
         os.makedirs(tmp)
         os.environ.update({"TMP": tmp, "TEMP": tmp} if os.name == "nt" else {"TMPDIR": tmp})
+        if os.name != "nt" and not args.ssh:
+            standinhome(self.path("home"))
 
     def path(self, *parts):
         return os.path.join(self.root, *parts)
@@ -515,8 +707,10 @@ class Local:
         os.makedirs(path, exist_ok=True)
 
     def write(self, path, text):
-        with open(path, "w") as f:
-            f.write(text)
+        # The bytes given, as Remote writes them, without Windows' text
+        # mode, which would make each newline CRLF
+        with open(path, "wb") as f:
+            f.write(text.encode() if isinstance(text, str) else text)
 
     def read(self, path):
         try:
@@ -532,14 +726,12 @@ class Local:
         """Run the GUI, echoing its log (each line after tag, if any), in
         cwd (default the working directory). Returns (status, lines)."""
         cmd = [self.prospero] + ([sub] if sub else []) + guiargs
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") \
-                and not os.environ.get("WAYLAND_DISPLAY"):
-            cmd = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24"] + cmd
         print(" ".join(cmd), flush=True)
         p = subprocess.Popen(cmd, cwd=cwd or self.path("work"), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, start_new_session=True,
                              env=dict(os.environ, **(env or {})))
+        self.pid = p.pid  # the GUI running, for a watcher (Windows has no ps)
         lines = []
         meter = None
         deadline = time.monotonic() + timeout
@@ -615,6 +807,12 @@ class Local:
         if keep:
             print(f"kept {self.root}")
         else:
+            # The stand-in home's links first, by themselves: they lead
+            # into the user's real home
+            home = self.path("home")
+            for name in os.listdir(home) if os.path.isdir(home) else []:
+                if os.path.islink(os.path.join(home, name)):
+                    os.unlink(os.path.join(home, name))
             shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -653,6 +851,8 @@ class Remote:
         q = lambda a: '"' + win(a) + '"' if "/" in a or " " in a else a
         name = "run" + tag.strip(" :[]")
         task = self.task + tag.strip(" :[]")
+        import scenarios
+        env = scenarios.pathenv(self.h.binpath, env)  # a newer w64devkit's sh
         sets = "".join(f"set {k}={win(v)}\r\n" for k, v in (env or {}).items())
         bat = ("@echo off\r\ncd /d \"%~dp0\"\r\n" + sets +
                q(self.h.exe) + (f" {sub} " if sub else " ") + " ".join(q(a) for a in guiargs) +
@@ -694,8 +894,8 @@ class Remote:
                 break
         return status, [l for l in lines if not l.startswith("done ")]
 
-    def popen(self, args, stdin=False):
-        return self.h.popen(args, self.path("work"), stdin=stdin)
+    def popen(self, args, stdin=False, env=None):
+        return self.h.popen(args, self.path("work"), stdin=stdin, env=env)
 
     def listdir(self, path):
         out = self.h.sh(f"ls {path} 2>/dev/null || true", check=False)
@@ -747,9 +947,10 @@ class Remote:
 def makesessions(host, ini, state, work):
     """Two sessions for the GUI to find: "Say hello." run and closed, and
     "Hold me" held open by a headless engine, which is returned, its
-    turn running a command until the holder quits. Its record of 5 MiB
-    is too big for any mailbox, the holder's own too, so the command's
-    start may show only in its log."""
+    turn waiting on an ask with no deadline until the holder quits, so
+    that its log, which the GUI follows, stays as it is meanwhile. Its
+    record of 5 MiB is too big for any mailbox, the holder's own too, so
+    the ask may show only in its log."""
     p = host.popen(["run", "-C", work, "-c", ini, "--state", state, "Say hello."])
     p.communicate(timeout=60)
     if isinstance(host, Local):
@@ -766,20 +967,24 @@ def makesessions(host, ini, state, work):
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
         shots = r.stdout.count('"image":"out/')
         print(f"the desktop session: exit {r.returncode}, {shots} screenshots", flush=True)
-    holder = host.popen(["--headless", "--state", state, "-c", ini], stdin=True)
-    cmd = {"cmd": "new", "id": 1, "cwd": work, "prompt": "Hold me: say hello."}
+    hold = host.path("hold.ini")
+    host.write(hold, (host.read(ini) or "") +
+               "\n# The holder's ask waits for good\n[guard]\nask_timeout = 0\n")
+    holder = host.popen(["--headless", "--state", state, "-c", hold], stdin=True)
+    cmd = {"cmd": "new", "id": 1, "cwd": work, "prompt": "Hold me: say hello.",
+           "attended": 1}
     holder.stdin.write(json.dumps(cmd) + "\n")
     holder.stdin.flush()
     sid = None
     for line in holder.stdout:
         if sid is None and '"ev":"reply"' in line:
             sid = json.loads(line).get("sid")
-        if '"ev":"tool.start"' in line:
+        if '"ev":"ask"' in line:
             break
         if '"ev":"overflow"' in line and sid:
             log = host.path("state", "sessions", sid, "events.jsonl")
             deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and '"ev":"tool.start"' not in (host.read(log) or ""):
+            while time.monotonic() < deadline and '"ev":"ask"' not in (host.read(log) or ""):
                 time.sleep(0.5)
             break
     # Its output must keep flowing, or it would block writing it
@@ -801,9 +1006,6 @@ def signals(args):
         root = tempfile.mkdtemp(prefix="prospero-sig-")
         state = os.path.join(root, "state")
         cmd = [prospero, "gui", "--fake", "--statedir", state]
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") \
-                and not os.environ.get("WAYLAND_DISPLAY"):
-            cmd = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24"] + cmd
         env = dict(os.environ, SDL_WINDOW_ACTIVATE_WHEN_SHOWN="0")
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, env=env, start_new_session=True)
@@ -878,6 +1080,29 @@ def handoffproblems(status, lines, who):
     return []
 
 
+
+A11Y_ALLOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "a11y_allow.txt")
+
+
+def a11ylint(lines):
+    """With --a11y-lint: the controls the GUI logged as having no name
+    ("a11y-lint: unnamed ROLE in WINDOW: LABEL") that no pattern in
+    tests/a11y_allow.txt matches, as problems."""
+    allow = []
+    with open(A11Y_ALLOW, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#"):
+                allow.append(line)
+    seen = []
+    for l in lines:
+        i = l.find("a11y-lint: unnamed ")
+        if i >= 0:
+            what = l[i + len("a11y-lint: unnamed "):].rstrip()
+            if what not in seen and not any(fnmatch.fnmatchcase(what, p) for p in allow):
+                seen.append(what)
+    return ["no accessible name: " + w for w in seen]
+
 def launch(args, host, guiargs, guicwd):
     """--mode launch: the first window, started as "prospero gui --launch
     DIR", has a session in DIR after hello; a second launch, "prospero
@@ -891,7 +1116,7 @@ def launch(args, host, guiargs, guicwd):
     problems = []
     first = {}
     t = threading.Thread(target=lambda: first.update(r=host.run(
-        guiargs, args.timeout, guicwd, tag="[1] ")))
+        guiargs, args.timeout, guicwd, tag="[1] ")), daemon=True)
     t.start()
     more = []
     plain = ["-c", host.path("prospero.ini"), "--statedir", host.path("state")]
@@ -1015,6 +1240,10 @@ def detaching(host, plain):
             except (OSError, P.Refused):
                 pass
     p, more = barelaunch(host)
+    problems, lines = problems + p, lines + more
+    if sys.platform == "darwin" and isinstance(host, Local):
+        return problems, lines  # macOS would put up a crash dialog
+    p, more = crashlaunch(host)
     return problems + p, lines + more
 
 
@@ -1033,6 +1262,10 @@ def barelaunch(host):
         host.mkdir(d)
     shutil.copy2(host.prospero, exe)
     shutil.copy(host.path("prospero.ini"), os.path.join(xdg, "config", "prospero"))
+    # A text size other than the default's, as at another display scale:
+    # the window opens at it, before any frame (#74)
+    with open(os.path.join(xdg, "config", "prospero", "prospero.ini"), "a") as f:
+        f.write("\n[ui]\nfont_size = 19\n")
     env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(xdg, "config"),
                XDG_STATE_HOME=os.path.join(xdg, "state"))
     master, slave = os.openpty()
@@ -1091,6 +1324,59 @@ def barelaunch(host):
     return problems, lines
 
 
+def crashlaunch(host):
+    """barelaunch's launch again, with its window crashing before it
+    opens (PROSPERO_TEST_CRASH=detached): the launch says what the crash
+    was, from the window's own line in gui.log, rather than pointing at
+    a log with nothing in it (#74). A sanitizer keeps out of SIGSEGV, so
+    that the line is the program's."""
+    problems, lines = [], []
+    exe = host.path("work", "bare", "prospero")
+    xdg = host.path("xdg")
+    env = dict(os.environ, XDG_CONFIG_HOME=os.path.join(xdg, "config"),
+               XDG_STATE_HOME=os.path.join(xdg, "state"),
+               PROSPERO_TEST_CRASH="detached",
+               ASAN_OPTIONS="handle_segv=0:handle_abort=0")
+    master, slave = os.openpty()
+    p = subprocess.Popen([exe], cwd=host.path("work", "four"), env=env,
+                         stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                         start_new_session=True)
+    os.close(slave)
+    # Read while it runs: macOS drops what a pty holds once its last
+    # writer is gone, where Linux keeps it to be read
+    out, deadline = b"", time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], 0.2)[0]:
+            try:
+                got = os.read(master, 1 << 16)
+            except OSError:
+                got = b""
+            if got:
+                out += got
+                continue
+        if p.poll() is not None:
+            break
+        time.sleep(0.05)  # at EOF, select says readable at once
+    if p.poll() is None:
+        P.signal_group(p, P.KILL)
+        p.wait()
+        problems.append("the crashing launch did not return")
+    os.close(master)
+    for line in out.decode(errors="replace").splitlines():
+        lines.append(f"[c] {line.rstrip()}\n")
+        print(lines[-1], end="", flush=True)
+    said = [l for l in lines if "prospero: crashed with SIGSEGV" in l]
+    if p.returncode != 1:
+        problems.append(f"the crashing launch: exit status {p.returncode}, not 1")
+    if not said:
+        problems.append("the crashing launch did not say the window crashed with SIGSEGV")
+    elif "0x44" not in said[0]:
+        problems.append(f"the crashing launch did not name the address: {said[0].strip()}")
+    if any("gui.log" in l for l in lines):
+        problems.append("the crashing launch pointed at gui.log, not at the crash")
+    return problems, lines
+
+
 def hungupfile(host, trapfile, pidfile):
     """Whether a terminal's shell was hung up: its HUP trap's file, or on
     Windows, where busybox's sh runs no trap for it, its pid gone."""
@@ -1098,6 +1384,74 @@ def hungupfile(host, trapfile, pidfile):
         return bool(host.read(host.path("work", trapfile)))
     found = P.parse(host.read(host.path("work", pidfile)) or "")
     return bool(found) and not alive(found[0])
+
+
+AXAPP_TEXT = "pressed from another process"  # the a11y checklist's
+
+
+def uiaprobewatch(args, host, done, problems):
+    """--mode a11y on Windows: once the checklist is ready
+    (uiaprobe-ready), tests/uiaprobe.ps1 checks the window from another
+    process through UI Automation, as Voice Access would, and invokes
+    Send; then uiaprobe-done, which the checklist waits for. Its
+    failures are problems."""
+    ready = host.path("work", "uiaprobe-ready")
+    if not waitfor(lambda: done.is_set() or os.path.exists(ready), args.timeout, 0.2) \
+            or done.is_set():
+        return
+    pid = getattr(host, "pid", None) or guipid(host.prospero, host.path("state"))
+    status, msg = "fail", "the GUI's pid was not found"
+    if pid:
+        probe = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uiaprobe.ps1")
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                "-File", probe, str(pid)], capture_output=True,
+                               text=True, timeout=90)
+            out = r.stdout.splitlines()
+            for line in out:
+                print("uiaprobe: " + line, flush=True)
+            for line in r.stderr.splitlines():
+                print("uiaprobe: stderr: " + line, flush=True)
+            last = [x for x in out if x.startswith("status: ")]
+            msg = last[-1][len("status: "):] if last else f"exit {r.returncode}, no status"
+            status = "pass" if r.returncode == 0 and last and msg.startswith("pass") else "fail"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            msg = f"could not run: {e}"
+    print(f"uiaprobe: {status}: {msg}", flush=True)
+    if status == "fail":
+        problems.append(f"uiaprobe: {msg}")
+    host.write(host.path("work", "uiaprobe-done"), status + "\n")
+
+
+def axappwatch(args, host, done, problems):
+    """--mode a11y on macOS: once the checklist is ready (axapp-ready),
+    tests/axapp.py checks the window from another process, as Voice
+    Control would, and presses Send; then axapp-done, which the checklist
+    waits for. Skipped, with the reason said, without Prospero.app or its
+    Accessibility grant; its failures are problems."""
+    ready = host.path("work", "axapp-ready")
+    if not waitfor(lambda: done.is_set() or os.path.exists(ready), args.timeout, 0.2) \
+            or done.is_set():
+        return
+    import axapp
+    pid = guipid(host.prospero, host.path("state"))
+    if not pid:
+        status, msg, p = "fail", "the GUI's pid was not found", None
+    else:
+        status, msg, p = axapp.run(os.path.realpath(args.axapp), pid, AXAPP_TEXT,
+                                   say=lambda m: print("axapp: " + m, flush=True))
+    for ok, what, detail in (p or {}).get("checks", []):
+        print(("axapp: ok    " if ok else "axapp: FAIL  ") + what +
+              ("" if ok else f": {detail!r}"), flush=True)
+    if p and p.get("tree"):
+        print(f"axapp: the tree, {len(p['tree'])} elements; the app's focused element: "
+              f"{p.get('app_focused')}", flush=True)
+        for d, r, sr, n in p["tree"]:
+            print(f"axapp:   {'  ' * d}{r}{'/' + sr if sr else ''} {n!r}", flush=True)
+    print(f"axapp: {status}: {msg}", flush=True)
+    if status == "fail":
+        problems.append(f"axapp: {msg}")
+    host.write(host.path("work", "axapp-done"), status + "\n")
 
 
 def background(args, host, guiargs, guicwd):
@@ -1119,7 +1473,7 @@ def background(args, host, guiargs, guicwd):
     # short enough to end it all soon after
     t = threading.Thread(target=lambda: first.update(r=host.run(
         ["--background", "--host-idle", "20"] + guiargs, args.timeout, guicwd,
-        tag="[1] ")))
+        tag="[1] ")), daemon=True)
     t.start()
     more = []
     if not waitfor(lambda: host.read(host.path("work", "bg-ready")), 120, 1):
@@ -1298,9 +1652,6 @@ def crashed(args):
 
     def start():
         cmd = [prospero, "gui", "--fake", "--statedir", state]
-        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") \
-                and not os.environ.get("WAYLAND_DISPLAY"):
-            cmd = ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24"] + cmd
         env = dict(os.environ, SDL_WINDOW_ACTIVATE_WHEN_SHOWN="0")
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, env=env, start_new_session=True)
@@ -1369,7 +1720,11 @@ def fakescp(home):
             f"exec cp \"$src\" '{home}'/\"${{dst#*:}}\"\n")
 
 # The same for Windows, built there with w64devkit: the remote command
-# is a command line of its own, run as is with standard I/O inherited.
+# is a command line of its own, run as is with standard I/O inherited,
+# from fakessh.exe's own directory, its "home", where nothing else is:
+# CreateProcess looks for a program in its parent's directory and the
+# current one first, which as the run's root holds a prospero.exe. One
+# not found exits 127, as sh's does, and the remote is missing.
 FAKESSH_C = r"""
 #include <windows.h>
 #include <shellapi.h>
@@ -1389,6 +1744,15 @@ int main(void)
     if (i+1 >= argc) {
         return 255;
     }
+    wchar_t home[MAX_PATH];
+    DWORD   len = GetModuleFileNameW(0, home, MAX_PATH);
+    while (len && home[len-1] != L'\\') {
+        len--;
+    }
+    home[len] = 0;
+    if (!len || !SetCurrentDirectoryW(home)) {
+        return 255;
+    }
     STARTUPINFOW        si = {sizeof(si)};
     PROCESS_INFORMATION pi;
     si.dwFlags    = STARTF_USESTDHANDLES;
@@ -1396,7 +1760,8 @@ int main(void)
     si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     si.hStdError  = GetStdHandle(STD_ERROR_HANDLE);
     if (!CreateProcessW(0, argv[i+1], 0, 0, TRUE, 0, 0, 0, &si, &pi)) {
-        return 255;
+        DWORD err = GetLastError();
+        return err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND ? 127 : 255;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 255;
@@ -1459,6 +1824,13 @@ fake_provider.SCENARIOS["hosttask"] = sc_hosttask
 fake_provider.SCENARIOS["hosttask_b"] = sc_hosttask_b
 
 
+# The remote mode's stalled paths there, when far is this machine (or
+# the Windows host's own): a slow one, and one that never answers; and
+# the drive mode's, files/stall*.txt, in the window's own file workers
+FSSTALL = {"PROSPERO_TEST_FSSTALL": "stallslow=2500;stalldead=600000",
+           "PROSPERO_TEST_FSSTUCK_MS": "5000"}
+
+
 class Far:
     """The remote host of --mode remote: over real ssh (--ssh), with the
     harness built there, or this machine itself through a fake ssh, its
@@ -1470,7 +1842,10 @@ class Far:
         self.host = host
         self.local = not args.ssh
         self.windows = isinstance(host, Remote)
+        # Far runs on Windows: driven over --host, or this machine itself
+        self.winfar = self.windows or os.name == "nt"
         self.server = None
+        self.gvim = None  # the fake gvim's folder, here only
         if self.local:
             self.root = host.path("far")
             self.prospero = host.h.exe if self.windows else host.prospero
@@ -1492,11 +1867,22 @@ class Far:
             host.mkdir(self.state)
             host.write(self.config, cfg)
             host.write(self.work + "/hello.txt", "hello world\n")
+            host.write(self.work + "/pixels.png", pngfixture(40, 30))
+            host.write(self.work + "/stallslow.txt", "slow\n")
+            host.write(self.work + "/stalldead.txt", "dead\n")
             host.mkdir(self.work + "/nested")  # for the directory's completion
-            if self.windows:
-                self.ssh = host.path("fakessh.exe")
+            if self.winfar:
+                # No scp stand-in: the steps that need one are skipped
+                fakehome = host.path("fakehome")
+                self.ssh = fakehome + "/fakessh.exe"
+                self.scp = None
+                host.mkdir(fakehome)
                 host.write(host.path("fakessh.c"), FAKESSH_C)
-                host.h.sh(f"cd {host.root} && gcc -O2 -o fakessh.exe fakessh.c -lshell32")
+                if self.windows:
+                    host.h.sh(f"cd {host.root} && gcc -O2 -o {self.ssh} fakessh.c -lshell32")
+                else:
+                    subprocess.run(["gcc", "-O2", "-o", self.ssh, host.path("fakessh.c"),
+                                    "-lshell32"], check=True)
             else:
                 # Its home directory, not this user's: deploying there
                 # writes .prospero
@@ -1511,20 +1897,58 @@ class Far:
                 self.wsl = os.path.join(host.root, "fakewsl")
                 host.write(self.wsl, fakewsl(home))
                 os.chmod(self.wsl, 0o755)
+            # The remote mode's Open in editor on a file there runs the
+            # editor far's login shell names: the fake mg, as $VISUAL. On
+            # POSIX its own home's .profile sets it for plain sh, which
+            # no profile of the user's touches; on Windows, with no login
+            # shell, its environment does, mg.cmd calling w64devkit's sh by
+            # its full path: far's server, started over ssh through
+            # cmd.exe, may have no w64devkit on PATH (biron's does not)
+            env = None
+            if args.mode == "remote":
+                mg = self.root + "/mg"
+                host.write(mg, MG_EDITOR)
+                if self.windows or os.name == "nt":
+                    if self.windows:
+                        # w64devkit's own sh.exe: a newer w64devkit's
+                        # busybox.exe, the one copied to the root, has
+                        # no shell applet
+                        bin_ = host.h.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip()
+                        sh = '"' + bin_.replace("/", "\\") + '\\sh.exe"'
+                    else:
+                        sh = '"' + shutil.which("sh").replace("\\", "/") + '"'
+                    host.write(self.root + "/mg.cmd",
+                               f'@{sh} "%~dp0mg" %*\r\n@exit /b %errorlevel%\r\n')
+                    visual = (self.root + "/mg.cmd").replace("/", "\\")
+                    env = dict(FSSTALL, VISUAL=visual) if self.windows else \
+                          dict(os.environ, VISUAL=visual)
+                else:
+                    os.chmod(mg, 0o755)
+                    host.write(os.path.join(home, ".profile"),
+                               f"VISUAL={shword(mg)}; export VISUAL\n")
+                    host.mkdir(self.root + "/bin")
+                    host.write(self.root + "/bin/gvim", FAR_GVIM)
+                    os.chmod(self.root + "/bin/gvim", 0o755)
+                    self.gvim = self.root + "/bin"
+                    env = dict(os.environ, HOME=home, SHELL="/bin/sh")
             # The host first, here: started through the fake ssh, it would
             # descend from the GUI's reaper (Linux: a subreaper), or stay
             # in its job (Windows), and go with the stream dropped
             serve = ["serve", "--state", self.state, "-c", self.config, "--idle", "600"]
             if self.windows:
-                self.server = host.popen(serve)
+                self.server = host.popen(serve, env=env)
             else:
                 self.server = subprocess.Popen(
                     [self.prospero] + serve, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    start_new_session=True)
+                    start_new_session=True, env=env)
         else:
+            png = base64.b64encode(pngfixture(40, 30)).decode()
             self.sh(f"mkdir -p {self.work}/nested {self.state} && "
-                    f"echo 'hello world' > {self.work}/hello.txt")
+                    f"echo 'hello world' > {self.work}/hello.txt && "
+                    f"echo slow > {self.work}/stallslow.txt && "
+                    f"echo dead > {self.work}/stalldead.txt && "
+                    f"echo {png} | base64 -d > {self.work}/pixels.png")
             b = cfg.replace("'", "")
             self.sh(f"cat > {self.config} <<'EOF'\n{b}EOF\n")
 
@@ -1541,7 +1965,9 @@ class Far:
 
     def section(self):
         dest = "here" if self.local else self.args.ssh
-        return (f"\n# The checklist's remote host\n[remote r]\nssh = {dest}\n"
+        gvim = (f"\n# The fake gvim, which reaches r's files by scp://\n"
+                f"[tools]\npath_prepend = {self.gvim}\n" if self.gvim else "")
+        return gvim + (f"\n# The checklist's remote host\n[remote r]\nssh = {dest}\n"
                 f"path = {self.prospero}\nstate = {self.state}\nconfig = {self.config}\n"
                 f"\n# One that fails: ssh would take its destination for an option\n"
                 f"[remote bad]\nssh = -oProxyCommand=false\n"
@@ -1552,7 +1978,7 @@ class Far:
                 + (f"\n# The same host, through the stand-in for wsl.exe\n"
                    f"[remote rw]\nwsl = Far\npath = {self.prospero}\n"
                    f"state = {self.state}\nconfig = {self.config}\n"
-                   if self.local and not self.windows else ""))
+                   if self.local and not self.winfar else ""))
 
     def hostsection(self):
         """--mode hosttask's: the remote far, this machine through the
@@ -1563,14 +1989,26 @@ class Far:
     def env(self):
         if not self.local:
             return {}
-        elif self.args.mode in ("hosttask", "thin", "terminal"):
-            return {"PROSPERO_TEST_SSH": self.ssh, "PROSPERO_TEST_SCP": self.scp}
-        elif self.windows:
-            return {"PROSPERO_TEST_SSH": self.ssh}
+        elif self.args.mode in ("hosttask", "thin", "terminal", "builtin"):
+            env = {"PROSPERO_TEST_SSH": self.ssh}
+            if self.scp:
+                env["PROSPERO_TEST_SCP"] = self.scp
+            if self.args.mode == "builtin":
+                # [remote r], which the checklist adds as Settings would
+                # (OP_CFGSET): a remote in the file from the start would
+                # hide the first-run card
+                env.update(PROSPERO_TEST_R_SSH="here", PROSPERO_TEST_R_PATH=self.prospero,
+                           PROSPERO_TEST_R_STATE=self.state,
+                           PROSPERO_TEST_R_CONFIG=self.config)
+            return env
+        elif self.winfar:
+            return dict(FSSTALL, PROSPERO_TEST_SSH=self.ssh, PROSPERO_TEST_FARMG="1")
         # Engines started through the fake ssh leave out a cap, as an
-        # older one would; this one's host, started here, does not
+        # older one would; this one's host, started here, does not. Its
+        # login shell has the fake mg as $VISUAL
         return {"PROSPERO_TEST_SSH": self.ssh, "PROSPERO_TEST_WSL": self.wsl,
-                "PROSPERO_TEST_SCP": self.scp, "PROSPERO_TEST_DROPCAP": "bypass"}
+                "PROSPERO_TEST_SCP": self.scp, "PROSPERO_TEST_DROPCAP": "bypass",
+                "PROSPERO_TEST_FARMG": "1", "PROSPERO_TEST_FARGVIM": "1"}
 
     def hosts(self):
         """The hosts running for its state directory, as JSONL lines."""
@@ -1715,22 +2153,54 @@ class CtrWatch:
         return problems
 
 
+# Each mode: its timeout (seconds), whether tests/vm.py runs it by default,
+# and whether it takes the whole machine, as it measures (idle,
+# streamtest, bench) or adopts the daemon's new containers (CtrWatch).
+MODES = {
+    "drive":      dict(timeout=1200, default=True,  whole=False),
+    "idle":       dict(timeout=600,  default=False, whole=True),
+    "streamtest": dict(timeout=600,  default=False, whole=True),
+    "e2e":        dict(timeout=600,  default=False, whole=False),
+    "signals":    dict(timeout=600,  default=True,  whole=False),
+    "settings":   dict(timeout=600,  default=True,  whole=False),
+    "enginestop": dict(timeout=600,  default=True,  whole=False),
+    "bench":      dict(timeout=600,  default=False, whole=True),
+    "memsoak":    dict(timeout=3600, default=False, whole=True),
+    "background": dict(timeout=600,  default=True,  whole=False),
+    "remote":     dict(timeout=600,  default=True,  whole=False),
+    "compose":    dict(timeout=600,  default=True,  whole=False),
+    "sessions":   dict(timeout=600,  default=True,  whole=False),
+    "plan":       dict(timeout=600,  default=True,  whole=False),
+    "launch":     dict(timeout=600,  default=True,  whole=False),
+    "firstrun":   dict(timeout=600,  default=True,  whole=False),
+    "mcp":        dict(timeout=600,  default=True,  whole=False),
+    "hosttask":   dict(timeout=600,  default=True,  whole=False),
+    "changes":    dict(timeout=600,  default=True,  whole=False),
+    "thin":       dict(timeout=600,  default=True,  whole=False),
+    "containers": dict(timeout=600,  default=False, whole=True),
+    "terminal":   dict(timeout=600,  default=True,  whole=False),
+    "a11y":       dict(timeout=600,  default=True,  whole=False),
+    "builtin":    dict(timeout=600,  default=True,  whole=False),
+}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--prospero", required=True,
+    ap.add_argument("--prospero",
                     help="the binary, or with --host the .exe on that host")
     ap.add_argument("--subprocess", action="store_true",
                     help="the engine as prospero --headless")
     ap.add_argument("--inbox-cap", type=int,
                     help="the GUI's inbox, small to force lost records (default "
-                         "65536, but the GUI's own for --mode bench, which "
+                         "256 KiB, but the GUI's own for --mode bench, which "
                          "measures how fast a history arrives)")
-    ap.add_argument("--mode", default="drive",
-                    choices=["drive", "idle", "streamtest", "e2e", "signals",
-                             "settings", "enginestop", "bench", "background", "remote",
-                             "compose", "sessions", "plan", "launch", "firstrun",
-                             "mcp", "hosttask", "changes", "thin", "containers",
-                             "terminal"])
+    ap.add_argument("--mode", default="drive", choices=list(MODES))
+    ap.add_argument("--rounds", type=int,
+                    help="--mode memsoak's rounds (default the checklist's, 40)")
+    ap.add_argument("--minute-ms", type=int, default=6000,
+                    help="--mode memsoak's engine minute (PROSPERO_TEST_MINUTE_MS), "
+                         "short so that idle sessions park within the run, after "
+                         "7 of them (default 6000; 0: a real minute)")
     ap.add_argument("--ssh", help="with --mode remote: the remote host, over real ssh "
                                   "(default: this machine, through a fake ssh)")
     ap.add_argument("--remote-prospero", help="with --ssh: the harness built there")
@@ -1740,22 +2210,68 @@ def main():
                     help="with --ssh: a Windows host whose login shell is cmd.exe, "
                          "with w64devkit for the test's scripts")
     ap.add_argument("--model", help="with --mode e2e: the model (required)")
+    ap.add_argument("--builtin", metavar="FILE",
+                    help="with --mode e2e: the window's own model, from this GGUF "
+                         "(no --model or --url; with --host, a path there)")
     ap.add_argument("--image", default="alpine:latest",
                     help="with --mode containers: the image, already pulled")
     ap.add_argument("--runtime", default="auto",
                     help="with --mode containers: docker, podman, or auto (the "
                          "first that answers, as the window picks)")
-    ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--timeout", type=float,
+                    help="seconds for the GUI (default: the mode's, in MODES)")
     ap.add_argument("--keep", action="store_true", help="keep the directories")
     ap.add_argument("--url", help="with --mode e2e: the endpoint (default http://localhost/)")
     ap.add_argument("--shots", help="save the checklist's screenshots here")
+    ap.add_argument("--a11y-lint", action="store_true",
+                    help="accessibility on, failing on visible controls with no "
+                         "name that tests/a11y_allow.txt doesn't allow")
+    ap.add_argument("--axapp", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                    "..", "build-signed", "Prospero.app"),
+                    help="with --mode a11y on macOS: the Prospero.app whose reaper, and "
+                         "Accessibility grant, run tests/axapp.py against the window")
     ap.add_argument("--host", help="run the GUI on this Windows host's console")
     ap.add_argument("--trace", action="store_true", help="log where presses land")
+    ap.add_argument("--screen", default="1920x1080",
+                    help="headless on Linux: the private display's size")
+    ap.add_argument("--wm", default="openbox",
+                    help="headless on Linux: openbox, none, or a window manager's command")
     ap.add_argument("--fake", action="store_true",
                     help="the fake agent, no engine: M1's checklist and measurements")
+    ap.add_argument("--modes-json", action="store_true",
+                    help="print the modes' table (MODES) as JSON and exit")
     args = ap.parse_args()
+    if args.modes_json:
+        print(json.dumps(MODES))
+        return 0
+    if not args.prospero:
+        ap.error("--prospero is required")
+    if args.timeout is None:
+        args.timeout = MODES[args.mode]["timeout"]
+    lock = None if args.host else slots.take(  # noqa: F841, held to exit
+        f"gui.py --mode {args.mode}", MODES[args.mode]["whole"])
+    # Ended by a signal, it still cleans up (atexit): the display, and
+    # the GUI and engine it started, which have sessions of their own
+    for sig in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, sig):
+            signal.signal(getattr(signal, sig), lambda n, _: sys.exit(128 + n))
+    if not args.host and slots.headless():
+        # A display, window manager and bus of its own, before any thread
+        desk = headless.Desktop(args.screen, args.wm, slots.count(),
+                                keepruntime=args.mode == "containers")
+        atexit.register(desk.stop)
+        desk.start()
+    elif sys.platform == "darwin":
+        # Nothing it starts takes the focus from the user's work, and the
+        # GUI keeps its hands off the user's clipboard and input
+        for k in ("SDL_WINDOW_ACTIVATE_WHEN_SHOWN", "SDL_WINDOW_ACTIVATE_WHEN_RAISED"):
+            os.environ.setdefault(k, "0")
+        os.environ.setdefault("PROSPERO_TEST_HANDSOFF", "1")
     if args.mode == "signals":
         return signals(args)
+    # The window's editor comes from its configuration alone
+    for k in ("VISUAL", "EDITOR"):
+        os.environ.pop(k, None)
 
     if args.mode in ("hosttask", "thin") and (args.host or args.ssh):
         ap.error(f"--mode {args.mode} runs only here, through the fake ssh")
@@ -1774,6 +2290,14 @@ def main():
             return 0
     if args.mode == "remote" and args.ssh and not args.remote_prospero:
         ap.error("--ssh needs --remote-prospero")
+    if args.builtin:
+        if args.mode != "e2e" or args.model or args.url:
+            ap.error("--builtin goes with --mode e2e, and no --model or --url")
+        if not args.host and not os.path.isfile(args.builtin):
+            ap.error(f"--builtin: no file {args.builtin}")
+        args.model = "gemma-4-e2b"
+        if not args.host:  # with --host, a path there, given in run's env
+            os.environ["PROSPERO_BUILTIN_MODEL"] = os.path.abspath(args.builtin)
     if args.mode == "e2e" and not args.model:
         ap.error("--mode e2e needs --model")
     # A remote host over ssh reaches the provider on this machine's address
@@ -1785,25 +2309,44 @@ def main():
     for name, listing in M4MODELS.items():
         fake_provider.STATE.register(f"fake:{name}:{nonce}", **listing)
     host = Remote(args, srv.server_address[1]) if args.host else Local(args)
+    closed = []
+
+    def leftovers():
+        # Exited early, by an error or a signal: what it started goes
+        if not closed:
+            host.strays()
+            srv.shutdown()
+            host.close(args.keep)
+    atexit.register(leftovers)
     work = host.path("work")
     state = host.path("state")
     ini = host.path("prospero.ini")
     host.mkdir(work)
     host.mkdir(state)
     host.write(host.path("work", "hello.txt"), "hello world\n")
+    if args.mode == "a11y":
+        # A Dictation trace for "ns replay": its stand-in, made by hand
+        trace = os.path.join(os.path.dirname(os.path.abspath(__file__)), "a11y_dictation.trace")
+        with open(trace, encoding="utf-8") as f:
+            host.write(host.path("work", "dictation.trace"), f.read())
     if args.mode == "enginestop":
         args.subprocess = True  # the GUI's --enginestop implies it
     curl = host.url if args.host else url
     if args.mode == "e2e":
-        before = e2econfig(args.url or "http://localhost/", args.model)
+        before = e2econfig(args.url or "http://localhost/", args.model, bool(args.builtin))
     elif args.mode == "settings":
         # Asks wait out the screenshots; a role holds the long value; an
         # included model, which cannot be deleted here, an endpoint to
-        # delete, and a remote, never connected
+        # delete, and a remote, never connected; and the shipped Gruvbox,
+        # included, for [ui] theme to pick by name
         host.write(host.path("team.ini"), "# Shared\n[model shared]\ntemperature = 0.1\n")
+        gruvbox = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "assets", "themes", "gruvbox.ini")
+        with open(gruvbox) as f:
+            host.write(host.path("gruvbox.ini"), f.read())
         before = config(curl, model, 120, SETTINGS_EXTRA)
         head, _, rest = before.partition("\n")
-        before = f"{head}\ninclude = team.ini\n{rest}"
+        before = f"{head}\ninclude = team.ini\ninclude = gruvbox.ini\n{rest}"
     elif args.mode == "enginestop":
         before = config(curl, model, 60)
     elif args.mode == "compose":
@@ -1819,6 +2362,7 @@ def main():
                    "---\ndescription: A skill of the checklist's\n---\nCheck.\n")
         # A binary file for a mention whose contents cannot come
         host.write(host.path("work", "zbinary.dat"), "\x7fELF\x00\x01binary\n")
+        filesfixtures(host)  # for the Files tabs kept across the restart
         before = config(curl, model, extra=composeconfig(editor, nonce))
     elif args.mode == "plan":
         # The agent plans (fake_provider's sc_plan); a model to switch to
@@ -1826,13 +2370,31 @@ def main():
         model = f"fake:plan_gui:{nonce}"
         fake_provider.STATE.register(model)
         extra = f"\n[model fake:plan_gui_b:{nonce}]\ntemperature = 0.5\n"
+        # The session plans in a role that names plan mode's tools, the
+        # default role, which the New session dialog starts at
+        extra += "\n[role planner]\ntools = default enter_plan_mode exit_plan_mode\n"
         if not args.host:
             # Edit plan's editor, a sh script (the checklist skips it
             # without one)
             editor = host.path("plan-edit.sh")
             host.write(editor, PLAN_EDITOR)
             extra += f"\n# Edit plan's editor, a test script\n[ui]\neditor = sh {shword(editor)}\n"
-        before = config(curl, model, 60, extra)
+            # And a terminal editor for Edit plan's Terminal tab, the fake
+            # mg by its full path, which the checklist sets as [ui] editor
+            # (OP_TERMEDITOR); the login shell its tab starts through,
+            # plain sh
+            mg = host.path("mg")
+            host.write(mg, MG_EDITOR)
+            if os.name == "nt":
+                sh = shutil.which("sh").replace("\\", "/")
+                host.write(host.path("mg.cmd"),
+                           f'@"{sh}" "%~dp0mg" %*\r\n@exit /b %errorlevel%\r\n')
+                mg = host.path("mg.cmd")
+            else:
+                os.chmod(mg, 0o755)
+                os.environ["SHELL"] = "/bin/sh"
+            os.environ["PROSPERO_TEST_MG"] = shword(mg)
+        before = config(curl, model, 60, extra, top="role = planner\n")
     elif args.mode == "mcp":
         # A fake MCP server over HTTP that wants a sign-in (OAuth), here,
         # where the window's stand-in browser fetches from
@@ -1885,6 +2447,11 @@ def main():
         before = config(curl, model)
     elif args.mode == "firstrun":
         before = firstconfig(curl)
+    elif args.mode == "builtin":
+        # Nothing set up: the first-run card offers the built-in model.
+        # Then r, with no endpoint, runs a session on it
+        before = firstconfig(curl)
+        os.environ.update(builtinenv(curl))
     elif args.mode == "changes":
         gitrepo(work)
         before = config(curl, model)
@@ -1892,6 +2459,19 @@ def main():
         # bash without the user's rc files, for its line editing (Ubuntu's
         # /bin/sh, dash, has none), with a known prompt; else a plain sh
         shell = "/bin/bash --norc --noprofile" if os.path.exists("/bin/bash") else "/bin/sh"
+        if args.mode == "terminal" and os.name != "nt" and not args.host and \
+                os.path.exists("/bin/bash"):
+            # A plain /bin/bash, which the engine hooks for its prompt's
+            # marks (Run in Terminal), its rc file a home of its own's,
+            # here and on r (through the fake ssh), for the same prompt
+            os.environ.setdefault("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+            termhome = host.path("termhome")
+            for home in (termhome, os.path.join(host.root, "fakehome")):
+                host.mkdir(home)
+                host.write(os.path.join(home, ".bashrc"),
+                           "PS1='tty$ '\nPS2='tty> '\nHISTFILE=\n")
+            os.environ["HOME"] = termhome
+            shell = "/bin/bash"
         if os.name == "nt":
             # busybox's sh from w64devkit, with its vim, less, seq and tr
             shell = shword(shutil.which("sh").replace("\\", "/"))
@@ -1899,24 +2479,90 @@ def main():
         before = config(curl, model) + termcfg
         os.environ["PS1"] = "tty$ "
         os.environ["HISTFILE"] = ""  # not the user's history
+        if args.mode == "terminal":
+            # Open in editor's terminal editor, the fake mg, by its full
+            # path, which no profile's PATH shadows, on a file of
+            # numbered lines; the login shell an editor's tab starts
+            # through, plain sh
+            mg = host.path("mg")
+            host.write(mg, MG_EDITOR)
+            if os.name == "nt" or args.host:  # a Windows host's
+                sh = shutil.which("sh").replace("\\", "/") if not args.host else "sh"
+                host.write(host.path("mg.cmd"),
+                           f'@"{sh}" "%~dp0mg" %*\r\n@exit /b %errorlevel%\r\n')
+                mg = host.path("mg.cmd")
+            else:
+                os.chmod(mg, 0o755)
+                os.environ["SHELL"] = "/bin/sh"
+            host.write(host.path("work", "edit.txt"),
+                       "".join(f"line {i}\n" for i in range(1, 31)))
+            before += f"\n# Open in editor's, a fake terminal editor\n[ui]\neditor = {shword(mg)}\n"
     elif args.mode == "drive" and not args.fake:
         before = config(curl, model, extra=m4config(curl, nonce))
+        if not args.host:
+            # The window's file workers stall files/stall*.txt, and give
+            # up on a worker after 5 s (fswork.cpp); a --host gets these
+            # through host.run's env
+            os.environ.update(FSSTALL)
         if not args.host:
             # Open in editor's editor, a sh script (the checklist skips it
             # without one)
             editor = host.path("config-edit.sh")
             host.write(editor, CONFIG_EDITOR)
-            before += f"\n# Open in editor's editor, a test script\n[ui]\neditor = sh {shword(editor)}\n"
+            before += (f"\n# Open in editor's editor, a test script, and Files' "
+                       f"Open in editor's command\n[ui]\neditor = sh {shword(editor)}\n"
+                       f"editor_line = sh {shword(editor)} +{{line}} {{file}}\n")
+        # Command tools (Run a long command tool, ...), and a file
+        # outside the workspace for one to ask to read. On Windows
+        # w64devkit's busybox.exe by its full path, its applet a hidden
+        # word: commands run only a .exe or .com
+        if os.name != "nt" and not isinstance(host, Remote):
+            before += ("\n# Command tools, run with no shell\n"
+                       "[command nap]\nprogram = sleep\nusage = nap <secs:int>\n"
+                       "\n[command lister]\nprogram = ls\n"
+                       "usage = lister [-l] [<path:read>...]\n")
+        else:
+            if isinstance(host, Remote):
+                bb = host.h.sh('cd "$HOME/w64devkit/bin" && pwd -W').strip() + "/busybox.exe"
+            else:
+                bb = (shutil.which("busybox") or "busybox.exe").replace("\\", "/")
+            before += ("\n# Command tools, run with no shell\n"
+                       f"[command nap]\nprogram = {bb}\nusage = nap {{sleep}} <secs:int>\n"
+                       f"\n[command lister]\nprogram = {bb}\n"
+                       "usage = lister {ls} [-l] [<path:read>...]\n")
+        host.mkdir(host.path("gui-cmdread"))
+        host.write(host.path("gui-cmdread", "listed.txt"), "listed\n")
         # A directory for the ask allowed always
         host.mkdir(host.path("gui-always"))
+        host.mkdir(host.path("gui-perms"))  # and one the Permissions pane grants
         # Instruction files for the info popup, and files to compact over
         host.write(host.path("work", "AGENTS.md"), "# Checklist rules\n\nKeep it short.\n")
+        # A skill of the project's, a link in the info popup to its SKILL.md
+        host.mkdir(host.path("work", ".claude", "skills", "zzinfo"))
+        host.write(host.path("work", ".claude", "skills", "zzinfo", "SKILL.md"),
+                   "---\ndescription: A skill for the info popup\n---\nInfo.\n")
         bigfiles(host, "small-", 8, 160)
         bigfiles(host, "big-", 10, 512)
+        filesfixtures(host)
+    elif args.mode == "memsoak":
+        # Memory over rounds (#124): big reads in the prune role's big
+        # window, long answers compacted in the default model's
+        before = config(curl, model, extra=m4config(curl, nonce))
+        bigfiles(host, "big-", 10, 512)
+    elif args.mode == "a11y":
+        # A remote listed always, never reached: a second host, so the
+        # sidebar has host headings to check whatever this machine has
+        # (a container runtime makes one, but not everywhere)
+        before = config(curl, model, extra="\n[remote far]\nssh = far.invalid\n")
     else:
         before = config(curl, model)
     far = None
     if args.mode == "remote":
+        if not args.ssh:
+            # Far's engine, started here, stalls these paths' fs commands
+            # (fswork.cpp), and gives up on a worker after 5 s; the GUI
+            # runs the checklist's steps for them only when it has these
+            os.environ.update(FSSTALL)
         far = Far(args, host, curl, model, nonce)
         # An include by URL, to fetch again from the settings window
         head, _, rest = before.partition("\n")
@@ -1931,9 +2577,20 @@ def main():
         # environment (PS1), runs the same shell for its sessions' tabs
         far = Far(args, host, curl, model, nonce, extra=termcfg)
         before += far.hostsection().replace("[remote far]", "[remote r]")
-    elif args.mode == "thin":
-        # r has no endpoint: it runs on this window's models
+    elif args.mode == "builtin" and not (args.host or args.ssh):
+        # r, with no endpoint, added later (OP_CFGSET), runs on the
+        # window's built-in model: here only, through the fake ssh
         far = Far(args, host, curl, model, nonce, thin=True)
+    elif args.mode == "thin":
+        # r has no endpoint: it runs on this window's models, and has the
+        # user's skills here, one of them theirs alone
+        far = Far(args, host, curl, model, nonce, thin=True)
+        skills = host.path("skills")
+        host.mkdir(skills + "/gnotes")
+        host.write(skills + "/gnotes/SKILL.md",
+                   "---\nname: gnotes\ndescription: Take notes, for the user alone\n"
+                   "disable-model-invocation: true\n---\nTake notes in notes.md.\n")
+        before += f"\n# The user's own skills, which r may use\n[skills]\npaths = {skills}\n"
         before += far.hostsection().replace("[remote far]", "[remote r]")
     elif args.mode == "containers":
         # The image first in New session's list; its container copies work
@@ -1981,8 +2638,12 @@ def main():
         for d in ("alpha/one", "alpha/two/deep", "alpha/three", "alpine", "beta", ".alhidden"):
             host.mkdir(host.path("work", "pick", *d.split("/")))
         host.write(host.path("work", "pick", "alfile"), "a file\n")
-    if args.inbox_cap or args.mode not in ("bench", "background"):
-        guiargs += ["--inbox-cap", str(args.inbox_cap or 65536)]
+    if args.a11y_lint:
+        guiargs += ["--a11y-lint"]
+    if args.inbox_cap or args.mode not in ("bench", "background", "memsoak"):
+        # Small, to lose records, yet over the largest single message:
+        # a config.get reply carries the whole schema, near 64 KiB alone
+        guiargs += ["--inbox-cap", str(args.inbox_cap or 1 << 18)]
     if far:
         guiargs += ["--rcwd", far.work]
     if args.mode == "containers":
@@ -2017,6 +2678,19 @@ def main():
         problems += summaryproblems(status, lines, "the window")
         status = 0
         if not problems:
+            # Files records the second run must deal with: a session of
+            # this state directory gone (dropped once listed), a remote's
+            # (kept, its host unknown), and the window's own again (the
+            # first, the first run's, wins), in a second section
+            ms = int(time.time()*1000)
+            with open(host.path("state", "imgui.ini"), "ab") as f:
+                f.write((f"\n[Prospero][Files]\n"
+                         f"Root=here,u{ms},s20200101-000000-dead\n"
+                         f"Tab=*,o0,p/nowhere/gone.txt\n"
+                         f"Root=remote,u{ms},s20200101-000000-beef,hnowhere\n"
+                         f"Tab=*,r,o0,p/nowhere/far.txt\n"
+                         f"Root=none,u{ms}\n"
+                         f"Tab=*,o0,p/nowhere/dup.txt\n\n").encode())
             again = ["--compose-again" if a == "--compose" else a for a in guiargs]
             st, more = host.run(again, args.timeout, guicwd, tag="again: ")
             problems += summaryproblems(st, more, "the window again")
@@ -2026,12 +2700,67 @@ def main():
             problems.append("the editor's files are left: " + ", ".join(left))
         if args.shots:
             for name in ("history", "menu", "editing", "editfailed", "slash", "models",
-                         "drafts", "attached", "images", "compacted", "restored"):
+                         "drafts", "attached", "images", "compacted", "paused", "continue",
+                         "restored", "dragrefused", "files"):
                 if not os.path.exists(os.path.join(args.shots, f"compose-{name}.png")):
                     problems.append(f"no compose-{name}.png")
+    elif args.mode == "remote":
+        # Twice: the second finds the Files tabs the first left on r
+        status, lines = host.run(guiargs, args.timeout, guicwd, env=far.env())
+        problems += summaryproblems(status, lines, "the window")
+        with fake_provider.STATE.lock:
+            fetched = fake_provider.STATE.includes  # the first run's alone
+        status = 0
+        if not problems:
+            again = ["--remote-again" if a == "--remote" else a for a in guiargs]
+            st, more = host.run(again, args.timeout, guicwd, env=far.env(), tag="again: ")
+            problems += summaryproblems(st, more, "the window again")
+            lines += more
     else:
-        status, lines = host.run(guiargs, args.timeout, guicwd,
-                                 env=far.env() if far else None)
+        env = far.env() if far else None
+        if args.mode == "drive" and args.host and not args.fake:
+            env = FSSTALL
+        if args.builtin and args.host:
+            env = {"PROSPERO_BUILTIN_MODEL": args.builtin}
+        if args.mode == "a11y":
+            # The accessibility log, which the "logged" checks read, is
+            # kept only in a developer build (Debug) or with a trace: a
+            # trace, so any build passes, and a failure leaves its calls
+            env = dict(env or {}, PROSPERO_AXTRACE=host.path("axtrace.log"))
+        memlog = None
+        if args.mode in ("memsoak", "bench"):
+            memlog = os.environ.get("PROSPERO_MEMLOG") or host.path("memlog.jsonl")
+            env = dict(env or {}, PROSPERO_MEMLOG=memlog)
+        if args.mode == "memsoak":
+            if args.minute_ms:
+                env["PROSPERO_TEST_MINUTE_MS"] = str(args.minute_ms)
+            if args.rounds:
+                guiargs += ["--rounds", str(args.rounds)]
+        axdone = threading.Event()
+        axthread = None
+        if args.mode == "a11y" and sys.platform == "darwin" and isinstance(host, Local):
+            axthread = threading.Thread(target=axappwatch,
+                                        args=(args, host, axdone, problems))
+            axthread.start()
+        elif args.mode == "a11y" and os.name == "nt" and isinstance(host, Local):
+            axthread = threading.Thread(target=uiaprobewatch,
+                                        args=(args, host, axdone, problems))
+            axthread.start()
+        try:
+            status, lines = host.run(guiargs, args.timeout, guicwd, env=env)
+        finally:
+            axdone.set()
+            if axthread:
+                axthread.join()
+        if args.mode == "a11y" and status == 0:
+            # Again with [ui] accessibility = off, without the lint, which
+            # turns it on: nothing installed for the OS's tools
+            host.write(ini, before + "\n[ui]\naccessibility = off\n")
+            off = ["--a11y-off" if a == "--a11y" else a for a in guiargs
+                   if a != "--a11y-lint"]
+            st, more = host.run(off, args.timeout, guicwd, tag="off: ")
+            problems += summaryproblems(st, more, "the window with accessibility off")
+            host.write(ini, before)
     dt = time.monotonic() - t0
 
     if status is None:
@@ -2039,19 +2768,22 @@ def main():
     elif status != 0:
         problems.append(f"exit status {status}")
     out = "".join(lines)
-    if args.mode in ("hosttask", "thin"):
+    if args.mode in ("hosttask", "thin") or (args.mode == "builtin" and far):
         problems += far.close(args.keep)
     if ctrwatch:
         problems += ctrwatch.close(state)
     if args.mode == "remote":
-        problems += summaryproblems(status, lines, "the window")
         with fake_provider.STATE.lock:
-            fetched = fake_provider.STATE.includes
+            total = fake_provider.STATE.includes
         if fetched < 2:
             problems.append(f"the URL include was fetched {fetched} times, not again")
         else:
-            print(f"the URL include was fetched {fetched} times")
+            print(f"the URL include was fetched {fetched} times ({total} in both runs)")
         problems += far.close(args.keep)
+    if args.mode in ("memsoak", "bench"):
+        path = os.environ.get("PROSPERO_MEMLOG") or host.path("memlog.jsonl")
+        print(f"memsoak: the memory log is {path}")
+        memsummary(host.read(path) or "")
     if args.mode == "mcp":
         mcpsrv.terminate()
         mcpsrv.wait(5)
@@ -2082,7 +2814,7 @@ def main():
             print(f"copilot: signed in by the device flow, polled {len(cp) - 1} times")
     if args.mode in ("drive", "e2e", "settings", "enginestop", "sessions", "plan",
                      "firstrun", "mcp", "hosttask", "changes", "thin", "containers",
-                     "terminal"):
+                     "terminal", "a11y", "builtin"):
         summary = [l for l in lines if "drive:" in l and " checks, " in l]
         if not summary:
             problems.append("no checklist summary")
@@ -2092,6 +2824,8 @@ def main():
                 problems.append("checklist: " + s.strip())
         if "STALE" in out:
             problems.append("stale frames reported")
+    if args.a11y_lint:
+        problems += a11ylint(lines)
     if "imgui assertion failed" in out:
         problems.append("an ImGui assertion failed: " +
                         [l for l in lines if "imgui assertion failed" in l][0].strip())
@@ -2104,12 +2838,16 @@ def main():
         if "[ui]\ntheme = light\n" not in after:
             problems.append("the theme was not saved as light under [ui]")
         # The edits, in order: the long value, the theme, notify, the roots, the
-        # deleted endpoint with its comment, the new model, remote and endpoint
+        # deleted endpoint with its comment, the new model, theme, command,
+        # remote and endpoints
         want = before.replace(f"prompt = {LONG_PROMPT}\n", f"prompt = {LONG_PROMPT}! Left by Tab, then.\n")
         want = want.replace("temp = ask\n", "temp = ask\nroots = ~/a; ~/b\n")
         want = want.replace(SETTINGS_GONE + "\n", "")
         want += ("\n[ui]\ntheme = light\nnotify = allow\n"
+                 "\n[theme gruvbox]\npanel =\n"
                  "\n[model fresh]\nreasoning = reasoning_content\n"
+                 "\n[theme mine]\nbase = dark\n"
+                 "\n[command rg]\nprogram = rg\n"
                  "\n[remote box]\nssh = me@box.example\npath = ~/bin/prospero\n"
                  "\n[endpoint gpt]\nkind = anthropic\nurl = http://gpt.example/v1\n"
                  "\n[endpoint oa]\nkind = copilot\n"
@@ -2119,12 +2857,13 @@ def main():
                                         "expected", "saved", lineterm="", n=1)
             problems.append("the configuration is not the edits alone:\n" + "\n".join(diff))
         else:
-            print("configuration: the long value, the theme, notify, the roots, a section "
-                  "deleted and four added, nothing else")
+            print("configuration: the long value, the theme and a color of one cleared, notify, "
+                  "the roots, a section deleted and six added, nothing else")
         if host.read(host.path("team.ini")) != "# Shared\n[model shared]\ntemperature = 0.1\n":
             problems.append("the included file changed")
         if args.shots and not args.host:
-            for name in ("dark", "light", "settings-narrow", "settings-wide", "delete",
+            for name in ("dark", "gruvbox", "settings-theme", "light", "settings-narrow",
+                         "settings-wide", "delete",
                          "settings-narrowest"):
                 if not os.path.exists(os.path.join(args.shots, name + ".png")):
                     problems.append(f"no {name}.png")
@@ -2187,7 +2926,14 @@ def main():
             problems.append("a tab's Close ended a child ignoring SIGHUP")
         else:
             print("terminal: a child ignoring SIGHUP outlived a tab's Close")
+            # Its loop's sleep, orphaned by this, ends within its second:
+            # waited for, unsignaled, so that nothing of the run is left
+            kids = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True,
+                                  text=True).stdout.split()
             P.signal_ours(pid, P.KILL, lambda q: ours(q, host.root), "stray")
+            deadline = time.monotonic() + 3
+            while any(alive(int(k)) for k in kids) and time.monotonic() < deadline:
+                time.sleep(0.1)
         problems += far.close(args.keep)
     if args.mode == "terminal" and args.shots and os.name != "nt":  # SDL's alone
         for name in ("terminal", "terminal-small", "terminal-vim", "terminal-big",
@@ -2205,7 +2951,8 @@ def main():
                      "sessions-archived", "sessions-picker", "sessions-export",
                      "sessions-forkhere", "sessions-forked", "sessions-delete",
                      "sessions-trashdrag", "sessions-trash", "sessions-trashopen",
-                     "sessions-import", "sessions-imported"):
+                     "sessions-import", "sessions-imported", "sessions-picked",
+                     "sessions-newingroup"):
             if not os.path.exists(os.path.join(args.shots, name + ".png")):
                 problems.append(f"no {name}.png")
     if args.mode == "enginestop":
@@ -2265,6 +3012,7 @@ def main():
 
     srv.shutdown()
     host.close(args.keep)
+    closed.append(True)
     if problems:
         for msg in problems:
             print("FAIL: " + msg)

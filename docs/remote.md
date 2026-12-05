@@ -32,6 +32,50 @@ container", "is not running" or "executable file not found". A window
 on a state directory that `prospero serve` hosts lists the sessions the
 host holds and attaches to them.
 
+A remote's `up` record carries its host's hello: `version`, `home`,
+`cmds`, `caps`, and `pty: 0` when that host has no pseudoconsoles
+(Windows before 10 version 1809), so that the window says why a
+Terminal tab there cannot open before it tries. Open in editor on a
+remote's file (ssh, WSL or a container) opens a Terminal tab of its
+session there, through term.open's `edit` (cap `term.edit`, which an
+older engine lacks: the window says to update it). The window sends
+only its own settings, never its `$VISUAL` or `$EDITOR`, and only an
+editor that runs in a terminal (`editorterm`): to a host of the same OS
+family, as `hostwin` tells by its home, `[ui] editor_line`, else `[ui]
+editor`, as written; to the other family `[ui] editor` by its known
+name alone (`editorbare`: `nvim`, `emacs -nw`). With nothing sent the
+engine there picks its own: its login shell's `$VISUAL` or `$EDITOR`,
+else `vi` (Windows: `%VISUAL%`, `%EDITOR%`, `vi` on PATH). A window
+editor on a file C10 maps here (a container's mount, a WSL distro's
+share on Windows) still runs here (`filelocal`, `editorjumpfor`), and
+Reveal still says "Its file is on another computer" for the rest.
+
+An ssh remote's file (a GH_REMOTE host whose `[remote NAME] ssh` passes
+`linkbad`; not WSL, `exec` or `ctr:`) opens here instead when the
+window's editor reaches it over ssh itself (`farhost`, `farjump`):
+`[ui] editor_remote` when set, in `editor_line`'s dialect plus `{host}`
+(the ssh value as written, quoted like `{file}`), else a preset's own
+address built from `sshdest` (`sshedithost`, `editaddr`): `scp://[user@]
+host[:port]//abs` for the Vim family, Windows hosts included as
+`scp://h//C:/x` but no IPv6; `/ssh:[user@]host[#port]:/abs` for Emacs
+(TRAMP), IPv6 bracketed, no Windows hosts. Remote names reach the
+editor's own scp or ssh, which hand them to a shell, so only a strict
+path charset (letters, digits, blank, `/ . _ - + , = @ ~`, bytes
+>= 0x80) and user and host names not starting with `-` are accepted;
+anything else falls back to the Terminal tab (with `editor_remote` set,
+its why shows). Edit plan on such a session's plan runs the same
+command, waited for, from the home directory; once it exits, the plan
+file is read again through the engine there (CMD_FILE `plan.md`, as
+the Plan pane does; `PlanRead`), Approve held until the text is in,
+asked again once the host is back if it drops. Where no editor here
+reaches it (WSL, `exec`, a container, no address form) or the editor
+runs in a terminal, and `editor_remote` is not set, Edit plan opens it
+in a Terminal tab there instead, as Open in editor does (`plantab`,
+`fileedittab`); `plantabsweep` reads it again the same way once that
+editor is done, however its tab ended. The engine itself is
+unchanged: `planresolve` reads `plan.md` from its own disk at approval
+and tells the agent it was revised.
+
 The window also makes containers for sessions (src/container.cpp),
 with Docker or Podman, found on PATH or where their macOS installers
 put them, and asked `version` at start: no configuration is needed.
@@ -117,7 +161,13 @@ built in, used when neither directory has one: it extracts it into the
 state directory's `deploy/engines`, and deploys it from there. `tools/engines.py` builds them: macOS
 arm64, Windows x86-64 and i686, and Linux aarch64 and x86-64 (static,
 in the Docker image with `--docker`, or else on a Linux host given
-with `--linux HOST`, else left out).
+with `--linux HOST`, else left out), and 32-bit Arm Linux as `armv6`
+(static, only with `--docker`), which every 32-bit Arm kernel from
+ARMv6 up (`armv6l`, `armv7l`, `armv8l`) gets: the original Raspberry
+Pi and later ones on 32-bit systems. FreeBSD, for which none is built,
+gets Linux's engine of its machine, to run under its Linux binary
+compatibility (`linux_enable="YES"`), the engine being static; a deploy
+there that cannot run it says how to turn that on.
 A remote whose engine is older than this program shows the operations
 it lacks disabled, and a host's menu has Update engine, which deploys
 this version's engine there and reconnects to it once nothing runs.
@@ -187,3 +237,38 @@ thin engine's `web_search` goes the same way, as a call to the path
 `search`, which the client's engine runs with its own `[web]`. A thin
 engine offers nothing, so relays never chain, and `prospero connect`
 does not relay.
+
+The offer also lists the user's own skills that the client's engine
+shares (`skills`: name, description, hidden), as `[skills] share`
+says: from absolute `[skills] paths` of the user's own file,
+`--skillsdir`, the configuration's `skills` and the four under `~`,
+filtered by `disabled` and `hidden`, never a project's nor `prospero`;
+a hostlink's offer has none of the user's alone, and none for a
+container with no network (nor does the window's offer to such a
+container). A thin session lists, below its own skills, those of one
+offer in its scope: one connected before one away, then the session's
+last relaying client, then the newest; the `skills` reply names that
+client as `from`. A use fetches `skill/NAME` (GET, no endpoint) from
+the client that listed it, retried once if lost. The client's engine
+answers with the skill's package, JSON `{name, files: [{path, text |
+data}], cut?}`: every file under its folder but dot-names, links and
+special files, sorted, `SKILL.md` first, each as text if valid UTF-8
+without NUL, else base64 `data`; past 2 MiB as encoded, `SKILL.md`
+alone with `cut`. The thin engine checks every path (relative, at most
+8 parts and 200 bytes, no empty, `.`-led, `\`, `:` or control
+character, none twice ignoring case, nor a file also a folder; on
+Windows no device names nor a part ending in a dot or space) and
+copies it to `sessions/SID/skills/NAME/HASH16`, the first 16 hex
+digits of the SHA-256 of each path, NUL, length, NUL, bytes: a folder
+per version, made under a temporary name and renamed, reused if
+there, never changed, the two newest kept; files starting `#!` or
+ELF are 0700, the rest 0600. The skill tool waits for its fetch.
+`skill.fetch {sid, name}` (cap `skill.fetch`) replies once the copy is
+current, late, so a host waits for it apart from its in-order replies
+(as for `config.get {refresh}`); `prompt {skill}` for a relayed skill
+uses the session's last copy, and fails without one. A skill of the
+user's alone is served only when part 0 of its call says `invoked`,
+which the window adds, never from the remote's record, while that
+session's `skill.fetch` of that skill waits: the window vouches for the
+user's own /NAME. `relay.call` carries only the keys of a call, so
+that a remote can name neither the command nor anything else.

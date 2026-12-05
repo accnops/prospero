@@ -26,7 +26,12 @@
 // A thin engine whose [web] search is not set searches the same way,
 // through a computer that offers to: a call to the path "search" with
 // the query, which that computer runs with its own [web] settings and
-// answers with the tool's result, as JSON, for the agent to read.
+// answers with the tool's result, as JSON, for the agent to read. One
+// with no [web] at all reads web pages through a computer whose [web]
+// fetch is on: a call to the path "fetch" with the URL, which that
+// computer checks by its own address rules and GETs, its response
+// coming back as the thin engine's own GET's would, redirects and all
+// for the thin engine to judge.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -53,6 +58,8 @@ struct RelayEp {
     Str        name;
     i32        kind;    // EP_*
     Slice<Str> models;  // as its listing gave them, none for any
+    b32        inlines; // it passes on anbeta, for tools defined inline
+    b32        warm;    // a builtin endpoint's model prefills ahead (REQ_WARM)
 };
 
 // A connected computer's offer, kept after it goes, so that the sessions
@@ -64,8 +71,11 @@ struct RelayPeer {
     i64            seq;      // offers before it: the newest wins
     Str            machine;  // at most 63 bytes, of [A-Za-z0-9._-]
     Str            layer;    // its configuration layer, INI
+    u8             layername[80];  // "relayed from MACHINE", for cfg->layers
     Slice<RelayEp> eps;
     b32            search;   // it runs web searches ([web] search)
+    b32            fetch;    // it reads web pages ([web] fetch)
+    Slice<Skill>   skills;   // its user's own that it shares, with no files
     Str            own;      // relays only sessions made with this token
     b32            away;     // no stream now: chosen by none
     b32            gone;
@@ -95,6 +105,7 @@ struct RelayCall {
     Str        path;     // after the endpoint's URL, as "v1/messages"
     Str        method;
     Str        accept;
+    Str        beta;     // its anthropic-beta header, if any
     Str        model;
     i32        readms;
     i32        kind;     // its endpoint's, EP_*
@@ -135,6 +146,7 @@ struct RelayServe {
     Str         path;
     Str         method;
     Str         accept;
+    Str         beta;    // anbeta or none: what the far side's said
     Str         model;
     i32         readms;
     b32         keep;
@@ -156,6 +168,7 @@ struct RelayServe {
     i32         qlen;
     b32         go;       // admitted: send at the next pass
     Http       *http;
+    RelayCall  *rc;       // instead, to this computer's window (builtin)
     u64         httpid;
     i32         status;
     Buf         errbody;  // an error's first bytes, for the KV-full check
@@ -171,7 +184,10 @@ struct RelayServe {
     Str         text;
     b32         finished; // done was sent: it goes once its request has
     b32         search;   // a web search, run with this engine's [web]
+    b32         fetch;    // a page's GET, if this engine's [web] reads them
     WebRun     *web;      // which runs now
+    b32         skill;    // skill/NAME: one of the user's own skills
+    b32         invoked;  // the window vouches: the user's own /NAME
     i64         webby;    // until this deadline (ticks)
 };
 
@@ -225,6 +241,26 @@ static Str relaymachine(Arena *a, Str s)
         }
     }
     return b.len ? finish(&b) : Str("another computer");
+}
+
+// A skill's description as an offer gives it, as the agent may read
+// it: on one line, of valid UTF-8 without control characters, at most
+// SKILL_DESC bytes (skillcut).
+static Str relayskilldesc(Arena *a, Str s)
+{
+    Buf b(a, s.len<SKILL_DESC ? s.len : (iz)SKILL_DESC);
+    for (iz i = 0; i < s.len && b.len<4*SKILL_DESC;) {
+        iz  at = i;
+        i32 c  = utf8strict(s, &i);
+        if (c==-1 || (c>=0xd800 && c<=0xdfff) || c==0x7f) {
+            continue;
+        } else if (c < 0x20) {
+            putbyte(&b, ' ');
+        } else {
+            print(&b, Str(s.data+at, i-at));
+        }
+    }
+    return skillcut(a, skilloneline(a, finish(&b)), SKILL_DESC);
 }
 
 // A value as an offer's layer may carry it: printable, on one line.
@@ -294,6 +330,7 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
 {
     p->machine = relaymachine(a, jsonstr(jsonget(o, "machine")));
     p->search  = jsonflag(jsonget(o, "search"), 0);
+    p->fetch   = jsonflag(jsonget(o, "fetch"), 0);
     Str own    = jsonstr(jsonget(o, "own"));
     p->own     = relaytoken(own) ? clone(a, own) : Str{};
 
@@ -327,6 +364,10 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
                 n++;
             }
         }
+        for (Json *m = jsonget(x, "betas")->child; m; m = m->next) {
+            ep.inlines |= jsonstr(m) == anbeta;
+        }
+        ep.warm = kind==EP_BUILTIN && jsonflag(jsonget(x, "warm"), 0);
         p->eps = push(a, p->eps, ep);
 
         print(&eps, "[endpoint ");
@@ -385,11 +426,26 @@ static void relayparse(RelayPeer *p, Arena *a, Json *o)
         p->layer = {};  // too much to take: offers nothing
         p->eps   = {};
     }
+
+    // Skills by name, each once, never prospero, which this engine has
+    for (Json *x = jsonget(o, "skills")->child; x && p->skills.len<SKILL_MAX; x = x->next) {
+        Str name = jsonstr(jsonget(x, "name"));
+        if (!skillname(name) || name==skillbuiltin || skillbyname(p->skills, name)) {
+            continue;
+        }
+        Skill k = {};
+        k.name   = clone(a, name);
+        k.desc   = relayskilldesc(a, jsonstr(jsonget(x, "description")));
+        k.hidden = jsonflag(jsonget(x, "hidden"), 0);
+        p->skills = push(a, p->skills, k);
+    }
 }
 
-// Load the configuration again with the offers as they are now, oldest
-// first, so that the newest definitions win, under the user's file.
-static void relayload(Engine *e, Arena scratch)
+// Point the configuration's layers at the offers as they are now,
+// oldest first, so that the newest definitions win, under the user's
+// file. The layers stay, for every later load (the file changed, a URL
+// fetched), so this runs whenever an offer is replaced or forgotten.
+static void relaylayers(Engine *e)
 {
     Relay *r = e->relay;
     i32    n = 0;
@@ -405,14 +461,24 @@ static void relayload(Engine *e, Arena scratch)
         }
         last = next->seq;
         if (next->layer.len) {
-            r->layers[n].name = concat(&scratch, "relayed from ", next->machine);
+            Str pre  = "relayed from ";
+            iz  room = countof(next->layername) - pre.len;
+            Str m    = next->machine.len<=room ? next->machine : takehead(next->machine, room);
+            copybytes(next->layername, pre.data, pre.len);
+            copybytes(next->layername+pre.len, m.data, m.len);
+            r->layers[n].name = Str{next->layername, pre.len+m.len};
             r->layers[n].text = next->layer;
             n++;
         }
     }
     e->cfg->layers = {r->layers, n};
+}
+
+// Load the configuration again with the offers as they are now.
+static void relayload(Engine *e, Arena scratch)
+{
+    relaylayers(e);
     cfgload(e->cfg, scratch);
-    e->cfg->layers = {};  // the next load as offers then are, or none
     cfgapply(e, scratch);
 }
 
@@ -492,6 +558,26 @@ static void relayoffer(Engine *e, Arena scratch, i64 id, Json *j)
     p->seq  = ++r->seq;
     if (changed) {
         relayload(e, scratch);
+    } else {
+        relaylayers(e);  // the same text, but in the new offer's memory
+    }
+    // The window's own model is known from its offer: it lists as the
+    // default model before discovery, so a new session can take it
+    for (iz i = 0; i < p->eps.len; i++) {
+        RelayEp *ep = &p->eps[i];
+        if (ep->kind!=EP_BUILTIN || !ep->models.len) continue;
+        Arena t    = scratch;
+        Str   url  = relayurlof(&t, EP_BUILTIN, ep->name);
+        Str  *have = upsert(&e->listings, url, (Arena *)0);
+        if (have && have->len) continue;
+        Buf ids(&t, 256);
+        for (iz m = 0; m < ep->models.len; m++) {
+            print(&ids, ep->models[m]);
+            putbyte(&ids, '\n');
+        }
+        Str list = finish(&ids);
+        have = have ? have : upsert(&e->listings, clone(&e->perm, url), &e->perm);
+        *have = clone(&e->perm, list);
     }
     relayreply(e, scratch, id, e->cfg->thin);
     relaywake(e, scratch);
@@ -594,6 +680,24 @@ static b32 relayeligible(RelayPeer *p, Endpoint *ep, Str own)
            relayepof(p, ep);
 }
 
+// Whether the computer that relays session s's calls to ep passes on
+// anbeta, which it offers only for Anthropic's own API (inlineok).
+static b32 relayinline(Session *s, Endpoint *ep)
+{
+    RelayPeer *p = s->relaypeer ? relaypeerbynum(s->e, s->relaypeer) : 0;
+    RelayEp   *x = p ? relayepof(p, ep) : 0;
+    return x && x->inlines;
+}
+
+// Whether the computer that relays session s's calls to ep, a builtin
+// endpoint, prefills a warm's prompt (REQ_WARM) rather than answer it.
+static b32 relaywarm(Session *s, Endpoint *ep)
+{
+    RelayPeer *p = s->relaypeer ? relaypeerbynum(s->e, s->relaypeer) : 0;
+    RelayEp   *x = p ? relayepof(p, ep) : 0;
+    return x && x->warm;
+}
+
 // A listing of the models that computers here offer at ep, as /v1/models
 // gives them, into b. Returns 0 if none offers ep.
 static b32 relaylisting(Engine *e, Buf *b, Endpoint *ep)
@@ -641,21 +745,71 @@ static b32 relaysearches(Engine *e)
     return 0;
 }
 
-// The computer to run a web search for session s (or none): the one its
-// model calls went to last, if it searches and may, else the newest
-// offer that does. 0 if none.
-static i64 relaysearcher(Engine *e, Session *s)
+// Whether a connected computer offers to read web pages.
+static b32 relayfetches(Engine *e)
+{
+    for (RelayPeer *p = e->relay->peers; p; p = p->next) {
+        if (p->fetch && !p->gone) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The computer to run a web search, or a page's read (fetch), for
+// session s (or none): the one its model calls went to last, if it does
+// that and may, else the newest offer that does. 0 if none.
+static i64 relaysearcher(Engine *e, Session *s, b32 fetch)
 {
     Str        own  = s ? s->rrelay : Str{};
     i64        last = s ? s->relaypeer : 0;
     RelayPeer *best = 0;
     for (RelayPeer *p = e->relay->peers; p; p = p->next) {
-        b32 may = p->search && !p->away && !p->gone && (!p->own.len || p->own==own);
+        b32 does = fetch ? p->fetch : p->search;
+        b32 may  = does && !p->away && !p->gone && (!p->own.len || p->own==own);
         if (may && (!best || p->peer==last || (best->peer!=last && p->seq>best->seq))) {
             best = p;
         }
     }
     return best ? best->peer : 0;
+}
+
+// The computer whose shared skills session s lists: of the offers in
+// its scope that are not gone, one connected now before one away, then
+// the one its model calls went to last, then the newest. Null if none.
+static RelayPeer *skillpeer(Engine *e, Session *s)
+{
+    RelayPeer *best = 0;
+    i32        rank = 0;
+    for (RelayPeer *p = e->relay->peers; p; p = p->next) {
+        if (p->gone || (p->own.len && !(p->own==s->rrelay))) {
+            continue;
+        }
+        i32 k = (!p->away)*2 + (p->peer==s->relaypeer);
+        if (!best || k>rank || (k==rank && p->seq>best->seq)) {
+            best = p;
+            rank = k;
+        }
+    }
+    return best;
+}
+
+// The skills session s lists from the computer that shares them with it
+// (skillpeer), each with its number and name, in a.
+static Slice<Skill> relayskills(Engine *e, Session *s, Arena *a)
+{
+    RelayPeer   *p = skillpeer(e, s);
+    Slice<Skill> r = {};
+    for (iz i = 0; p && i < p->skills.len; i++) {
+        Skill k = {};
+        k.name   = clone(a, p->skills[i].name);
+        k.desc   = clone(a, p->skills[i].desc);
+        k.hidden = p->skills[i].hidden;
+        k.peer   = p->peer;
+        k.from   = clone(a, p->machine);
+        r = push(a, r, k);
+    }
+    return r;
 }
 
 // Choose the computer for the session's next request at ep: the one it
@@ -707,18 +861,24 @@ static void relayfailpeer(Engine *e, RelayPeer *p, Str why)
 }
 
 // Start relaying a request for session s (or none), to the computer its
-// gate chose, or with no ep, a web search, to one that searches. Never
-// fails here: a failure ends it at the next pass.
+// gate chose, or with no ep, at relay://PATH: a web search (search), to
+// one that searches, a page's read (fetch), to one that reads them, or a
+// skill's fetch (skill/NAME), to the one that listed it (to). With ep,
+// to picks the computer over the session's last. With no session, sid
+// names the one it is for, if any.
+// Never fails here: a failure ends it at the next pass.
 static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
-                             Session *s, b32 keep, Arena scratch)
+                             Session *s, b32 keep, Arena scratch, i64 to, Str sid)
 {
     Relay *r    = e->relay;
-    Str    pre  = ep ? concat(&scratch, ep->url, "/") : Str{};
-    Str    path = !ep ? Str("search") :
-                  startswith(req->url, pre) ? cuthead(req->url, pre.len) : Str{};
-    i64    peer = !ep ? relaysearcher(e, s) : s ? s->relaypeer : 0;
-    Str    sid  = s ? s->sid : Str{};
+    Str    pre  = ep ? concat(&scratch, ep->url, "/") : Str("relay://");
+    Str    path = startswith(req->url, pre) ? cuthead(req->url, pre.len) : Str{};
+    b32    skill = !ep && startswith(path, "skill/");
+    path = ep || skill || path=="search" || path=="fetch" ? path : Str{};
+    i64    peer = skill ? to : !ep ? relaysearcher(e, s, path=="fetch") :
+                  to && relaypeerbynum(e, to) ? to : s ? s->relaypeer : 0;
     Str    body = req->body;
+    sid = s ? s->sid : sid;
     if (!peer && ep) {
         for (RelayPeer *p = r->peers; p; p = p->next) {
             if (relayeligible(p, ep, {}) && (!peer || p->seq>relaypeerbynum(e, peer)->seq)) {
@@ -726,6 +886,12 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
             }
         }
     }
+
+    // Whole to this computer's window's built-in model, which would only
+    // spend time undoing a delta or deflate; packed to another's, whose
+    // engine undoes it (relayserve)
+    b32 whole = ep && epwindow(e, ep);
+    keep &= !whole;
 
     // A delta against the last body sent there, if smaller, then
     // deflated, if that is smaller
@@ -742,7 +908,7 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
     }
     iz size = data.len;
     iz zlen = 0;
-    if (data.len>=256 && data.len<=relaybodymax()) {
+    if (!whole && data.len>=256 && data.len<=relaybodymax()) {
         iz  cap = data.len*9/8 + 16;
         u8 *z   = alloc<u8>(&scratch, cap);
         iz  n   = zdeflate(scratch, z, cap, data.data, data.len);
@@ -765,8 +931,12 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
     c->endpoint  = ep ? clone(&a, ep->relay) : Str{};
     c->path      = clone(&a, path);
     c->method    = clone(&a, req->method);
-    c->accept    = clone(&a, cut(cut(cuthead(req->headers,
-                                 find(req->headers, "Accept: ")+8), '\r').head, '\n').head);
+    iz at        = find(req->headers, "Accept: ");
+    c->accept    = at<0 ? Str{} : clone(&a, cut(cut(cuthead(req->headers, at+8),
+                                                    '\r').head, '\n').head);
+    at           = find(req->headers, "anthropic-beta: ");
+    c->beta      = at<0 ? Str{} : clone(&a, cut(cut(cuthead(req->headers, at+16),
+                                                    '\r').head, '\n').head);
     c->model     = s && ep ? clone(&a, reqmc(s)->name) : Str{};
     c->readms    = req->readms;
     c->kind      = ep ? ep->kind : EP_OPENAI;
@@ -791,8 +961,12 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
 
     RelayPeer *p = relaypeerbynum(e, peer);
     if (!p || p->away || p->gone || !path.len || body.len>relaybodymax()) {
+        Str whose = p ? concat(&scratch, p->machine, ", whose skill it is, is not connected now")
+                      : Str("the computer whose skill it is is not connected now");
         relayend(c, HTTP_ELOST, !path.len ? Str("not a relayed URL") :
                  body.len>relaybodymax() ? Str("the request is too large to relay") :
+                 skill ? whose :
+                 !ep && path=="fetch" ? Str("no connected computer reads web pages now") :
                  !ep ? Str("no connected computer runs web searches now") :
                  Str("no connected computer relays it"));
     }
@@ -802,9 +976,11 @@ static RelayCall *relaystart(Engine *e, Endpoint *ep, HttpReq *req,
     return c;
 }
 
+// Its computer is told, if it has the call, even when the call is freed
+// at the end the cancel delivered (relayfree, again)
 static void relaycancel(Engine *, RelayCall *c)
 {
-    c->tell = c->sent>0 && !c->ended && !c->failing;
+    c->tell |= c->sent>0 && !c->ended && !c->failing;
     relayend(c, HTTP_ECANCEL, "cancelled");
 }
 
@@ -1033,8 +1209,10 @@ static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
         probe(e, p, &v->ep, scratch);
     }
     pointlimits(p);
+    b32 one = v->ep.kind == EP_BUILTIN;  // one call at a time, as admit has it
+    p->maxreq = p->maxreq ? p->maxreq : one;
     i32 cap = confint(cfg, "model", v->model, "max_concurrent");
-    cap = cap ? cap : sl ? sl : p->slots ? p->slots : 4;
+    cap = cap ? cap : one ? 1 : sl ? sl : p->slots ? p->slots : 4;
     v->admid     = ++e->nextid;
     v->point     = p;
     v->slot      = SLOT_WAIT;
@@ -1042,6 +1220,9 @@ static void relayadmit(Engine *e, Arena scratch, RelayServe *v)
     admenqueue(p, &e->perm, v->admid, v->model, cap, ll || p->cfgmodels,
                os_ticks(e->os));
     pump(e, p);
+    if (v->slot == SLOT_WAIT) {
+        asideyieldat(e, p, scratch, p->maxreq==1);  // as a local request would (admit)
+    }
 }
 
 // A chatgpt endpoint's refresh ended: its served calls that waited go
@@ -1060,6 +1241,9 @@ static void relayauthwake(Engine *e, Str name)
 static void relaysend(Engine *e, Arena scratch, RelayServe *v)
 {
     v->go = 0;
+    if (v->done) {
+        return;  // cancelled, or failed, since it was let go
+    }
     if (v->ep.kind==EP_CHATGPT && !v->search && !v->authtried) {
         Str why = {};
         v->authtried = 1;
@@ -1069,6 +1253,35 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
         }
     }
     Str path = v->path;
+    if (epwindow(e, &v->ep)) {
+        // To this computer's window, as its own sessions' calls go, its
+        // records coming back as HTTP's would (relaydeliver), if it is
+        // open: else the far side hears why at once
+        b32 open = 0;
+        for (RelayPeer *p = e->relay->peers; !open && p; p = p->next) {
+            open = relayeligible(p, &v->ep, {});
+        }
+        if (!open) {
+            relayrelease(e, v);
+            relayfinish(v, "connect", "Prospero's window, which runs the built-in "
+                                      "model there, is not open");
+            return;
+        }
+        HttpReq r = {};
+        r.method  = v->method;
+        r.url     = concat(&scratch, concat(&scratch, v->ep.url, "/"), path);
+        r.headers = concat(&scratch, concat(&scratch, "Accept: ", v->accept), "\r\n");
+        r.body    = v->body;
+        r.readms  = v->readms;
+        r.id      = v->httpid = ++e->nextid;
+        v->rc     = relaystart(e, &v->ep, &r, 0, 0, scratch, 0, v->session);
+        if (!v->rc) {
+            v->httpid = 0;
+            relayrelease(e, v);
+            relayfinish(v, "lost", "out of memory");
+        }
+        return;
+    }
     Str url  = startswith(path, "v1/") ? apiurl(&scratch, v->ep.url, cuthead(path, 3))
                                        : rooturl(&scratch, v->ep.url, path);
     if (v->ep.kind == EP_COPILOT) {
@@ -1081,7 +1294,9 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
     HttpReq r = {};
     r.method    = v->method;
     r.url       = url;
-    r.headers   = authheaders(&scratch, &v->ep, v->accept);
+    r.headers   = authheaders(&scratch, &v->ep, v->accept,
+                              v->ep.kind==EP_ANTHROPIC ? v->beta : Str{},
+                              v->session);
     if (v->ep.kind == EP_CHATGPT) {
         r.headers = concat(&scratch, r.headers,
                            chatgptheaders(e, &scratch, &v->ep, v->session, 0));
@@ -1104,13 +1319,15 @@ static void relaysend(Engine *e, Arena scratch, RelayServe *v)
 }
 
 // A served call's path, as an endpoint's: only the API's calls that
-// sessions make, so that the key serves nothing else.
+// sessions make, so that the key serves nothing else. A forget is the
+// built-in model's alone (relayserve).
 static b32 relaypath(Str path, Str method)
 {
     Str p = cut(path, '?').head;
     if (method=="POST") {
         return p=="v1/messages" || p=="v1/chat/completions" ||
-               p=="v1/chat/completions/control" || p=="v1/responses";
+               p=="v1/chat/completions/control" || p=="v1/responses" ||
+               p=="v1/chat/completions/forget";
     } else if (method=="GET") {
         return p=="v1/models" || p=="props";
     }
@@ -1184,11 +1401,15 @@ static void relayservecancel(Engine *e, RelayServe *v)
         webfree(e, v->web);
         v->web = 0;
         relayfinish(v, "cancel", "cancelled");
+    } else if (v->rc) {
+        relaycancel(e, v->rc);  // its HTTP_DONE ends it
     } else if (v->http) {
         os_httpcancel(e->os, v->http);  // its HTTP_DONE ends it
     } else {
         relayrelease(e, v);
         relayfinish(v, "cancel", "cancelled");
+        v->go       = 0;  // admitted but not yet sent: never sent now
+        v->authwait = 0;
     }
 }
 
@@ -1208,6 +1429,7 @@ static EvOut relaydatabegin(Engine *e, Buf *b, HostLink *far, i64 cid, Str origi
 }
 
 static b32 farrelay(HostLink *, Str);
+static b32 farskills(HostLink *);
 
 // A thin engine's web search, run as one of a session's is, but with no
 // session: its records come by relayrecord, its deadline by relaytick.
@@ -1232,7 +1454,7 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
     if (w->service == WEBS_ANTHROPIC) {
         why = webanthropicep(e, &w->arena, &w->ep, &w->model);
     }
-    why = why.len ? why : websend(e, w, scratch);
+    why = why.len ? why : websend(e, w, &scratch);
     if (why.len) {
         relayfinish(v, "connect", why);  // before its arena goes
         webfree(e, w);
@@ -1242,16 +1464,62 @@ static void relaysearch(Engine *e, Arena scratch, RelayServe *v)
     v->webby = os_ticks(e->os) + (w->service==WEBS_ANTHROPIC ? 2*e->minute : e->minute/2);
 }
 
+// A relayed web call's id, which its endpoint may route and cache by.
+static Str relaysession(WebRun *w) { return w->v ? w->v->session : Str{}; }
+
+// A thin engine's page read: the URL, if web_fetch here would read it,
+// as GET as a session's, its response going back as it comes, for the
+// thin engine to judge as its own (webpage). A redirect is the thin
+// engine's to follow, with another.
+static void relayfetch(Engine *e, Arena scratch, RelayServe *v)
+{
+    JsonDoc d   = jsonparse(&scratch, v->body);
+    Str     url = weburl(&scratch, jsonstr(jsonget(d.root, "url")));
+    Str     bad = !url.len ? Str("not a URL web_fetch reads") : webrefuse(url);
+    if (bad.len) {
+        relayfinish(v, "connect", concat(&scratch, "refused there: ", bad));
+        return;
+    }
+    HttpReq r = {};
+    r.method    = "GET";
+    r.url       = webtesturl(e, &scratch, url);
+    r.headers   = webfetchheaders;
+    r.connectms = 15000;
+    r.maxbytes  = 2*(i64)WEB_PDFMAX;  // the thin engine cuts it sooner
+    r.mbox      = e->in;
+    r.id        = v->httpid = ++e->nextid;
+    v->http     = os_http(e->os, &r, scratch);
+    if (!v->http) {
+        v->httpid = 0;
+        relayfinish(v, "connect", os_lasterr(e->os, &scratch));
+    }
+}
+
 // A relayed search ended: its result, as the body of a response.
 static void relaysearched(Engine *e, Arena scratch, RelayServe *v, Str status,
-                          Str text, i32 searches)
+                          Str text, i32 searches, Usage *u, i64 microusd)
 {
-    Buf     b(&scratch, 256 + 2*text.len);
+    Buf     b(&scratch, 512 + 2*text.len);
     JsonOut w = {&b};
     putobject(&w);
     putstrkey(&w, "status", status);
     putstrkey(&w, "text", text);
     putintkey(&w, "searches", searches);
+    if (u) {
+        // Its cost, priced here where the search model is configured
+        putkey(&w, "usage");
+        putobject(&w);
+        putintkey(&w, "in", u->in);
+        putintkey(&w, "out", u->out);
+        putintkey(&w, "cached", u->cached);
+        if (u->written) {
+            putintkey(&w, "written", u->written);
+        }
+        if (microusd >= 0) {
+            putintkey(&w, "microusd", microusd);
+        }
+        putend(&w);
+    }
     putend(&w);
     Str body = finish(&b);
     if (body.len > RELAY_HOLD) {
@@ -1265,6 +1533,100 @@ static void relaysearched(Engine *e, Arena scratch, RelayServe *v, Str status,
     copybytes(v->hold, body.data, body.len);
     v->held    = body.len;
     relayfinish(v, "ok", {});
+}
+
+// A relayed fetch of skill/NAME: that skill's package (skillpack), if
+// it is one of the user's own that this computer shares (ownskills),
+// and to a link, if it shares skills with it. A skill that is the
+// user's alone (hidden) goes only when the window vouches that the
+// user's own /NAME asked for it (invoked), and never over a link.
+static void relayskill(Engine *e, Arena scratch, RelayServe *v)
+{
+    Str          name = cuthead(v->path, 6);
+    b32          far  = !!v->far;
+    Slice<Skill> list = far && !farskills(v->far) ? Slice<Skill>{}
+                                                  : ownskills(e, &scratch, far);
+    Skill       *k    = skillbyname(list, name);
+    if (!k) {
+        relayfinish(v, "connect", concat(&scratch, concat(&scratch, "no skill named ", name),
+                                         " is shared here"));
+        return;
+    } else if (k->hidden && !v->invoked) {
+        Str why = concat(&scratch, name, " is the user's alone: only their own /");
+        relayfinish(v, "connect", concat(&scratch, concat(&scratch, why, name), " fetches it"));
+        return;
+    }
+    // Packed in its own reservation: a file's text may grow six times
+    // as JSON before the package is found too large and cut
+    Region *mem = os_reserve(e->os, 64<<20);
+    if (!mem) {
+        relayfinish(v, "connect", "out of memory");
+        return;
+    }
+    Arena a    = newarena(mem);
+    Str   body = skillpack(e->os, &a, k, SKILL_PACK);
+    if (body.len > RELAY_HOLD) {
+        os_release(e->os, mem);
+        relayfinish(v, "connect", concat(&scratch, name, " is too large to send"));
+        return;
+    }
+    v->status  = 200;
+    v->headers = "Content-Type: application/json\r\n";
+    v->head    = 1;
+    copybytes(v->hold, body.data, body.len);
+    v->held    = body.len;
+    os_release(e->os, mem);
+    relayfinish(v, "ok", {});
+}
+
+// The keys of a thin engine's relay record (relaypartline) that its
+// client passes on in relay.call: all but its number (rid), peer, ts
+// and ev. Only these, as the record is the remote's, which must not
+// name the command, its id, a session to revive, or whose call it is
+// (cid, origin), as the last of keys repeated would.
+static Str relaycallkeys[] = {
+    "session", "endpoint", "anthropic", "kind", "path", "method", "accept",
+    "beta", "model", "readms", "initiator", "interaction", "vision", "keep", "base",
+    "len", "size", "zlen", "part", "parts", "data",
+};
+
+// The relay.call line for part of a thin engine's call, from its relay
+// record (rec), numbered cid by the client, which knows the engine as
+// origin: relaycallkeys of the record, and nothing else of it, but the
+// client's own word that the user's /NAME asked for a skill (invoked).
+static Str relaycallline(Arena *a, Json *rec, i64 cid, Str origin, b32 invoked = 0)
+{
+    Buf     b(a, 1024 + origin.len + jsonstr(jsonget(rec, "data")).len);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "cmd", "relay.call");
+    putintkey(&w, "cid", cid);
+    putstrkey(&w, "origin", origin);
+    for (iz i = 0; i < countof(relaycallkeys); i++) {
+        Json *m = jsonget(rec, relaycallkeys[i]);
+        if (m->type != JSON_MISSING) {
+            putkey(&w, relaycallkeys[i]);
+            putjson(&w, m);
+        }
+    }
+    if (invoked) {
+        putintkey(&w, "invoked", 1);
+    }
+    putend(&w);
+    return finish(&b);
+}
+
+// Whether a relayed call's string is one it may hold and send: short,
+// and with no control characters, as it goes into the request's line or
+// its headers, made with the user's key.
+static b32 relayplain(Str s, iz max)
+{
+    for (iz i = 0; i < s.len; i++) {
+        if (s[i]<0x20 || s[i]==0x7f) {
+            return 0;
+        }
+    }
+    return s.len <= max;
 }
 
 // Part of a thin engine's call, which its client passed on (relay.call)
@@ -1298,7 +1660,12 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
         i64  total = zlen ? zlen : size;
         b32  sound = len>=0 && len<=max && size>=0 && size<=max &&
                      zlen>=0 && zlen<=size+size/8+64 &&
-                     parts>=1 && parts<=total/RELAY_PART+1;
+                     parts>=1 && parts<=total/RELAY_PART+1 &&
+                     relayplain(jsonstr(jsonget(j, "session")), 256) &&
+                     relayplain(jsonstr(jsonget(j, "path")), 4096) &&
+                     relayplain(jsonstr(jsonget(j, "method")), 16) &&
+                     relayplain(jsonstr(jsonget(j, "accept")), 256) &&
+                     relayplain(jsonstr(jsonget(j, "model")), 1024);
         Region *mem = sound ? os_reserve(e->os, (iz)(total + size + len) + (1<<20) + RELAY_HOLD) : 0;
         if (!mem) {
             // Unsound, or no memory for it: answered at once, from
@@ -1328,6 +1695,7 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
         v->path    = clone(&v->arena, jsonstr(jsonget(j, "path")));
         v->method  = clone(&v->arena, jsonstr(jsonget(j, "method")));
         v->accept  = clone(&v->arena, jsonstr(jsonget(j, "accept")));
+        v->beta    = jsonstr(jsonget(j, "beta"))==anbeta ? anbeta : Str{};
         v->model   = clone(&v->arena, jsonstr(jsonget(j, "model")));
         i64 readms = jsonint(jsonget(j, "readms"), 0);
         v->readms  = (i32)(readms>0 && readms<3600000 ? readms : 0);
@@ -1364,14 +1732,26 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
                    jsonflag(jsonget(j, "anthropic"), 0) ? EP_ANTHROPIC : EP_OPENAI;
         b32 known = !kn.len || epkindname(kind)==kn;
         b32 ok   = relayname(name) && endpointconf(e, &v->arena, name, &v->ep) &&
-                   v->ep.name==name && !v->ep.relay.len;
+                   v->ep.name==name && (!v->ep.relay.len || epwindow(e, &v->ep));
         i32 svc  = websearchservice(e);
         v->search = v->path=="search";
-        if (v->search) {
+        v->fetch  = v->path=="fetch";
+        v->skill  = startswith(v->path, "skill/");
+        if (v->skill) {
+            v->invoked = !far && jsonflag(jsonget(j, "invoked"), 0);
+            if (v->method != "GET") {
+                relayfinish(v, "connect", "not a skill's fetch");
+            }
+        } else if (v->search) {
             Str why = svc==WEBS_NONE || svc==WEBS_RELAY ? Str("web search is off here")
                                                         : webunready(e, &scratch);
             if (v->method!="POST" || why.len) {
                 relayfinish(v, "connect", why.len ? why : Str("not a search"));
+            }
+        } else if (v->fetch) {
+            Str why = cfgwebfetch(e->cfg) ? Str{} : Str("reading web pages is off there");
+            if (v->method!="POST" || why.len) {
+                relayfinish(v, "connect", why.len ? why : Str("not a page's read"));
             }
         } else if (!ok) {
             relayfinish(v, "connect", concat(&scratch, "no endpoint here is named ", name));
@@ -1379,6 +1759,14 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
             relayfinish(v, "connect", concat(&scratch, name, " is of another kind here"));
         } else if (!relaypath(v->path, v->method)) {
             relayfinish(v, "connect", "not a call relayed calls may make");
+        } else if (cut(v->path, '?').head == "v1/chat/completions/forget") {
+            if (v->ep.kind != EP_BUILTIN) {
+                relayfinish(v, "connect", "not a call relayed calls may make");
+            } else {
+                // The far session is gone: so is its delta base here
+                Str key = concat(&scratch, concat(&scratch, v->origin, " "), v->session);
+                relaydropbase(e, key);
+            }
         }
     }
     if (!v || v->done || part!=v->got) {
@@ -1403,6 +1791,12 @@ static void relayserve(Engine *e, Arena scratch, Json *j, i64 cid, Str origin,
     }
     if (v->search) {
         relaysearch(e, scratch, v);
+        return;
+    } else if (v->fetch) {
+        relayfetch(e, scratch, v);
+        return;
+    } else if (v->skill) {
+        relayskill(e, scratch, v);
         return;
     }
     Str p = cut(v->path, '?').head;
@@ -1463,7 +1857,11 @@ static b32 relayrecord(Engine *e, Arena scratch, Record r)
         }
         if (v->held+r.data.len > RELAY_HOLD) {
             // Its client takes it too slowly: let it go, as lost
-            os_httpcancel(e->os, v->http);
+            if (v->rc) {
+                relaycancel(e, v->rc);
+            } else {
+                os_httpcancel(e->os, v->http);
+            }
             relayfinish(v, "lost", "the relayed response was taken too slowly");
             break;
         }
@@ -1471,8 +1869,13 @@ static b32 relayrecord(Engine *e, Arena scratch, Record r)
         v->held += r.data.len;
         break;
     case HTTP_DONE: {
-        os_httpfree(e->os, v->http);
+        if (v->rc) {
+            relayfree(e, v->rc);
+        } else {
+            os_httpfree(e->os, v->http);
+        }
         v->http   = 0;
+        v->rc     = 0;
         v->httpid = 0;
         if (v->slot==SLOT_HELD && contains(finish(&v->errbody), "Context size has been exceeded")) {
             // As fail does for a session's: llama.cpp's shared pool is full
@@ -1509,14 +1912,15 @@ static b32 relayemit(Engine *e, Str line, RelayServe *v = 0)
     return 1;
 }
 
-static Str relaypart(Engine *e, Arena *a, RelayCall *c)
+// The relay record of c's next part, of at most part bytes, at time ts:
+// the first also says what the call is, in the keys relaycallkeys names.
+static Str relaypartline(Arena *a, RelayCall *c, iz part, i64 ts)
 {
-    iz    part = e->relay->part;
     iz    off  = (iz)c->sent * part;
     iz    n    = c->data.len-off<part ? c->data.len-off : part;
     Str   data = base64(a, Str(c->data.data+off, n));
     Buf   b(a, 1024 + data.len + c->sid.len + c->path.len + c->model.len);
-    EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_RELAY);
+    EvOut w = evbegin(&b, {}, 0, ts, EV_RELAY);
     putintkey(&w.json, "rid", (i64)c->id);
     putintkey(&w.json, "peer", c->peer);
     if (!c->sent) {
@@ -1527,6 +1931,9 @@ static Str relaypart(Engine *e, Arena *a, RelayCall *c)
         putstrkey(&w.json, "path", c->path);
         putstrkey(&w.json, "method", c->method);
         putstrkey(&w.json, "accept", c->accept);
+        if (c->beta.len) {
+            putstrkey(&w.json, "beta", c->beta);
+        }
         putstrkey(&w.json, "model", c->model);
         putintkey(&w.json, "readms", c->readms);
         if (c->hint.initiator.len) {
@@ -1554,6 +1961,11 @@ static Str relaypart(Engine *e, Arena *a, RelayCall *c)
     putintkey(&w.json, "parts", c->parts);
     putstrkey(&w.json, "data", data);
     return evend(&w);
+}
+
+static Str relaypart(Engine *e, Arena *a, RelayCall *c)
+{
+    return relaypartline(a, c, e->relay->part, os_time(e->os));
 }
 
 static Str relayout(Engine *e, Arena *a, RelayServe *v, Str key)
@@ -1611,7 +2023,7 @@ static b32 relayserveout(Engine *e, Arena scratch, RelayServe *v)
         if (!relayemit(e, relayout(e, &a, v, "body"), v)) return 0;
         iz n = v->held<RELAY_PART ? v->held : (iz)RELAY_PART;
         v->held -= n;
-        copybytes(v->hold, v->hold+n, v->held);  // memmove
+        if (v->held) __builtin_memmove(v->hold, v->hold+n, (uz)v->held);  // overlaps
     }
     if (v->done && !v->finished) {
         if (!relayemit(e, relayout(e, &scratch, v, "done"), v)) return 0;
@@ -1674,7 +2086,7 @@ static void relaytick(Engine *e, Arena scratch)
     }
     for (RelayServe **p = &r->serves; *p;) {
         RelayServe *v = *p;
-        if (v->finished && !v->http && !v->web && v->slot==SLOT_NONE) {
+        if (v->finished && !v->http && !v->rc && !v->web && v->slot==SLOT_NONE) {
             *p = v->next;
             os_release(e->os, v->mem);
         } else {
@@ -1696,7 +2108,7 @@ static i64 relaynext(Engine *e, i64 now)
     i64 next = I64MAX;
     for (RelayServe *v = r->serves; v; v = v->next) {
         work |= v->go || v->queued || v->sent || v->head || v->held ||
-                (v->done && !v->finished) || (v->finished && !v->http && !v->web);
+                (v->done && !v->finished) || (v->finished && !v->http && !v->rc && !v->web);
         next  = v->web && v->webby<next ? v->webby : next;
     }
     if (!work) {
@@ -1708,11 +2120,13 @@ static i64 relaynext(Engine *e, i64 now)
 
 // The offer: this engine's models, as a thin engine may relay them
 
-// Whether an offer has an endpoint: one with a URL of its own.
+// Whether an offer has an endpoint: one with a URL of its own, or the
+// built-in model that this computer's window runs.
 static b32 relayoffers(Engine *e, Arena scratch, Str name)
 {
     Endpoint ep = {};
-    return relayname(name) && endpointconf(e, &scratch, name, &ep) && !ep.relay.len;
+    return relayname(name) && endpointconf(e, &scratch, name, &ep) &&
+           (!ep.relay.len || epwindow(e, &ep));
 }
 
 // A model's settings for an offer, into w, flattened through like.
@@ -1767,14 +2181,58 @@ static void relaymodelput(Engine *e, JsonOut *w, Arena scratch, Str name)
     putend(w);
 }
 
+// Whether a model offered at ep comes before x's model k, in the order
+// relaywindowmodels goes.
+static b32 relayseenbefore(Engine *e, Endpoint *ep, RelayEp *x, iz k)
+{
+    for (RelayPeer *q = e->relay->peers; q; q = q->next) {
+        for (iz n = 0; !q->gone && n < q->eps.len; n++) {
+            RelayEp *y = &q->eps[n];
+            if (!(y->name==ep->relay) || y->kind!=ep->kind) {
+                continue;
+            }
+            for (iz m = 0; m < y->models.len; m++) {
+                if (y==x && m==k) {
+                    return 0;
+                } else if (y->models[m] == x->models[k]) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// The built-in model's names at ep, as the windows here offered them,
+// each once, into w: no listing of it is kept (the window lists it), and
+// nothing is allocated, as w may be growing over scratch.
+static void relaywindowmodels(Engine *e, JsonOut *w, Endpoint *ep)
+{
+    for (RelayPeer *p = e->relay->peers; p; p = p->next) {
+        for (iz i = 0; !p->gone && i < p->eps.len; i++) {
+            RelayEp *x = &p->eps[i];
+            if (!(x->name==ep->relay) || x->kind!=ep->kind) {
+                continue;
+            }
+            for (iz k = 0; k < x->models.len; k++) {
+                if (!relayseenbefore(e, ep, x, k)) {
+                    putstr(w, x->models[k]);
+                }
+            }
+        }
+    }
+}
+
 // An offer, for relay.offer, into w: each endpoint that has a URL of its
 // own, its settings that a thin engine needs, and the models its last
 // listing gave, but never its URL or key; each [model] section flattened
 // through like, and for each offered endpoint whose chain differs there,
 // its ENDPOINT/MODEL too, as like no longer joins the two; the defaults;
-// whether it searches; and own, a hostlink's token, for the sessions it
-// made alone.
-static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own)
+// whether it searches, and reads pages; the user's own skills it shares
+// (ownskills), by name and description; and for a hostlink (link), own,
+// its token, for the sessions it made alone. Scanning skills takes some
+// scratch.
+static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own, HostLink *link)
 {
     Config *cfg = e->cfg;
     putobject(w);
@@ -1786,6 +2244,28 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own)
     Str dmo = trim(cfgget(cfg, "", "", "model", 0));
     Str web = trim(cfgget(cfg, "web", "", "search", 0));
     putintkey(w, "search", web.len && !(web=="none"));
+    putintkey(w, "fetch", cfgwebfetch(cfg));
+
+    // None for a container with no network (farskills), and for any
+    // hostlink none of the user's alone: only /NAME invokes those
+    if (!link || farskills(link)) {
+        Arena        a    = scratch;
+        Slice<Skill> list = ownskills(e, &a, link != 0);
+        if (list.len) {
+            putkey(w, "skills");
+            putarray(w);
+            for (iz i = 0; i < list.len; i++) {
+                putobject(w);
+                putstrkey(w, "name", list[i].name);
+                putstrkey(w, "description", list[i].desc);
+                if (list[i].hidden) {
+                    putintkey(w, "hidden", 1);
+                }
+                putend(w);
+            }
+            putend(w);
+        }
+    }
 
     b32 named = 0;
     putkey(w, "endpoints");
@@ -1798,18 +2278,38 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own)
         }
         endpointconf(e, &a, s->name, &ep);
         Url u     = parseurl(ep.url);
-        b32 local = u.ok && localhost(u.host);
+        b32 local = (u.ok && localhost(u.host)) || epwindow(e, &ep);
         named |= s->name == dep;
         putobject(w);
         putstrkey(w, "name", s->name);
         putstrkey(w, "kind", epkindname(ep.kind));
+        if (ep.kind==EP_ANTHROPIC && !local && u.ok &&
+                equalfold(u.host, "api.anthropic.com")) {
+            // Its requests may define tools inline (inlineok)
+            putkey(w, "betas");
+            putarray(w);
+            putstr(w, anbeta);
+            putend(w);
+        }
         for (iz i = 0; i < countof(relayepkeys); i++) {
-            putstrkey(w, relayepkeys[i],
-                      trim(cfgget(cfg, "endpoint", s->name, relayepkeys[i], local)));
+            // In plain seconds, as an older engine reads them (#59)
+            Str v = trim(cfgget(cfg, "endpoint", s->name, relayepkeys[i], local));
+            Buf p(&a, v.len+16);
+            for (Str rest = v; rest.len;) {
+                Str word = cfgnextword(&rest);
+                if (word.len) {
+                    print(&p, p.len ? Str(" ") : Str(""));
+                    print(&p, secsplain(&a, word));
+                }
+            }
+            putstrkey(w, relayepkeys[i], finish(&p));
         }
         putkey(w, "models");
         putarray(w);
         Str *list = upsert(&e->listings, ep.url, (Arena *)0);
+        if (epwindow(e, &ep) && !(list && list->len)) {
+            relaywindowmodels(e, w, &ep);
+        }
         for (Str rest = list ? *list : Str{}; rest.len;) {
             Cut c = cut(rest, '\n');
             if (c.head.len) {
@@ -1867,12 +2367,12 @@ static void relayofferput(Engine *e, JsonOut *w, Arena scratch, Str own)
 // offer: the reply's offer, for a client to pass on as relay.offer.
 static void cmdoffer(Engine *e, Arena scratch, i64 id)
 {
-    Arena work = carve(&scratch, (iz)1<<20);
+    Arena work = carve(&scratch, (iz)16<<20);  // skills scanned too
     Buf   b(&scratch, 1<<16);
     EvOut w = evbegin(&b, {}, 0, os_time(e->os), EV_REPLY);
     putintkey(&w.json, "id", id);
     putintkey(&w.json, "ok", 1);
     putkey(&w.json, "offer");
-    relayofferput(e, &w.json, work, {});
+    relayofferput(e, &w.json, work, {}, 0);
     emit(e, evend(&w));
 }

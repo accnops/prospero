@@ -51,13 +51,17 @@ enum : i32 {
     FILE_ATTRIBUTE_REPARSE_POINT      = 0x400,
     FILE_BEGIN                        = 0,
     FILE_FLAG_BACKUP_SEMANTICS        = 0x02000000,
+    FILE_FLAG_OPEN_REPARSE_POINT      = 0x00200000,
     FILE_SHARE_ALL                    = 7,
     FILE_TYPE_DISK                    = 1,
     FILE_TYPE_CHAR                    = 2,
     FIND_FIRST_EX_LARGE_FETCH         = 2,
+    FSCTL_GET_REPARSE_POINT           = 0x000900a8,
+    MAXIMUM_REPARSE_DATA_BUFFER_SIZE  = 16*1024,
     FindExInfoBasic                   = 1,
     FindExInfoStandard                = 0,
     FindExSearchNameMatch             = 0,
+    FILE_READ_ATTRIBUTES              = 0x80,
     GENERIC_READ                      = (i32)0x80000000,
     GENERIC_WRITE                     = 0x40000000,
     GetFileExInfoStandard             = 0,
@@ -65,6 +69,7 @@ enum : i32 {
     INVALID_FILE_ATTRIBUTES           = -1,
     IO_REPARSE_TAG_NAME_SURROGATE     = 0x20000000,  // symlinks, junctions
     MEM_COMMIT                        = 0x1000,
+    MEM_DECOMMIT                      = 0x4000,
     MEM_RELEASE                       = 0x8000,
     MEM_RESERVE                       = 0x2000,
     MOVEFILE_REPLACE_EXISTING         = 1,
@@ -101,6 +106,7 @@ enum : i32 {
     SEM_NOGPFAULTERRORBOX             = 0x0002,
     SEM_NOOPENFILEERRORBOX            = 0x8000,
     STARTF_USESTDHANDLES              = 0x100,
+    STARTF_FORCEOFFFEEDBACK           = 0x80,
     STD_INPUT_HANDLE                  = -10,
     STD_OUTPUT_HANDLE                 = -11,
     ATTACH_PARENT_PROCESS             = -1,
@@ -264,6 +270,8 @@ W32(uz,     CreateFileW(c16 *, i32, i32, uz, i32, i32, uz));
 W32(uz,     CreateThread(uz, iz, u32 (__stdcall *)(void *), void *, i32,
                          i32 *));
 W32(b32,    DeleteFileW(c16 *));
+W32(b32,    DeviceIoControl(uz, i32, void *, i32, void *, i32, i32 *,
+                            Overlapped *));
 W32(void,   EnterCriticalSection(CriticalSection *));
 W32(void,   ExitProcess[[noreturn]](i32));
 W32(b32,    FileTimeToSystemTime(Filetime *, Systemtime *));
@@ -316,6 +324,8 @@ W32(void,   Sleep(i32));
 W32(u32,    GetTickCount());
 W32(b32,    AttachConsole(i32));
 W32(b32,    FreeConsole());
+W32(u32,    GetConsoleProcessList(u32 *, u32));
+W32(i32,    GetCurrentProcessId());  // again below, where the rest are
 W32(b32,    GenerateConsoleCtrlEvent(i32, i32));
 W32(b32,    SetConsoleCtrlHandler(uz, b32));
 W32(b32,    SetStdHandle(i32, uz));
@@ -408,6 +418,15 @@ extern "C" __attribute((used)) i32 memcmp(void const *a, void const *b, uz len)
     }
     return 0;
 }
+
+// For libunabashed, which takes it from its host. In asm, since GCC
+// turns a plain loop into a call to strlen, itself.
+extern "C" __attribute((used)) uz strlen(char const *s)
+{
+    uz n = (uz)-1;
+    __asm volatile ("repne scasb" : "+D"(s), "+c"(n) : "a"(0) : "memory");
+    return ~n - 1;
+}
 #endif
 
 struct Os {
@@ -426,6 +445,13 @@ struct Os {
     i32  (__stdcall *presize)(uz, u32);
     void (__stdcall *pclose)(uz);
     i32  (__stdcall *prelease)(uz);
+    // Set{Thread,Process}Information, from Windows 8 on, else null: the
+    // GUI's power throttling (os_guithreadfast, os_guibusy)
+    b32  (__stdcall *setthreadinfo)(uz, i32, void *, u32);
+    b32  (__stdcall *setprocinfo)(uz, i32, void *, u32);
+    // K32GetProcessMemoryInfo, from Windows 7 on, else psapi.dll's
+    // GetProcessMemoryInfo, else null: os_memstat
+    b32  (__stdcall *meminfo)(uz, void *, u32);
     i32             breakaway;  // a creation flag: tools leave our job
     b32             jobless;    // tools run without jobs (jobcheck)
     i32             warned;     // atomic: jobless was reported
@@ -501,7 +527,7 @@ static void os_arenafault(Str msg)
 #endif
 
 // Reservations are committed on demand, a page at a time at minimum.
-static Region *os_reserve(Os *, iz cap)
+static Region *os_reserve(Os *, iz cap, char const *file, i32 line)
 {
     iz    page = 1<<12;
     byte *p    = VirtualAlloc(0, cap, MEM_RESERVE, PAGE_NOACCESS);
@@ -517,6 +543,7 @@ static Region *os_reserve(Os *, iz cap)
     r->base      = p + hdr;
     r->cap       = cap - hdr;
     r->committed = page - hdr;
+    regionlink(r, file, line);
     return r;
 }
 
@@ -530,16 +557,71 @@ static b32 os_commit(Region *r, iz upto)
     if (!VirtualAlloc((uz)beg, len, MEM_COMMIT, PAGE_READWRITE)) {
         return 0;
     }
-    r->committed = upto;
+    regioncommitted(r, upto);
     return 1;
+}
+
+static void os_decommit(Region *r, iz keep)
+{
+    if (keep >= r->committed) {
+        return;
+    }
+    uz    page = 1<<12;
+    byte *lo   = (byte *)((uz)(r->base + keep + page - 1) & -page);
+    byte *hi   = r->base + r->committed;
+    if (lo < hi) {  // never a size of 0, which means the whole reservation
+#if PROSPERO_ARENACHECK
+        arenaforget(lo, hi);
+#endif
+        VirtualFree((uz)lo, hi - lo, MEM_DECOMMIT);
+    }
+    regioncommitted(r, keep);
 }
 
 static void os_release(Os *, Region *r)
 {
+    regionunlink(r);
 #if PROSPERO_ARENACHECK
     arenaforget(r, r->base+r->cap);
 #endif
     VirtualFree((uz)r, 0, MEM_RELEASE);
+}
+
+// PROCESS_MEMORY_COUNTERS_EX2, whose last two fields came with Windows
+// 10 1809: before that, the call takes it only up to privws.
+struct W32MemCounters {
+    u32 cb;
+    u32 faults;
+    uz  peakws;
+    uz  ws;
+    uz  quota[4];
+    uz  pagefile;
+    uz  peakpagefile;
+    uz  priv;
+    uz  privws;
+    u64 sharedcommit;
+};
+
+static MemStat os_memstat(Os *os, Arena)
+{
+    MemStat r = {-1, -1};
+    if (!os->meminfo) {
+        return r;
+    }
+    W32MemCounters m = {};
+    m.cb = sizeof(m);
+    if (os->meminfo(GetCurrentProcess(), &m, m.cb)) {
+        r.commit   = (i64)m.priv;
+        r.resident = (i64)m.privws;
+        return r;
+    }
+    m = {};
+    m.cb = (u32)((byte *)&m.privws - (byte *)&m);
+    if (os->meminfo(GetCurrentProcess(), &m, m.cb)) {
+        r.commit   = (i64)m.priv;
+        r.resident = (i64)m.ws;  // shared pages too, for want of better
+    }
+    return r;
 }
 
 
@@ -869,7 +951,8 @@ static Dirent *os_list(Os *, Arena *a, Str path)
     return head;
 }
 
-static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max)
+static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max,
+                          void (*beat)(void *), void *ctx)
 {
     Listing r = {};
     if (!path.len || hasnul(path)) {
@@ -903,6 +986,9 @@ static Listing os_listall(Os *, Arena *a, Str path, b32 dirs, iz max)
     }
     r.ok = 1;
     do {
+        if (beat) {
+            beat(ctx);
+        }
         c16 *name = fd.name;
         if (name[0]=='.' && (!name[1] || (name[1]=='.' && !name[2]))) {
             continue;
@@ -1048,6 +1134,25 @@ static Str os_getenv(Os *, Arena *a, Str name)
         }
         a->beg = out;  // grew meanwhile: retry
     }
+}
+
+static BashExe os_bash(Os *os, Arena *a)
+{
+    BashExe r = {};
+    #if PROSPERO_UNABASHED
+    r.exe     = os_exepath(os, a);
+    r.exports = 1;  // ub_exit.delta, 0.7.0 on (bashhost)
+    #else
+    (void)os;
+    (void)a;
+    #endif
+    return r;
+}
+
+static b32 os_canenter(Os *, Arena scratch, Str dir)
+{
+    if (!dir.len || hasnul(dir)) return 0;
+    return statwide(widepath(&scratch, dir).data).type == STAT_DIR;
 }
 
 static Str os_exepath(Os *, Arena *a)
@@ -1197,6 +1302,11 @@ static void os_logclose(Os *, iz log)
     CloseHandle((uz)log);
 }
 
+static b32 os_logprivate(Os *, iz)
+{
+    return 1;
+}
+
 
 // More files and the environment
 
@@ -1287,6 +1397,114 @@ static iz os_stdin(Os *os, u8 *buf, iz len)
 // GetFullPathNameW, with its short (8.3) names spelled out. Results drop
 // the \\?\ prefix: "C:\x", "\\h\s\x".
 static Str os_hostids(Os *, Arena *) { return {}; }
+
+// Walk the path a component at a time, opening each as itself, never
+// what it links to, and through each symlink or junction to its target,
+// as the system would, at most LINKFAR_HOPS of them.
+static b32 os_linkfar(Os *, Arena scratch, Str path)
+{
+    enum { LINKFAR_HOPS = 32 };
+    if (hasnul(path)) {
+        return 0;  // names nothing
+    }
+    Str16 p    = widepath(&scratch, path);
+    i32   hops = 0;
+    u8   *buf  = (u8 *)alloc<u32>(&scratch, MAXIMUM_REPARSE_DATA_BUFFER_SIZE/4);
+    for (b32 again = 1; again;) {
+        again = 0;
+        if (!diskpath(p)) {
+            return 1;  // \\?\UNC\, \\.\: off the disks
+        }
+        for (iz i = rootlen(p); i < p.len;) {
+            iz end = i;
+            for (; end<p.len && p.data[end]!='\\'; end++) {}
+            Arena tmp = scratch;
+            c16  *pre = alloc<c16>(&tmp, end+1);
+            copybytes(pre, p.data, end*(iz)sizeof(c16));
+            uz h = CreateFileW(
+                pre, 0, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, 0
+            );
+            if (h == INVALID_HANDLE_VALUE) {
+                return 0;  // missing or shut: nothing opens past it
+            }
+            FileInfo fi = {};
+            b32      ok = GetFileInformationByHandle(h, &fi);
+            if (!ok || !(fi.attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                CloseHandle(h);
+                i = end + 1;
+                continue;
+            }
+            i32 got = 0;
+            ok = DeviceIoControl(
+                h, FSCTL_GET_REPARSE_POINT, 0, 0,
+                buf, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &got, 0
+            );
+            CloseHandle(h);
+            Reparse t = ok ? reparsedata(buf, got) : Reparse{{}, REPARSE_ODDLINK, 0};
+            if (t.kind == REPARSE_NOTLINK) {
+                i = end + 1;
+                continue;
+            } else if (t.kind!=REPARSE_LINK || ++hops>LINKFAR_HOPS) {
+                return 1;
+            }
+            p = linkpath(&scratch, {p.data, end}, t, {p.data+end, p.len-end});
+            if (!p.data) {
+                return 1;
+            }
+            again = 1;
+            break;
+        }
+    }
+    return 0;
+}
+
+// Each part opened as itself (FILE_FLAG_OPEN_REPARSE_POINT): a reparse
+// point that is a link, or one that can't be told, is a link; others
+// (dedup, cloud placeholders) are not.
+static b32 os_haslink(Os *, Arena scratch, Str path, iz from)
+{
+    if (hasnul(path) || from<0) {
+        return 0;
+    }
+    u8 *buf = (u8 *)alloc<u32>(&scratch, MAXIMUM_REPARSE_DATA_BUFFER_SIZE/4);
+    for (iz end = from; end <= path.len; end++) {
+        b32 sep = end<path.len && (path[end]=='/' || path[end]=='\\');
+        if ((end<path.len && !sep) || end==from ||
+                path[end-1]=='/' || path[end-1]=='\\') {
+            continue;
+        }
+        Arena tmp = scratch;
+        Str16 p   = widepath(&tmp, takehead(path, end));
+        if (!diskpath(p)) {
+            return 1;  // \\?\UNC\, \\.\: off the disks
+        }
+        uz h = CreateFileW(
+            p.data, 0, FILE_SHARE_ALL, 0, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT, 0
+        );
+        if (h == INVALID_HANDLE_VALUE) {
+            return 0;  // missing or shut: nothing opens past it
+        }
+        FileInfo fi = {};
+        b32      ok = GetFileInformationByHandle(h, &fi);
+        if (!ok || !(fi.attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(h);
+            continue;
+        }
+        i32 got = 0;
+        ok = DeviceIoControl(
+            h, FSCTL_GET_REPARSE_POINT, 0, 0,
+            buf, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &got, 0
+        );
+        CloseHandle(h);
+        Reparse t = ok ? reparsedata(buf, got) : Reparse{{}, REPARSE_ODDLINK, 0};
+        if (t.kind != REPARSE_NOTLINK) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static Str os_realpath(Os *os, Arena *a, Str path)
 {
@@ -1470,6 +1688,7 @@ static Str os_lasterr(Os *, Arena *a)
 
 enum : iz {
     PROC_TAILMAX  = 1<<12,
+    PROC_TAILUS   = 50000,         // a tail at most this often
     PROC_BUFLEN   = 1<<16,
     PROC_QUEUEMAX = (iz)64 << 20,  // bytes waiting for a child's input
 };
@@ -1520,6 +1739,7 @@ struct Proc {
     u8         tail[PROC_TAILMAX];
     u8         msg[8+PROC_TAILMAX];
     u8         buf[PROC_BUFLEN];
+    uz         stopev;    // Spawn.stopevent: what a soft stop sets
 };
 
 // How tools get jobs, decided once at startup: Windows 8 and later nest
@@ -1585,6 +1805,9 @@ static void procrelease(Proc *p)
             CloseHandle((uz)p->stop.h[0]);
             HeapFree(GetProcessHeap(), 0, p->ring);
         }
+        if (p->stopev) {
+            CloseHandle(p->stopev);
+        }
         HeapFree(GetProcessHeap(), 0, p);
     }
 }
@@ -1599,16 +1822,50 @@ static void put32(u8 *dst, i32 v)
     __builtin_memcpy(dst, &v, 4);
 }
 
+// The output's last bytes so far, as PROC_TAIL.
+static void posttail(Proc *p)
+{
+    iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
+    put64(p->msg, p->total);
+    for (iz i = 0; i < len; i++) {
+        p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
+    }
+    mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+}
+
+static b32 outpipe(Os *, Arena, uz *, uz *);
+static i32 outread(uz, Overlapped *, b32 *, u8 *, i32, i32);
+
+// The reader of a child's output: to its file, and its tail to the
+// mailbox at most every PROC_TAILUS. Output read within that of the
+// last tail is owed: it goes once the time is up if nothing more comes
+// meanwhile, so that a command gone quiet shows its last lines. The
+// pipe reads overlapped (outpipe), for a wait that ends with output or
+// with the time.
 static void procreader(void *arg)
 {
-    Proc *p    = (Proc *)arg;
-    i64   last = 0;
-    b32   kept = 1;  // still writing to the file
-    Os    os   = {};
+    Proc      *p       = (Proc *)arg;
+    i64        last    = 0;
+    b32        kept    = 1;  // still writing to the file
+    b32        owed    = 0;  // read since the last tail
+    b32        pending = 0;  // a read waits
+    Overlapped ov      = {};
+    Os         os      = {};
     QueryPerformanceFrequency(&os.freq);
+    ov.event = CreateEventW(0, 1, 0, 0);  // if none, the pipe signals
     for (;;) {
-        i32 n = 0;
-        if (!ReadFile(p->pipe, p->buf, PROC_BUFLEN, &n, 0) || !n) {
+        i32 ms = -1;
+        if (owed) {
+            i64 left = last + PROC_TAILUS - os_ticks(&os);
+            ms = left>0 ? (i32)((left+999)/1000) : 0;
+        }
+        i32 n = outread(p->pipe, &ov, &pending, p->buf, PROC_BUFLEN, ms);
+        if (n < 0) {
+            last = os_ticks(&os);
+            owed = 0;
+            posttail(p);
+            continue;
+        } else if (!n) {
             break;
         }
         if (kept) {
@@ -1630,15 +1887,14 @@ static void procreader(void *arg)
             p->tail[p->tailpos++ & (PROC_TAILMAX-1)] = p->buf[i];
         }
         i64 now = os_ticks(&os);
-        if (now-last >= 50000) {
+        owed = now-last < PROC_TAILUS;
+        if (!owed) {
             last = now;
-            iz len = p->total<PROC_TAILMAX ? (iz)p->total : PROC_TAILMAX;
-            put64(p->msg, p->total);
-            for (iz i = 0; i < len; i++) {
-                p->msg[8+i] = p->tail[(p->tailpos - len + i) & (PROC_TAILMAX-1)];
-            }
-            mailpost(p->mbox, PROC_TAIL, p->id, {p->msg, 8+len}, 0);
+            posttail(p);
         }
+    }
+    if (ov.event) {
+        CloseHandle(ov.event);
     }
     CloseHandle(p->pipe);
     CloseHandle(p->file);
@@ -1731,9 +1987,14 @@ static void procwaiter(void *arg)
     i32   code = -1;
     WaitForSingleObject(p->process, INFINITE);
     GetExitCodeProcess(p->process, &code);
+    i32 sig = 0;
+    if ((u32)code>>16 == 0xe055) {  // a signal death, as bashhost exits
+        sig  = (code & 255) - 128;
+        code = -1;
+    }
     u8 msg[8];
     put32(msg, code);
-    put32(msg+4, 0);
+    put32(msg+4, sig);
     mailpost(p->mbox, PROC_EXIT, p->id, {msg, 8}, 1);
     procrelease(p);
 }
@@ -1862,7 +2123,7 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
     }
     uz    pr = 0, pw = 0, ir = 0, iw = 0;
     Event wake = {};
-    ok = ok && CreatePipe(&pr, &pw, 0, 1<<16) &&
+    ok = ok && (io ? CreatePipe(&pr, &pw, 0, 1<<16) : outpipe(os, scratch, &pr, &pw)) &&
          (!io || (CreatePipe(&ir, &iw, 0, 1<<16) && os_eventinit(&wake))) &&
          (io || !sp->holdin || CreatePipe(&ir, &iw, 0, 1<<16));
     if (ok && job) {
@@ -1885,7 +2146,7 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
     ProcessInfo pi = {};
     StartupInfo si = {};
     si.cb     = sizeof(si);
-    si.flags  = STARTF_USESTDHANDLES;
+    si.flags  = STARTF_USESTDHANDLES | STARTF_FORCEOFFFEEDBACK;  // no busy cursor
     si.input  = ir ? ir : nul;
     si.output = pw;
     si.error  = !io ? pw : file ? file : nul;
@@ -1928,6 +2189,19 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
     } else if (!job) {
         joblesswarn(os);
     }
+    // Made before it runs, which opens it as it starts; none if the
+    // name is taken, so that no one else's event stops it
+    uz stopev = 0;
+    if (sp->stopevent) {
+        Buf name(&scratch, 64);
+        print(&name, "Local\\prospero-stop-");
+        print(&name, (i64)pi.pid);
+        stopev = CreateEventW(0, 1, 0, towide(&scratch, finish(&name)).data);
+        if (stopev && GetLastError()==ERROR_ALREADY_EXISTS) {
+            CloseHandle(stopev);
+            stopev = 0;
+        }
+    }
     ResumeThread(pi.thread);
     CloseHandle(pi.thread);
 
@@ -1937,10 +2211,12 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
         killproc(job, pi.process);
         CloseHandle(pi.process);
         closeall(mine, countof(mine));
+        if (stopev) CloseHandle(stopev);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
     p->refs     = io ? 4 : 3;
+    p->stopev   = stopev;
     p->job      = job;
     p->pid      = pi.pid;
     p->process  = pi.process;
@@ -1962,6 +2238,7 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
         if (io) {
             DeleteCriticalSection((CriticalSection *)p->lock.opaque);
         }
+        if (stopev) CloseHandle(stopev);
         HeapFree(heap, 0, p);
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -1970,6 +2247,7 @@ static Proc *spawnproc(Os *os, Spawn *sp, Arena scratch, b32 io)
     if (!os_thread(os, procwaiter, p)) {
         killproc(job, pi.process);  // the reader then finishes
         closeall(input, countof(input));
+        p->input = 0;  // closed just now, not again by procrelease
         if (io) procrelease(p);  // the writer's
         procrelease(p);  // the waiter's
         procrelease(p);  // the caller's
@@ -2061,6 +2339,20 @@ static void ctrlbreak(Os *os, Proc *p)
         return;
     }
     EnterCriticalSection(&os->console);
+    // Back afterward to another process of this console, not the parent,
+    // which may be on none (started from Explorer, or exited): and if no
+    // other is on it, freeing it would destroy it, so not this way
+    u32 pids[16];
+    u32 n     = GetConsoleProcessList(pids, countof(pids));
+    u32 self  = (u32)GetCurrentProcessId();
+    u32 other = 0;
+    for (u32 i = 0; i<n && i<countof(pids) && !other; i++) {
+        other = pids[i]!=self && pids[i]!=(u32)p->pid ? pids[i] : 0;
+    }
+    if (n && !other) {
+        LeaveCriticalSection(&os->console);
+        return;
+    }
     b32 con[3] = {};
     for (i32 fd = 0; fd < 3; fd++) {
         con[fd] = GetConsoleMode(os->std[fd], &mode);
@@ -2072,7 +2364,7 @@ static void ctrlbreak(Os *os, Proc *p)
         FreeConsole();
         SetConsoleCtrlHandler(0, 0);
     }
-    b32 back = had && AttachConsole(ATTACH_PARENT_PROCESS);
+    b32 back = had && AttachConsole((i32)other);
     for (i32 fd = 0; fd < 3; fd++) {
         if (con[fd] && back) {
             c16 *name = fd ? (c16 *)u"CONOUT$" : (c16 *)u"CONIN$";
@@ -2089,6 +2381,8 @@ static void os_kill(Os *os, Proc *p, b32 hard)
 {
     if (hard) {
         killproc(p->job, p->process);
+    } else if (p->stopev) {
+        SetEvent(p->stopev);
     } else {
         ctrlbreak(os, p);
     }
@@ -2568,6 +2862,12 @@ static b32 os_ptyresize(Os *os, Proc *p, PtySize z)
 // such as w64devkit's sh.exe, or Git's bash.exe, starts the real shell
 // as its child and waits. That comes within moments of the root, and
 // nothing typed at the shell's prompt comes so soon.
+// ConPTY keeps the console's modes to itself
+static i32 os_ptymode(Os *, Proc *)
+{
+    return PTY_UNKNOWN;
+}
+
 static b32 os_ptybusy(Os *, Proc *p)
 {
     enum { SHELLTIME = 200*10000 };  // 200 ms
@@ -2633,6 +2933,7 @@ enum : i32 {
     FILE_FLAG_OVERLAPPED          = 0x40000000,
     OWNER_SECURITY_INFORMATION    = 1,
     PIPE_ACCESS_DUPLEX            = 3,
+    PIPE_ACCESS_INBOUND           = 1,
     PIPE_REJECT_REMOTE_CLIENTS    = 8,
     PIPE_UNLIMITED_INSTANCES      = 255,
     SECURITY_IDENTIFICATION       = 1 << 16,
@@ -2996,6 +3297,66 @@ static Str os_endpoint(Os *os, Arena *a, Str statedir, Str name)
     u8 *out = allocbytes(a, r.len);
     __builtin_memmove(out, r.data, (uz)r.len);
     return {out, r.len};
+}
+
+// A child's output pipe, as CreatePipe makes one (a named pipe of a
+// name of its own, one instance, the default security), but read
+// overlapped (outread), so that procreader can wait for output with a
+// timeout, which an anonymous pipe cannot. The name is unguessable and
+// its first instance is ours, or none is made; remote clients are
+// refused where that exists (Vista on), and only this end can read.
+// The child's end is an ordinary handle, as CreatePipe's write end.
+static b32 outpipe(Os *os, Arena scratch, uz *r, uz *w)
+{
+    Buf b(&scratch, 96);
+    print(&b, "\\\\.\\pipe\\prospero-out-");
+    print(&b, (i64)GetCurrentProcessId());
+    putbyte(&b, '-');
+    printhex(&b, os_random(os), 16);
+    c16 *name = towide(&scratch, finish(&b)).data;
+    i32  open = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    uz   rh   = INVALID_HANDLE_VALUE;
+    for (i32 mode = PIPE_REJECT_REMOTE_CLIENTS;; mode = 0) {
+        rh = CreateNamedPipeW(name, open, mode, 1, 1<<16, 1<<16, 0, 0);
+        if (rh!=INVALID_HANDLE_VALUE || !mode || GetLastError()!=ERROR_INVALID_PARAMETER) {
+            break;  // else XP: without the Vista flag
+        }
+    }
+    if (rh == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    uz wh = CreateFileW(name, GENERIC_WRITE|FILE_READ_ATTRIBUTES, 0, 0, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, 0);
+    if (wh == INVALID_HANDLE_VALUE) {
+        i32 err = GetLastError();
+        CloseHandle(rh);
+        SetLastError(err);
+        return 0;
+    }
+    *r = rh;
+    *w = wh;
+    return 1;
+}
+
+// Read a child's output from its pipe (outpipe), waiting up to ms, -1
+// for as long as it takes. Returns the bytes read, 0 at the end (the
+// last writer gone), or -1 if ms passed first, the read still pending
+// (*pending) for the next call to wait on again.
+static i32 outread(uz pipe, Overlapped *ov, b32 *pending, u8 *buf, i32 len, i32 ms)
+{
+    if (!*pending) {
+        if (!ReadFile(pipe, buf, len, 0, ov) && GetLastError()!=ERROR_IO_PENDING) {
+            return 0;  // ERROR_BROKEN_PIPE
+        }
+        *pending = 1;
+    }
+    uz ev = ov->event ? ov->event : pipe;
+    if (WaitForSingleObject(ev, ms<0 ? INFINITE : ms) == WAIT_TIMEOUT) {
+        return -1;
+    }
+    *pending = 0;
+    i32 n = 0;
+    return GetOverlappedResult(pipe, ov, &n, 1) ? n : 0;
 }
 
 // A new instance of a listener's pipe, the first of its name or not.
@@ -3522,7 +3883,9 @@ static b32 os_removetree(Os *, Arena scratch, Str path)
             if (fd.attr&FILE_ATTRIBUTE_REPARSE_POINT || !isd) {
                 ok &= rmentry(p, isd, rdo);
             } else {
-                iz    n   = d.path.len + 1 + len;
+                // As rmchild joined it: a separator only if none ended it
+                b32   sep = !d.path.len || d.path.data[d.path.len-1]!='\\';
+                iz    n   = d.path.len + sep + len;
                 RmDir sub = {{p, n}, 0, rdo};
                 stack = push(&scratch, stack, sub);
             }
@@ -3693,13 +4056,16 @@ static Detached os_detach(Os *os, Arena scratch, Slice<Str> argv, Str cwd, Str e
 
 // A console of its own, or none for a GUI program (Windows Terminal),
 // out of this process's job where the job allows, inheriting no handles.
-static b32 os_launch(Os *os, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> env)
+// With cmdline, that verbatim, not argv quoted; without window, no
+// console at all (cmd.exe starting an editor).
+static b32 os_launch(Os *os, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> env,
+                     Str cmdline, b32 window)
 {
     if (!argv.len || hasnul(cwd)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    Str found = childpath(os, &scratch, env, argv[0]);
+    Str found = cmdline.len ? Str{} : childpath(os, &scratch, env, argv[0]);
     if (found.len) {
         Slice<Str> copy = {};
         copy = push(&scratch, copy, found);
@@ -3708,14 +4074,16 @@ static b32 os_launch(Os *os, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str>
         }
         argv = copy;
     }
-    c16 *cmd = towide(&scratch, quoteargv(&scratch, argv)).data;
-    c16 *dir = cwd.len ? towide(&scratch, cwd).data : 0;
-    c16 *eb  = envblock(&scratch, env);
+    Str  line = cmdline.len ? cmdline : quoteargv(&scratch, argv);
+    c16 *cmd  = towide(&scratch, line).data;
+    c16 *dir  = cwd.len ? towide(&scratch, cwd).data : 0;
+    c16 *eb   = envblock(&scratch, env);
 
     ProcessInfo pi = {};
     StartupInfo si = {};
     si.cb = sizeof(si);
-    i32 flags = CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB;
+    i32 flags = (window ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW) |
+                CREATE_UNICODE_ENVIRONMENT | CREATE_BREAKAWAY_FROM_JOB;
     b32 ok    = CreateProcessW(0, cmd, 0, 0, 0, flags, eb, dir, &si, &pi);
     if (!ok && GetLastError()==ERROR_ACCESS_DENIED) {
         flags &= ~CREATE_BREAKAWAY_FROM_JOB;
@@ -4048,6 +4416,92 @@ static void os_httpfree(Os *, Http *h)
 }
 
 
+W32(i32, GetDriveTypeW(c16 *));
+W32(i32, QueryDosDeviceW(c16 *, c16 *, i32));
+
+enum : i32 {
+    DRIVE_UNKNOWN     = 0,
+    DRIVE_NO_ROOT_DIR = 1,
+    DRIVE_REMOVABLE   = 2,
+    DRIVE_FIXED       = 3,
+    DRIVE_REMOTE      = 4,
+    DRIVE_CDROM       = 5,
+    DRIVE_RAMDISK     = 6,
+};
+
+// How near a path's drive is, for what may be asked of it on a thread
+// that must not wait (w32drive)
+enum : i32 {
+    DRIVEAT_LOCAL,  // a fixed, removable or RAM disk: may be statted
+    DRIVEAT_OTHER,  // an optical drive, none, or not known: left untouched
+    DRIVEAT_FAR,    // a network share: left untouched
+};
+
+// The one Windows drive classifier, which never waits on a share. The
+// drive's DOS device target comes first (QueryDosDeviceW), since that
+// only looks up a name: GetDriveTypeW opens the drive's root, which
+// on a mapped drive whose server is gone waits for the network. So a
+// target dosdrive calls far is far without another call, a subst is
+// followed once to the drive it is on, and only then is GetDriveTypeW
+// asked, of a local device. UNC paths are far; other paths with no
+// drive letter (the device namespace, relative ones) are left alone.
+// The path is UTF-8, either separator. A path on a local drive can
+// still pass through a junction, symlink or mounted folder to a share,
+// which only opening it would tell.
+static i32 w32drive(Str path)
+{
+    u8 d = windriveof(path);
+    if (!d) {
+        return netpath(path, 1) ? DRIVEAT_FAR : DRIVEAT_OTHER;
+    }
+    for (i32 hop = 0; hop < 2; hop++) {
+        c16 name[]     = {(c16)d, ':', 0};
+        c16 target[1024];
+        i32 len = QueryDosDeviceW(name, target, countof(target));
+        if (len <= 0) {
+            return DRIVEAT_OTHER;  // no such drive, or a target too long to tell
+        }
+        // Its first string, as ASCII: the names it is told by are
+        u8 narrow[countof(target)];
+        iz n = 0;
+        for (; n<len && target[n]; n++) {
+            narrow[n] = target[n]<0x80 ? (u8)target[n] : 0x7f;
+        }
+        DosDrive dd = dosdrive({narrow, n});
+        if (dd.kind == DOSDRIVE_FAR) {
+            return DRIVEAT_FAR;
+        } else if (dd.kind == DOSDRIVE_SUBST) {
+            d = dd.onto;
+            continue;
+        }
+        c16 root[] = {(c16)d, ':', '\\', 0};
+        switch (GetDriveTypeW(root)) {
+        case DRIVE_REMOTE:
+            return DRIVEAT_FAR;
+        case DRIVE_FIXED:
+        case DRIVE_REMOVABLE:
+        case DRIVE_RAMDISK:
+            return DRIVEAT_LOCAL;
+        }
+        return DRIVEAT_OTHER;
+    }
+    return DRIVEAT_OTHER;  // a subst onto a subst: followed once only
+}
+
+// A drive w32drive calls far is the mount, whole ("Z:/", a subst onto
+// one too), as is a UNC path's share ("//host/share/"); WSL's own
+// shares and the device namespace are not.
+static Str os_farmount(Os *, Arena *a, Str path)
+{
+    if (!pathroot(path, 1)) {
+        return {};
+    }
+    Str norm = normpath(a, path, ".", 1);
+    Str root = fswinroot(norm);
+    return root.len && w32drive(norm)==DRIVEAT_FAR ? root : Str{};
+}
+
+
 #if PROSPERO_GUI
 #  include "app.cpp"
 #  include "gui_win32.cpp"
@@ -4090,6 +4544,8 @@ extern "C" [[noreturn]] void prospero_desktop();
 // resize arrives as an event too, and writes through the console, which
 // ConPTY renders anew, so tests match its text and not its bytes. A hang
 // up is CTRL_CLOSE_EVENT, and "busy" and "nohup" run "--tty-nap MS".
+// "args" prints its arguments after its name as there: each in
+// brackets, with controls, brackets and backslash as \xHH.
 
 enum : i32 {
     PROBE_KEY_EVENT   = 1,
@@ -4194,7 +4650,7 @@ static uz probenap(Os *os, Arena scratch, i64 ms, b32 detach)
     return pi.process;
 }
 
-[[noreturn]] static void ttyprobe(Os *os, Arena a)
+[[noreturn]] static void ttyprobe(Os *os, Arena a, Slice<Str> args)
 {
     uz in  = os->std[0];
     uz out = os->std[1];
@@ -4202,8 +4658,9 @@ static uz probenap(Os *os, Arena scratch, i64 ms, b32 detach)
     SetConsoleMode(out, PROBE_OUTMODE);
     probeline(os, a, "probe ready");
 
-    u8 line[4096];
-    iz len = 0;
+    u8  line[4096];
+    iz  len  = 0;
+    b32 pass = 0;  // the next line answers "Password: "
     for (;;) {
         iz nl = 0;
         for (; nl<len && line[nl]!='\n' && line[nl]!='\r'; nl++) {}
@@ -4233,7 +4690,31 @@ static uz probenap(Os *os, Arena scratch, i64 ms, b32 detach)
         Cut c   = cut(cmd, ' ');
         Str arg = c.tail;
         Int n   = parseint(arg);
-        if (c.head == "size") {
+        if (pass) {
+            // The console never echoes key events read this way, so the
+            // password shows only as the program's slip
+            pass = 0;
+            Str say = concat(&scratch, "pass got ", cmd);
+            probeline(os, scratch, "");
+            probeline(os, scratch, say);
+        } else if (c.head=="pass" && (!arg.len || n.ok)) {
+            Sleep(arg.len ? (i32)n.val : 0);
+            writeall(out, "Password: ");
+            pass = 1;
+        } else if (cmd=="cooked" || cmd=="raw") {
+            probeline(os, scratch, cmd);  // a console's modes don't show
+        } else if (c.head == "say") {
+            probeline(os, scratch, arg);
+        } else if (c.head=="lines" && n.ok) {
+            for (i64 i = 1; i <= n.val; i++) {
+                Buf b(&scratch, 32);
+                print(&b, "line ");
+                print(&b, i);
+                probeline(os, scratch, finish(&b));
+            }
+        } else if (c.head == "title") {
+            writeall(out, concat(&scratch, concat(&scratch, "\x1b]2;", arg), "\x07"));
+        } else if (c.head == "size") {
             probesize(os, scratch, "size ", 1);
         } else if (c.head == "echo") {
             probeline(os, scratch, arg);
@@ -4259,6 +4740,24 @@ static uz probenap(Os *os, Arena scratch, i64 ms, b32 detach)
                 say = concat(&scratch, say, " unset");
             }
             probeline(os, scratch, say);
+        } else if (cmd == "args") {
+            Buf b(&scratch, 4096);
+            print(&b, "args");
+            for (iz i = 1; i < args.len; i++) {
+                print(&b, " [");
+                for (iz k = 0; k < args[i].len; k++) {
+                    u8 ch = args[i][k];
+                    if (ch<0x20 || ch==0x7f || ch=='[' || ch==']' || ch=='\\') {
+                        print(&b, "\\x");
+                        putbyte(&b, (u8)"0123456789abcdef"[ch>>4]);
+                        putbyte(&b, (u8)"0123456789abcdef"[ch&15]);
+                    } else {
+                        putbyte(&b, ch);
+                    }
+                }
+                putbyte(&b, ']');
+            }
+            probeline(os, scratch, finish(&b));
         } else if (c.head == "cwd") {
             c16 dir[1024];
             i32 dlen = GetCurrentDirectoryW(countof(dir), dir);
@@ -4307,6 +4806,375 @@ static uz probenap(Os *os, Arena scratch, i64 ms, b32 detach)
     ExitProcess(code);
 }
 
+// A crash says what it was on standard error before the process dies of
+// it, as it would anyway: a window launched from a console runs
+// detached, its standard error in gui.log, and this line is all its
+// launch can report of a crash (#74). A vectored handler, since it runs
+// before any frame-based dispatch and doesn't depend on that dispatch
+// reaching the top-level filter. It sees every exception first, those
+// that some code handles on purpose too, so it speaks only for a fault
+// inside this executable's own image, where nothing handles one (no SEH
+// here), and only once. It declines, and the process ends with the
+// exception's code, as without it.
+struct CrashRecord {
+    u32          code;
+    u32          flags;
+    CrashRecord *next;
+    void        *addr;
+    u32          nparams;
+    uz           params[15];
+};
+struct CrashPointers {
+    CrashRecord *record;
+    void        *context;
+};
+typedef i32 (__stdcall *CrashHandler)(CrashPointers *);
+W32(void *, AddVectoredExceptionHandler(u32, CrashHandler));
+static uz crashlo, crashhi;  // this executable's image
+static i32 crashsaid;
+
+static void crashhex(u8 *buf, i32 *len, uz v, i32 digits)
+{
+    buf[(*len)++] = '0';
+    buf[(*len)++] = 'x';
+    i32 shift = (i32)sizeof(uz)*8 - 4;
+    while (shift>=digits*4 && !(v>>shift & 15)) shift -= 4;
+    for (; shift >= 0; shift -= 4) {
+        buf[(*len)++] = (u8)"0123456789ABCDEF"[v>>shift & 15];
+    }
+}
+
+static i32 __stdcall crashfilter(CrashPointers *p)
+{
+    CrashRecord *r    = p->record;
+    Str          what = {};
+    switch (r->code) {
+    case 0xc0000005: what = "an access violation";       break;
+    case 0xc00000fd: what = "a stack overflow";          break;
+    case 0xc000001d: what = "an illegal instruction";    break;
+    case 0xc0000094: what = "an integer division by 0";  break;
+    case 0xc0000095: what = "an integer overflow";       break;
+    case 0x80000003: what = "a breakpoint";              break;
+    case 0xc0000409: what = "a fail-fast";               break;
+    }
+    uz pc = (uz)r->addr;
+    if (!what.len || pc<crashlo || pc>=crashhi || crashsaid++) {
+        return 0;  // EXCEPTION_CONTINUE_SEARCH
+    }
+    u8  buf[256];
+    i32 len    = 0;
+    Str part[] = {"prospero: crashed with ", what, ", code "};
+    for (i32 i = 0; i < countof(part); i++) {
+        copybytes(buf+len, part[i].data, part[i].len);
+        len += (i32)part[i].len;
+    }
+    crashhex(buf, &len, r->code, 8);
+    Str at = r->code==0xc0000005 && r->nparams>=2 ? Str(", at address ") : Str(", at ");
+    copybytes(buf+len, at.data, at.len);
+    len += (i32)at.len;
+    crashhex(buf, &len, at.len>5 ? r->params[1] : pc, 1);
+    buf[len++] = '\n';
+    i32 n = 0;
+    WriteFile(GetStdHandle(-12), buf, len, &n, 0);
+    return 0;
+}
+
+static void crashnote()
+{
+    u8 *base = (u8 *)GetModuleHandleW(0);
+    i32 nt   = 0;
+    copybytes(&nt, base+0x3c, 4);  // e_lfanew
+    u32 size = 0;
+    copybytes(&size, base+nt+0x50, 4);  // OptionalHeader.SizeOfImage
+    crashlo = (uz)base;
+    crashhi = (uz)base + size;
+    AddVectoredExceptionHandler(0, crashfilter);
+}
+
+// PROSPERO_TEST_CRASH: crash on purpose, with an access violation, for
+// the checks of what a crash says. "detached" crashes only the window a
+// launch from a console starts, and not the launch.
+static void crashtest(Os *os, Arena a, Slice<Str> args)
+{
+    Str v = os_getenv(os, &a, "PROSPERO_TEST_CRASH");
+    if (!v.len) {
+        return;
+    }
+    b32 detached = 0;
+    for (iz i = 1; i < args.len; i++) {
+        detached |= args[i] == "--detached";
+    }
+    if (!(v == "detached") || detached) {
+        u8 *volatile bad = (u8 *)(uz)0x44;  // opaque, or GCC warns
+        *bad = 0;
+    }
+}
+
+// "bash (builtin)": `prospero --bash ...` (bashstate.cpp), the process
+// that runs one command in libunabashed inside the call's kill-on-close
+// job, in place of a host bash. Modeled on unabashed's tools/ubhostw.c.
+// Its programs get hidden consoles of their own, so a soft stop comes
+// as the named event the engine made for it (spawnproc), and goes on
+// to them all as SIGTERM.
+#if PROSPERO_UNABASHED
+#include "unabashed.h"
+
+W32(uz, OpenEventW(i32, b32, c16 *));
+
+struct BashRun {
+    Arena     *perm;
+    b32        ended;  // the exit hook ran
+    Str        pwd;
+    Str        cwd;
+    Slice<Str> delta;  // the run's own export changes (ub_exit.delta)
+    b32        known;  // delta was reported
+    BashGuard *guard;  // --guard: what the script names is held to it
+    Os        *os;
+    Arena      scratch;  // the access hook's, carved apart from perm
+};
+
+static_assert(UB_VERSION >= 0x000700, "ub_exit.delta, linger, UB_SYSROOT");
+
+static ub_os *bashos;
+
+static Str bashcstr(char const *s)
+{
+    iz len = 0;
+    for (; s && s[len]; len++) {}
+    return s ? Str{(u8 *)s, len} : Str{};
+}
+
+static char *bashz(Arena *a, Str s)
+{
+    char *r = alloc<char>(a, s.len+1);
+    copybytes(r, s.data, s.len);
+    return r;
+}
+
+// The access hook: each file the script names, held to the session's
+// guard (bashguard.cpp). The reason is copied as the hook returns.
+static int bashonaccess(void *user, ub_access const *acc, char const **reason)
+{
+    static char why[256];
+    BashRun *run   = (BashRun *)user;
+    b32      write = acc->op==UB_OPEN &&
+                     (acc->flags & (UB_WRITE|UB_CREATE|UB_TRUNC|UB_APPEND));
+    i32      op    = write ? BASHG_WRITE : acc->op==UB_TEMPFILE ? BASHG_TEMP : BASHG_READ;
+    Str      path  = bashcstr(acc->path);
+    i32      r     = bashguardcheck(run->os, run->scratch, run->guard, op, path);
+    if (r == BASHG_ALLOW) {
+        return 0;
+    }
+    Str text = bashguardwhy(r);
+    iz  n    = text.len<(iz)sizeof(why)-1 ? text.len : (iz)sizeof(why)-1;
+    copybytes(why, text.data, n);
+    why[n]  = 0;
+    *reason = why;
+    return -UB_EACCES;
+}
+
+static void bashonexit(void *user, ub_exit const *e)
+{
+    BashRun *r   = (BashRun *)user;
+    Str      pwd = bashcstr(e->pwd);
+    Str      cwd = bashcstr(e->cwd);
+    iz       n   = 0;
+    iz       len = pwd.len + cwd.len + 64;
+    for (; e->delta && e->delta[n]; n++) {
+        len += bashcstr(e->delta[n]).len + (iz)sizeof(Str);
+    }
+    if (!fits(r->perm, len + (iz)sizeof(Str))) {
+        return;
+    }
+    r->pwd   = clone(r->perm, pwd);
+    r->cwd   = clone(r->perm, cwd);
+    r->known = e->delta != 0;
+    r->delta = {};
+    if (n) {
+        r->delta.data = alloc<Str>(r->perm, n);
+        r->delta.len  = r->delta.cap = n;
+        for (iz i = 0; i < n; i++) {
+            r->delta[i] = clone(r->perm, bashcstr(e->delta[i]));
+        }
+    }
+    r->ended = 1;
+}
+
+// From a console of its own, when run at a prompt: its events as the
+// group's signals. Ctrl+Break is Prospero's stop, so SIGTERM.
+static b32 __stdcall bashonctrl(u32 type)
+{
+    switch (type) {
+    case 0: ub_signal(bashos, 2  | UB_GROUP); return 1;  // CTRL_C
+    case 1: ub_signal(bashos, 15 | UB_GROUP); return 1;  // CTRL_BREAK
+    case 2:                                              // CTRL_CLOSE
+        ub_signal(bashos, 1 | UB_GROUP);
+        for (;;) Sleep(1000);
+    }
+    return 0;
+}
+
+static u32 __stdcall bashwatch(void *event)
+{
+    if (!WaitForSingleObject((uz)event, -1)) {
+        ub_signal(bashos, 15 | UB_GROUP);
+    }
+    return 0;
+}
+
+static i64 bashparent()
+{
+    typedef i32 (__stdcall *Query)(uz, i32, void *, i32, i32 *);
+    Query q = (Query)GetProcAddress(GetModuleHandleW((c16 *)u"ntdll.dll"),
+                                    (char *)"NtQueryInformationProcess");
+    uz bi[6] = {};  // PROCESS_BASIC_INFORMATION
+    return q && !q(GetCurrentProcess(), 0, bi, sizeof(bi), 0) ? (i64)bi[5] : 0;
+}
+
+[[noreturn]] static void bashhost(Os *os, Arena a, Slice<Str> args)
+{
+    #if PROSPERO_GUI
+    guiconsole(os);
+    #endif
+    BashArgs ba = bashargs(args.data, (i32)args.len, 1);
+    if (!ba.ok) {
+        Arena scratch = a;
+        os_print(os, 2, concat(&scratch, concat(&scratch, "prospero: --bash: ", ba.err), "\n"));
+        ExitProcess(2);
+    }
+    if (ba.term) {
+        // UB_TERMINAL is POSIX: on Windows the library refuses it
+        os_print(os, 2, "prospero: --bash --term: not on Windows yet\n");
+        ExitProcess(2);
+    }
+
+    // No console of its own when the engine runs it, so none to keep
+    b32 console = 0;
+    for (i32 fd = 0; fd < 3; fd++) {
+        i32 mode;
+        console |= GetConsoleMode(os->std[fd], &mode);
+    }
+    if (!console) {
+        FreeConsole();
+    }
+    for (i32 fd = 0; fd < 3; fd++) {
+        uz h = os->std[fd];
+        if (h && h!=INVALID_HANDLE_VALUE) SetHandleInformation(h, 1, 0);
+    }
+
+    // The guard, without which an agent's run must not start
+    BashGuard guard = {};
+    if (ba.guard.len) {
+        Read rd = os_read(os, &a, ba.guard, 1<<24);
+        guard = rd.err ? BashGuard{} : bashguarddecode(&a, rd.data);
+        if (!guard.ok) {
+            os_print(os, 2, "prospero: --bash: bad guard file\n");
+            ExitProcess(2);
+        }
+    }
+
+    Slice<Str> env   = os_environ(os, &a);
+    BashState  carry = {};
+    if (ba.carry.len) {
+        Read rd = os_read(os, &a, ba.carry, 1<<24);
+        carry = rd.err ? BashState{} : bashstatedecode(&a, rd.data);
+        if (carry.ok && carry.known) {
+            env = bashapply(&a, env, carry.exports, 1);
+        }
+    }
+    char const **envp = alloc<char const *>(&a, env.len+1);
+    for (iz i = 0; i < env.len; i++) {
+        envp[i] = bashz(&a, env[i]);
+    }
+
+    i32 nargs = (i32)args.len - ba.rest + 1;
+    char const **bargv = alloc<char const *>(&a, nargs+1);
+    bargv[0] = "bash";
+    for (i32 i = 1; i < nargs; i++) {
+        bargv[i] = bashz(&a, args[ba.rest+i-1]);
+    }
+
+    BashRun run = {};
+    run.perm = &a;
+    ub_config cfg = {};
+    cfg.user = &run;
+    cfg.exit = bashonexit;
+    cfg.root = ba.root.len ? bashz(&a, ba.root) : 0;
+    if (guard.ok) {
+        run.guard   = &guard;
+        run.os      = os;
+        run.scratch = carve(&a, (iz)1<<20);
+        cfg.access  = bashonaccess;
+    }
+    // With no tools' root, / is the system drive's, wherever a carried
+    // cd started it; no linger, since softsig is unset: a stop kills
+    cfg.flags = cfg.root ? 0 : UB_SYSROOT;
+
+    ub_cmd cmd = {};
+    cmd.argc = nargs;
+    cmd.argv = bargv;
+    cmd.env  = envp;
+    for (i32 fd = 0; fd < 3; fd++) {
+        uz h = os->std[fd];
+        cmd.std[fd] = h && h!=INVALID_HANDLE_VALUE ? (intptr_t)h : -1;
+    }
+    cmd.pid  = GetCurrentProcessId();
+    cmd.ppid = bashparent();
+
+    bashos = ub_new(&cfg);
+    if (!bashos) {
+        os_print(os, 2, "prospero: bash (builtin): cannot start\n");
+        ExitProcess(126);
+    }
+    if (console) {
+        SetConsoleCtrlHandler((uz)bashonctrl, 1);
+    }
+    Buf name(&a, 64);
+    print(&name, "Local\\prospero-stop-");
+    print(&name, (i64)GetCurrentProcessId());
+    Str16 wname = towide(&a, finish(&name));
+    uz event = OpenEventW(0x00100000, 0, wname.data);  // SYNCHRONIZE
+    if (event) {
+        CreateThread(0, 1<<16, bashwatch, (void *)event, 0, 0);
+    }
+
+    i32 status = ub_run(bashos, &cmd);
+
+    if (ba.state.len && run.ended && status>=0 && !(status & UB_SIGNALED)) {
+        BashState st = {};
+        st.pwd = run.pwd;
+        st.cwd = run.cwd;
+        if (run.known) {
+            Slice<Str> base = carry.ok && carry.known ? carry.exports : Slice<Str>{};
+            st.exports = bashmerge(&a, base, run.delta, 1);
+            st.known   = 1;
+            st.changed = run.delta.len > 0;
+        }
+        Str data = bashstateencode(&a, &st);
+        os_write(os, a, ba.state, data);
+    }
+    if (status < 0) {
+        if (status != -UB_ENOMEM) {
+            os_print(os, 2, "prospero: bash (builtin): the run failed\n");
+        }
+        ExitProcess(status==-UB_ENOMEM ? 2 : 126);
+    }
+    // One code for every signal death, as unabashed.exe's SIGEXIT
+    // (procwaiter reads it back as signal n), Ctrl+C's too
+    i32 code = status & 255;
+    ExitProcess(status & UB_SIGNALED ? (i32)(0xe0550000u | (u32)code) : code);
+}
+#else
+[[noreturn]] static void bashhost(Os *os, Arena, Slice<Str>)
+{
+    #if PROSPERO_GUI
+    guiconsole(os);
+    #endif
+    os_print(os, 2, "prospero: bash (builtin) is not in this build\n");
+    ExitProcess(126);
+}
+#endif
+
 #if PROSPERO_GUI
 // GUI builds start in the CRT, whose wWinMain (gui_win32.cpp) calls this.
 extern "C" void prospero_main()
@@ -4326,11 +5194,23 @@ void mainCRTStartup()
     os.finalpath = (u32 (__stdcall *)(uz, c16 *, u32, u32))
                    GetProcAddress(kernel32, (char *)"GetFinalPathNameByHandleW");
     ptyload(&os, kernel32);
+    os.setthreadinfo = (b32 (__stdcall *)(uz, i32, void *, u32))
+                       GetProcAddress(kernel32, (char *)"SetThreadInformation");
+    os.setprocinfo   = (b32 (__stdcall *)(uz, i32, void *, u32))
+                       GetProcAddress(kernel32, (char *)"SetProcessInformation");
+    os.meminfo = (b32 (__stdcall *)(uz, void *, u32))
+                 GetProcAddress(kernel32, (char *)"K32GetProcessMemoryInfo");
+    if (!os.meminfo) {
+        uz psapi   = LoadLibraryW((c16 *)u"psapi.dll");
+        os.meminfo = !psapi ? 0 : (b32 (__stdcall *)(uz, void *, u32))
+                     GetProcAddress(psapi, (char *)"GetProcessMemoryInfo");
+    }
     jobcheck(&os);
 
     // No dialogs from a crashing child, or from a missing disk
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
                  SEM_NOOPENFILEERRORBOX);
+    crashnote();
 
     // A 32-bit process has 2 GiB of address space, which XP fragments
     // into pieces of at most 1 GiB: every reservation is small there.
@@ -4345,12 +5225,16 @@ void mainCRTStartup()
     iz   len = 0;
     for (; cmd[len]; len++) {}
     Slice<Str> args = splitcmdline(&a, fromwide(&a, cmd, len));
+    if (args.len>1 && args[1]=="--bash") {
+        bashhost(&os, a, args);
+    }
+    crashtest(&os, a, args);
 
     if (args.len>2 && args[1]=="--tty-nap") {
         Sleep((i32)parseint(args[2]).val);
         ExitProcess(0);
     } else if (args.len>1 && args[1]=="--tty-probe") {
-        ttyprobe(&os, a);
+        ttyprobe(&os, a, args);
     }
 
     if (args.len>1 && args[1]=="desktop") {

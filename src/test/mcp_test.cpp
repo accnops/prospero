@@ -200,6 +200,18 @@ static void test_mcp(Test *t)
         expect(t, "mcp tools after", takehead(two, 10), "[{\"a\":1},{");
         expect(t, "mcp tools parse", jsonparse(&a, two).root->type==JSON_ARRAY
                                      ? Str("ok") : Str("bad"), "ok");
+
+        // Joined later, from a record of their own: the same bytes
+        Slice<McpTool> add2 = add;
+        add2 = push(&a, add2, x);
+        Str more = mcpaddtools(&a, "[]", add2);
+        Str bases[] = {"[]", {}, "[{\"a\":1}]", " [{\"a\":1},{\"b\":2}] "};
+        for (iz i = 0; i < countof(bases); i++) {
+            Str name = concat(&a, "mcp tools joined ", bases[i]);
+            expect(t, name, mcpjointools(&a, bases[i], more), mcpaddtools(&a, bases[i], add2));
+        }
+        expect(t, "mcp tools joined none", mcpjointools(&a, "[{\"a\":1}]", "[]"), "[{\"a\":1}]");
+        expect(t, "mcp tools joined bad", mcpjointools(&a, "[{\"a\":1}]", "x"), "[{\"a\":1}]");
     }
 
     // Instructions
@@ -344,12 +356,12 @@ static void test_mcp(Test *t)
             "set one of them\n"
             "/c/prospero.ini:5:2: warning: mcp none has neither a command nor a url, "
             "so it only adjusts projects' servers of that name, with tools, enabled, "
-            "timeout or startup_timeout\n"
+            "timeout, startup_timeout, lazy or description\n"
             "/c/prospero.ini:10:9: warning: a plaintext secret: write env:NAME and "
             "set the variable, or file:PATH, so that this file can be shared\n"
             "/c/team.ini:1:2: warning: mcp shared has neither a command nor a url, "
             "so it only adjusts projects' servers of that name, with tools, enabled, "
-            "timeout or startup_timeout\n"
+            "timeout, startup_timeout, lazy or description\n"
             "/c/team.ini:2:11: error: [mcp] command in an included file is ignored, "
             "since it chooses what runs: set it in your own file (an included file "
             "may give a server by its url)\n"

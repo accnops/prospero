@@ -82,7 +82,8 @@ enum {
     ARIEL_EV_CLIPGET,   // OSC 52 read (ARIEL_F_CLIPREAD): ariel_clipreply
     ARIEL_EV_NOTIFY,    // OSC 9 or 777: data title, more body
     ARIEL_EV_PROGRESS,  // OSC 9;4: arg state 0-4, value percent
-    ARIEL_EV_MARK,      // OSC 133: arg 'A'-'D', value exit status or -1
+    ARIEL_EV_MARK,      // OSC 133: arg 'A'-'D', value exit status or -1,
+                        //   data all after "133;" ("D;0;aid=1"), options too
     ARIEL_EV_SYNC,      // mode 2026: arg 1 begun, 0 ended
 };
 enum { ARIEL_PART_BEGIN = 1, ARIEL_PART_DATA, ARIEL_PART_END, ARIEL_PART_ABORT };
@@ -152,6 +153,18 @@ typedef struct {
     uint32_t flags;     // ARIEL_R_*
 } ariel_RowInfo;
 ariel_RowInfo ariel_rowinfo(ariel_Term *, int32_t y);
+
+// The main screen and its history by row, apart from the viewport and
+// the alternate screen: rows numbered from the oldest ever kept, so
+// that a number stays with its row as rows scroll and the oldest are
+// dropped, until a resize reflows them.
+typedef struct {
+    int64_t first, end; // rows kept, [first, end)
+    int64_t cursor;     // the cursor's, -1 on the alternate screen
+} ariel_Lines;
+ariel_Lines   ariel_lines(ariel_Term *);
+int32_t       ariel_line(ariel_Term *, int64_t row, ariel_Cell *, int32_t cap);  // as ariel_row
+ariel_RowInfo ariel_lineinfo(ariel_Term *, int64_t row);
 
 // Changes whenever anything visible does.
 uint32_t ariel_gen(ariel_Term *);

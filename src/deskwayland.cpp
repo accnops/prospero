@@ -279,7 +279,7 @@ static void dbstash(DbConn *c, Arena scratch, DbIn *in)
 {
     DbMsg *m = &in->m;
     if ((m->h.type==DB_SIGNAL && m->h.member=="Response") ||
-            (m->h.type==DB_CALL && m->h.path=="/prospero")) {
+            (m->h.type==DB_CALL && startswith(m->h.path, "/prospero/"))) {
         DbPend *p = alloc<DbPend>(c->perm);
         p->raw = clone(c->perm, in->raw);
         p->fd  = in->fd;
@@ -1558,11 +1558,11 @@ static Str keyfail(Arena *a, u32 sym, i32 c)
         putbyte(&b, '\'');
         print(&b, Str{tmp, utf8encode(tmp, c)});
         print(&b, "' (U+");
-        printhex(&b, (u64)c, 4);
+        printhex(&b, (u64)c, c>0xffff ? (c>0xfffff ? 6 : 5) : 4);  // U+1F600
         putbyte(&b, ')');
     } else {
         print(&b, "the keysym 0x");
-        printhex(&b, sym, 4);
+        printhex(&b, sym, sym>0xffff ? 8 : 4);  // Unicode keysyms are 0x01xxxxxx
     }
     print(&b, ", and Wayland lets no program add one; no input was sent");
     return finish(&b);
@@ -1667,6 +1667,9 @@ static b32 wltext(Wl *wl, Arena scratch, Str s)
             if (i%32 == 31) {
                 eipump(wl, 0, eiany);
                 nap(2);
+                if (!eicheck(wl)) {
+                    return 0;  // the keyboard went (kbd null), mid-text
+                }
             }
         }
         return eicheck(wl);
@@ -1818,23 +1821,30 @@ static void onparam(void *data, u32 id, void const *param)
     if (podget(p+4) != SPA_OBJECT || size < 8) {
         return;
     }
-    for (u32 off = 8; off+16 <= size;) {
+    // Each property's value read only within its size, and that within
+    // the object's: the pod's sizes are taken from it, not trusted
+    for (u64 off = 8; off+16 <= size;) {
         u8 *prop  = p + 8 + off;
         u32 key   = podget(prop);
-        u32 vsize = podget(prop+8);
+        u64 vsize = podget(prop+8);
         u32 vtype = podget(prop+12);
         u8 *val   = prop + 16;
+        u64 vlen  = vsize;
+        if (off+16+vsize > size) {
+            break;
+        }
         if (vtype==SPA_CHOICE && vsize>=16) {
             vtype = podget(val+12);  // the child's type, its first value
             val  += 16;
+            vlen -= 16;
         }
-        if (key==SPA_FVFORMAT && vtype==SPA_ID) {
+        if (key==SPA_FVFORMAT && vtype==SPA_ID && vlen>=4) {
             g->format = podget(val);
-        } else if (key==SPA_FVSIZE && vtype==SPA_RECT) {
+        } else if (key==SPA_FVSIZE && vtype==SPA_RECT && vlen>=8) {
             g->w = (i32)podget(val);
             g->h = (i32)podget(val+4);
         }
-        off += 16 + ((vsize + 7) & ~7u);
+        off += 16 + ((vsize + 7) & ~(u64)7);
     }
     void const *params[] = {g->params.data};
     g->pl->pw_stream_update_params(g->stream, params, 1);
@@ -2015,7 +2025,7 @@ static u8 *wlcapture(Wl *wl, Arena *a, DkRect r, DkSize *size)
     i32 h = (i32)((r.bottom - r.top)*scale + 0.5);
     w = w<1 ? 1 : w;
     h = h<1 ? 1 : h;
-    u8 *dst = allocbytes(a, (iz)w*h*4);  // zero outside every monitor
+    u8 *dst = alloc<u8>(a, (iz)w*h*4);  // zeroed: black outside every monitor
     for (i32 k = 0; k < nparts; k++) {
         Part *p = &parts[k];
         f64 sx = (f64)p->sz.w / p->s->w;
@@ -2127,9 +2137,17 @@ static Str kwinrun(Wl *wl, Arena *a, Str body)
     Buf js(a, 1024);
     print(&js, "(function () {\nvar r = (function () {\n");
     print(&js, body);
+    // Its reply at a path of its own: one from an earlier script, late,
+    // is never taken for this one's
+    Buf rp(a, 32);
+    print(&rp, "/prospero/");
+    print(&rp, (i64)wl->nscript);
+    Str rpath = finish(&rp);
     print(&js, "\n})();\ncallDBus(\"");
     print(&js, wl->bus.unique);
-    print(&js, "\", \"/prospero\", \"com.nullprogram.Prospero\", \"reply\", "
+    print(&js, "\", \"");
+    print(&js, rpath);
+    print(&js, "\", \"com.nullprogram.Prospero\", \"reply\", "
                "JSON.stringify(r === undefined ? null : r));\n})();\n");
     i32 fd = open(cstr(a, path), O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC, 0600);
     if (fd<0 || !writeall(fd, finish(&js))) {
@@ -2157,9 +2175,21 @@ static Str kwinrun(Wl *wl, Arena *a, Str body)
                 "run", {}, {}, WL_CALLMS);
     DbIn reply = {};
     if (dbresult(a, &in)) {
-        reply = dbwait(&wl->bus, a, DB_CALL, "/prospero", "reply", wlms() + WL_CALLMS);
+        reply = dbwait(&wl->bus, a, DB_CALL, rpath, "reply", wlms() + WL_CALLMS);
         if (reply.ok) {
             dbreplyto(&wl->bus, *a, &reply.m, {});
+        }
+    }
+    // Earlier scripts' replies, come too late to be waited for: dropped
+    for (DbPend **p = &wl->bus.pend; *p;) {
+        DbMsg m = dbreadmsg(a, (*p)->raw);
+        if (m.ok && m.h.type==DB_CALL && startswith(m.h.path, "/prospero/")) {
+            if ((*p)->fd >= 0) {
+                close((*p)->fd);
+            }
+            *p = (*p)->next;
+        } else {
+            p = &(*p)->next;
         }
     }
     b = Buf(a, 64);

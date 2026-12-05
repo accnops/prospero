@@ -53,6 +53,12 @@ enum : i32 {
     EV_ASKDEADLINE, // a waiting ask's deadline, changed
     EV_CUT,         // the conversation ends before a turn (rewound)
     EV_UNCUT,       // that cut undone
+    EV_PAUSE,       // the user paused its model requests, or resumed them
+    EV_REVOKE,      // a grant, or a deny, taken back (the Permissions pane)
+    EV_DENY,        // a path the user keeps the file tools out of
+    EV_EFFORT,      // the session's effort from here on, and its choices
+    EV_USAGE,       // a billed request's usage, which no other record carries
+    EV_TOOLS,       // tools that joined mid-conversation, after the prefix's
     // Transient: sent, never logged
     EV_DELTA,
     EV_PROGRESS,
@@ -76,6 +82,7 @@ enum : i32 {
     EV_TERM,      // a terminal's output (ptyhost.cpp)
     EV_TERMEND,   // a terminal's shell exited, its output all sent
     EV_TERMBUSY,  // a job of the shell's has the terminal, or no longer
+    EV_RELEASED,  // a session open read-only: its holder let go of it
     EV_COUNT,
 };
 
@@ -120,6 +127,12 @@ static EvInfo evinfo[] = {
     {"ask.deadline", 1, 0},
     {"cut",        1, 1},
     {"uncut",      1, 1},
+    {"pause",      1, 1},  // a restart keeps it paused
+    {"revoke",     1, 1},  // lost, it would leave the access open
+    {"deny",       1, 1},  // likewise
+    {"effort",     1, 0},
+    {"usage",      1, 0},
+    {"tools",      1, 0},
     {"delta",      0, 0},
     {"progress",   0, 0},
     {"tool.out",   0, 0},
@@ -142,6 +155,7 @@ static EvInfo evinfo[] = {
     {"term",       0, 0},
     {"term.end",   0, 0},
     {"term.busy",  0, 0},
+    {"released",   0, 0},
 };
 static_assert(countof(evinfo) == EV_COUNT);
 
@@ -210,6 +224,14 @@ enum : i32 {
     CMD_TERMRESIZE,  // its new size
     CMD_TERMACK,     // its output taken, up to an offset
     CMD_TERMCLOSE,   // hung up, or killed
+    CMD_FSREAD,      // part of any file on the engine's machine, in base64
+    CMD_FSSTAT,      // the types, sizes and times of paths there
+    CMD_PAUSE,       // hold the session's model requests, its tools running on
+    CMD_CONTINUE,    // resume them, or a turn without a message, as if not stopped
+    CMD_SKILLFETCH,  // a session's copy of a relayed skill, made current, late
+    CMD_GRANTS,      // a session's permissions: workspace, grants, denies
+    CMD_GRANT,       // one of them given, changed or taken back (the pane)
+    CMD_EFFORT,      // the session's effort from here on, or its model's own
     CMD_COUNT,
 };
 
@@ -224,7 +246,9 @@ static Str cmdnames[] = {
     "trash.empty", "relay.offer", "relay.data", "relay.more", "relay.peer",
     "relay.call", "offer", "ask.touch", "ask.hold", "shell.env", "call.stop", "cut",
     "uncut", "approve", "endpoint.auth", "endpoint.logout", "term.open",
-    "term.input", "term.resize", "term.ack", "term.close",
+    "term.input", "term.resize", "term.ack", "term.close", "fs.read", "fs.stat",
+    "pause", "continue",
+    "skill.fetch", "grants", "grant", "effort",
 };
 static_assert(countof(cmdnames) == CMD_COUNT);
 
@@ -371,6 +395,55 @@ static Str capnames[] = {
                        // files/N-NAME.pdf.txt, which the reply names; a
                        // model with vision gets its images too, as the
                        // message's own (img/N, with a label)
+    "fs",              // fs.read {path, off?, max?} and fs.stat {paths}: any
+                       // file on the engine's machine, by absolute path or
+                       // ~, read in parts in base64, and paths' types, for
+                       // a frontend showing files there (no session needed)
+    "pause",           // pause {sid} and continue {sid}: a turn's model
+                       // requests held (live state "paused"), its tools
+                       // running on, and its subagents' with it; a pause
+                       // record says so, and a turn left paused by a quit
+                       // or crash ends why "paused"; continue resumes, or
+                       // when idle begins a turn via "continue" with no
+                       // message, which a prompt also ends the pause of
+    "skill.fetch",     // skill.fetch {sid, name}: a thin engine's copy of a
+                       // skill that the computer it relays to shares, made
+                       // current, replied to late, before a prompt {skill}
+                       // that invokes it; skills' from, that computer
+    "term.edit",       // term.open {edit: {path, line?, col?, editor? |
+                       // template?}}: an editor on the file in place of
+                       // the shell, which this host picks and starts
+                       // (the window's, else its own $VISUAL, $EDITOR or
+                       // vi), the reply's editor its name on Windows,
+                       // and on POSIX an OSC 1 naming it (ptyhost.cpp)
+    "term.run",        // term.open {run: {text, lang, from?}}: a code block
+                       // of the agent's run in place of the shell, in the
+                       // block's shell, its screen kept after it ends,
+                       // and the agent told of its end by a notice
+                       // "terminal" to from at its next request
+    "term.marks",      // term.open {shell: LANG}, a tab of that shell's
+                       // family; its reply's kind, and nonce where the
+                       // shell's hooks mark its prompts (OSC 133);
+                       // term.input {run: {from, key, first, lines}}, a
+                       // block typed at a prompt, whose end the agent
+                       // hears by a notice "terminal" (ptyhost.cpp)
+    "grants",          // grants {sid} and grant {sid, ...}: the Permissions
+                       // pane's, with the revoke and deny records, a
+                       // grant's pane, and notices "grants" telling the
+                       // agent of the changes
+    "effort",          // effort {sid, effort}: the session's effort from
+                       // here on, "" for its model's own; the effort
+                       // record says it, with the model's default, the
+                       // levels to pick from, and off, why there are none
+    "plan.clear",      // answer {decision:"clear"} to a plan's ask: approved,
+                       // the history then gives way to a checkpoint with the
+                       // plan (compact {why:"plan"}), and answer {clear:1}
+    "command",         // [command NAME] tools: tool.start's argv (as run,
+                       // the program first) and paths [{path, use}], asks
+                       // of kind path with use (read or write), prefix
+                       // records' commands, and config.get's
+                       // roles[].commands
+    "new.group",       // new {group}: a session that begins in a group
 };
 
 static Str evname(i32 ev)
@@ -402,7 +475,8 @@ static b32 evdurable(i32 ev)
 // archiving a session never counts, nor do the steps of a turn.
 static b32 evactivity(i32 ev, Str why)
 {
-    return ev==EV_USER || ev==EV_TURN || (ev==EV_TURNEND && why!="interrupted");
+    return ev==EV_USER || ev==EV_TURN ||
+           (ev==EV_TURNEND && why!="interrupted" && why!="paused");
 }
 
 static Str cmdname(i32 cmd)
@@ -534,7 +608,7 @@ static void putcaps(JsonOut *w, b32 host, Str drop = {})
     putkey(w, "caps");
     putarray(w);
     for (iz i = 0; i < countof(capnames); i++) {
-        if (!(capnames[i] == drop)) {
+        if (!drop.len || !(capnames[i] == drop)) {
             putstr(w, capnames[i]);
         }
     }
@@ -660,6 +734,34 @@ static Str logappend(EventLog *log, EvOut *r)
     return line;
 }
 
+enum : iz {
+    LOG_HEADFIRST = (iz)4 << 10,  // read at first: most session records fit
+    LOG_HEADMAX   = (iz)2 << 20,  // a session record read back at most
+};
+
+// A log's first line, its session record, read without the rest of the
+// log: a little at first, then more while the line runs on, so that a
+// long record (a role's prompt is kept in it) reads whole. ok if the
+// line is complete; not if it is longer than LOG_HEADMAX, or if a lacks
+// the room to hold it and to parse it, which takes as much again.
+static Cut loghead(Os *os, Arena *a, Str path)
+{
+    Arena mark = *a;
+    for (iz max = LOG_HEADFIRST;; max *= 8) {
+        max = max<LOG_HEADMAX ? max : LOG_HEADMAX;
+        Read rd = os_readat(os, a, path, 0, max);
+        Cut  c  = cut(rd.data, '\n');
+        if (c.ok || rd.data.len<max || max==LOG_HEADMAX) {
+            return c;  // whole, or the log ends, or it runs on too long
+        }
+        *a = mark;
+        iz next = max*8<LOG_HEADMAX ? max*8 : LOG_HEADMAX;
+        if (!fits(a, 3*next)) {
+            return {};
+        }
+    }
+}
+
 static void logclose(EventLog *log)
 {
     if (log->fd >= 0) {
@@ -698,8 +800,10 @@ static void logforget(Slice<Str> *list, Str call)
 // answer to its ask if one was pending (denied, by "cancel"), then
 // tool.start and tool.end{status:"cancelled"}; every job.start without
 // a job.end gets job.end{status:"unknown"}; and last, an open turn gets
-// turn.end{why:"interrupted"}. Reading needs max bytes of scratch
-// at most (a larger log fails), plus parsing space for one line.
+// turn.end{why:"interrupted"}, or "paused" if a pause record left it
+// so (a restart keeps the pause, not its tools). Reading needs max bytes
+// of scratch at most (a larger log fails), plus parsing space for one
+// line.
 static EventLog logopen(Os *os, Arena *perm, Arena scratch, Str path,
                         Str sid, iz max)
 {
@@ -745,6 +849,7 @@ static EventLog logopen(Os *os, Arena *perm, Arena scratch, Str path,
     Str           asst     = {};  // the last assistant record
     Str           cwd      = {};  // raw, from the session record
     b32           turnopen = 0;
+    b32           paused   = 0;  // by the last pause record
     for (Str rest = data; rest.len;) {
         Cut c = cut(rest, '\n');
         rest = c.tail;
@@ -772,6 +877,9 @@ static EventLog logopen(Os *os, Arena *perm, Arena scratch, Str path,
             break;
         case EV_TURNEND:
             turnopen = 0;
+            break;
+        case EV_PAUSE:
+            paused = jsonint(jsonget(rec.root, "on"), 0) != 0;
             break;
         case EV_ASSISTANT:
             asst      = c.head;
@@ -981,7 +1089,7 @@ static EventLog logopen(Os *os, Arena *perm, Arena scratch, Str path,
         putkey(&w.json, "turn");
         putint(&w.json, r.turn);
         putkey(&w.json, "why");
-        putstr(&w.json, "interrupted");
+        putstr(&w.json, paused ? Str("paused") : Str("interrupted"));
         if (!logappend(&r, &w).data) {
             logclose(&r);
             return r;
@@ -1179,10 +1287,12 @@ static b32 turncut(LogCuts *c, i64 turn)
 
 // Whether a cut drops a record of its range from the conversation: what
 // was said and done, but not the state that holds after it, as the
-// session's title, model, mode, shell, grants, prefix and jobs, the
-// files changed (snap, rewind), nor the turns' numbers. Instruction
-// files and memory as the agent first had them stay, and later news of
-// them goes, to be told again.
+// session's title, model, mode, shell, grants (revokes and denies too),
+// prefix and jobs, the files changed (snap, rewind), nor the turns'
+// numbers. Instruction files and memory as the agent first had them
+// stay, and later news of them goes, to be told again. Tools that joined
+// the conversation go with it, to join again, told anew, and so does an
+// MCP server's opening.
 static b32 cutdrops(i32 ev, Json *root)
 {
     switch (ev) {
@@ -1202,6 +1312,7 @@ static b32 cutdrops(i32 ev, Json *root)
     case EV_TODO:
     case EV_NOTICE:
     case EV_TASKHOST:
+    case EV_TOOLS:
         return 1;
     case EV_INSTRUCTIONS:
     case EV_MEMORY:
@@ -1432,12 +1543,13 @@ static Str copyremap(Arena *a, Str p, Str src, Str to, b32 win)
 }
 
 // A record whose paths below wt->src are remapped, anew, else null if it
-// names none: a snapshot's or a grant's path, an instruction record's
-// files' paths.
+// names none: a snapshot's, a grant's, a revoke's or a deny's path, an
+// instruction record's files' paths.
 static Str copyremapped(Arena *a, Arena scratch, EvRec *rec, CopyWt *wt, Str to,
                         b32 win)
 {
-    b32 snap  = rec->ev==EV_SNAP || rec->ev==EV_GRANT;
+    b32 snap  = rec->ev==EV_SNAP || rec->ev==EV_GRANT || rec->ev==EV_REVOKE ||
+                rec->ev==EV_DENY;
     b32 instr = rec->ev == EV_INSTRUCTIONS;
     if (!wt || (!snap && !instr)) {
         return {};
@@ -1483,18 +1595,62 @@ static Str copyremapped(Arena *a, Arena scratch, EvRec *rec, CopyWt *wt, Str to,
     return any ? finish(&b) : Str{};
 }
 
-// Whether a fork into another folder leaves out a record: its prefix,
-// instructions, memory and snapshots, and grants of paths in the old
-// folder (wt->src, or wt->alt).
+// A tool result carrying bash (builtin)'s cd and exports (shell_cwd,
+// shell_pwd, shell_env) as a fork has it, anew, else null if it carries
+// none. No fork keeps the logical directory, which names the original's
+// folder by its links; the native one stands in. A worktree's (wt) has
+// the directory in its own checkout, or as it was if outside, and no
+// exports, which often name the old checkout (VIRTUAL_ENV, PATH). One
+// into another folder (moved) keeps neither.
+static Str copycarry(Arena *a, Arena scratch, EvRec *rec, CopyWt *wt, b32 moved,
+                     Str to, b32 win)
+{
+    b32 any = 0;
+    for (Json *m = rec->root->child; rec->ev==EV_TOOLEND && m; m = m->next) {
+        any |= m->key=="shell_cwd" || m->key=="shell_pwd" || m->key=="shell_env";
+    }
+    if (!any) {
+        return {};
+    }
+    Buf     b(a, 1024);
+    JsonOut w = {&b};
+    putobject(&w);
+    putstrkey(&w, "sid", to);
+    for (Json *m = rec->root->child; m; m = m->next) {
+        if (m->key=="sid" || m->key=="shell_pwd" ||
+                (wt && m->key=="shell_env") || (moved && m->key=="shell_cwd")) {
+            continue;
+        }
+        putkey(&w, m->key);
+        Str re = wt && m->key=="shell_cwd" && m->type==JSON_STRING && m->str.len
+                 ? copyremap(&scratch, m->str, wt->src, wt->path, win) : Str{};
+        if (re.len) {
+            putstr(&w, re);
+        } else {
+            putjson(&w, m);
+        }
+    }
+    putend(&w);
+    putbyte(&b, '\n');
+    return finish(&b);
+}
+
+// Whether a fork into another folder leaves out a record: its prefix and
+// the tools that joined it, instructions, memory and snapshots, and
+// grants, revokes and denies of paths in the old folder (wt->src, or
+// wt->alt).
 static b32 movedrops(Arena scratch, EvRec *rec, CopyWt *wt, b32 win)
 {
     switch (rec->ev) {
     case EV_PREFIX:
+    case EV_TOOLS:
     case EV_INSTRUCTIONS:
     case EV_MEMORY:
     case EV_SNAP:
         return 1;
-    case EV_GRANT: {
+    case EV_GRANT:
+    case EV_REVOKE:
+    case EV_DENY: {
         Str p = jsonstr(jsonget(rec->root, "path"));
         return p.len && (copyremap(&scratch, p, wt->src, wt->src, win).len ||
                          (wt->alt.len && copyremap(&scratch, p, wt->alt, wt->alt, win).len));
@@ -1519,10 +1675,10 @@ struct CopyRef {
 // session record says so, with moved_from, and keeps only the roots
 // outside the old folder, and memory:1 if memory was on, to be decided
 // anew. Of the records that describe or act on the old folder, none
-// come along: its prefix, instructions and memory, which the new
-// folder's replace when it opens, its snapshots, which a rewind would
-// write back there, and its grants of paths there. A notice of kind
-// "moved" tells its agent, last.
+// come along: its prefix and the tools that joined it, instructions and
+// memory, which the new folder's replace when it opens, its snapshots,
+// which a rewind would write back there, and its grants of paths there.
+// A notice of kind "moved" tells its agent, last.
 static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
                        Str to, Slice<Str> olds, Slice<Str> news, i64 turn,
                        i64 now, b32 win, i32 kind = COPY_FORK, CopyWt *wt = 0)
@@ -1589,6 +1745,7 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
     // text of their ids, which point into lines: each push follows the
     // last use of that line's parse, as in logopen
     b32            bypass   = 0;
+    b32            paused   = 0;  // by the last pause record
     b32            memory   = 0;
     Str            planfile = {};
     Str            cwd      = {};  // raw, from the session record
@@ -1672,6 +1829,9 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         case EV_MODE:
             bypass   = jsonstr(jsonget(rec.root, "mode")) == "bypass";
             planfile = clone(a, jsonstr(jsonget(rec.root, "path")));
+            break;
+        case EV_PAUSE:
+            paused = jsonint(jsonget(rec.root, "on"), 0) != 0;
             break;
         }
     }
@@ -1810,6 +1970,8 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
             line = evend(&w);
         } else if (moved && movedrops(t, &rec, wt, win)) {
             continue;  // of the old folder
+        } else if ((re = copycarry(&t, carve(&t, 1<<16), &rec, wt, moved, to, win)).len) {
+            line = re;  // bash (builtin)'s carried cd, as the fork has it
         } else if (wt && !moved &&
                    (re = copyremapped(&t, carve(&t, 1<<16), &rec, wt, to, win)).len) {
             line = re;  // its paths in the original's checkout, in the worktree's
@@ -1910,6 +2072,13 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         printreplaced(&out, evend(&w), o, n);
         r.open = 0;
     }
+    if (paused) {
+        // So was a pause: the copy goes when asked
+        Buf   b(&scratch, 128);
+        EvOut w = evbegin(&b, to, ++last, now, EV_PAUSE);
+        putintkey(&w.json, "on", 0);
+        printreplaced(&out, evend(&w), o, n);
+    }
     if (bypass && !imported) {
         // Bypass was the user's pick for that session alone
         Buf   b(&scratch, 256 + planfile.len);
@@ -1935,6 +2104,9 @@ static LogCopy logcopy(Arena *a, Arena scratch, Slice<Str> lines, Str from,
         EvOut w = evbegin(&b, to, last+1, now, EV_TITLE);
         putstrkey(&w.json, "text", r.title);
         putstrkey(&w.json, "by", "auto");
+        // The copy ends here: the records before it are from, whose
+        // cost its own view counts, not this one's (copyusd)
+        putstrkey(&w.json, "copy_of", from);
         print(&out, evend(&w));
     }
     r.log   = finish(&out);
@@ -2013,7 +2185,7 @@ static b32 importdrops(i32 ev, Str key)
     return key=="spill" || key=="bytes" || key=="image" || key=="images" ||
            key=="width" || key=="height" || key=="shot" || key=="pdf" ||
            key=="pages" || key=="child" || key=="host" || key=="job" ||
-           key=="to";
+           key=="to" || key=="shell_cwd" || key=="shell_pwd" || key=="shell_env";
 }
 
 // A tool result, notice or user record without the fields an import

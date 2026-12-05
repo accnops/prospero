@@ -18,6 +18,23 @@
 // host than its parent's (phost) goes under that parent, in its
 // section and host heading, marked away.
 //
+// With byfolder (the Folders view), the groups are not shown: under
+// each host, or at the top with no host headings, the live roots go
+// under a heading for each project folder (SideSess.folder), those of no
+// folder under one of their own, the headings in the order of their
+// first roots, so that a folder ranks by its newest session as the
+// roots are sorted. Archived and the Trash are as without it. While
+// the GUI holds its rows still, the headings it last showed (held, by
+// key) keep that order among themselves in the slots they take, so that
+// a session leaving its folder never moves the folder from under the
+// pointer; a new heading takes its own place. A
+// heading's label is the folder's last segment, with as many before it
+// as tell it apart from the host's other folders (sidelabel).
+//
+// Several sessions can be picked at once (the GUI's selection): a
+// Shift-click picks the rows from the anchor's to its own that may be
+// picked (sidepickrange), all in the Trash or none of them.
+//
 // Every heading folds, and so does a session with subagents. The user's
 // choices are kept by key (folds: 1 folded, 0 open); without one, the
 // Archived and Trash headings are folded and everything else open. A session stays
@@ -26,10 +43,14 @@
 // hidden. A folded row's sessions are left out of the rows.
 //
 // A subagent cannot be resumed, so one whose task is over is done for
-// good. A session with SIDE_DONEMIN or more such subagents lists the
-// rest, those at work, asking, or in view (and those above them), then
-// a "finished" row over the done ones, folded unless opened, so that
-// dozens of done subagents do not bury the few still at work.
+// good; one between turns with background jobs running is not, since a
+// job's end starts its next turn (#99). A session with SIDE_DONEMIN or
+// more done subagents lists the rest, those at work, asking, with jobs,
+// or in view (and those above them), then a "finished" row over the
+// done ones, folded unless opened, so that dozens of done subagents do
+// not bury the few still at work. Under it, with byat, the done ones
+// come by their subtrees' latest time, most recent first, as roots do:
+// done, their times hold still, so none leapfrogs another (#99).
 //
 // Fold keys:
 //   g:NAME            a group
@@ -41,6 +62,7 @@
 //   t|h:HOST          a host's heading under it
 //   s:HOST:SID        a session with subagents
 //   d:HOST:SID        its finished subagents
+//   f:HOST:PATH       a folder (byfolder), PATH empty for no folder
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -51,6 +73,7 @@ enum : i32 {
     SROW_ARCHIVED,  // the Archived heading
     SROW_TRASH,     // the Trash heading
     SROW_DONE,      // a session's finished subagents
+    SROW_FOLDER,    // a project folder (byfolder)
 };
 
 // The sections a root can be in (sidein).
@@ -63,6 +86,7 @@ enum : i32 {
 enum : i32 {
     SIDE_DEPTH   = 16,  // levels of subagents placed under their parents
     SIDE_DONEMIN = 3,   // finished subagents that fold into a row of their own
+    SIDE_HELDMAX = 256, // folder headings whose order the GUI holds (SideIn.held)
 };
 
 // A session as the sidebar sees it.
@@ -72,11 +96,15 @@ struct SideSess {
     Str  parent;    // a subagent's, else empty
     i32  phost;     // that parent's host index + 1, if another host's
     Str  group;     // its group, if any: only a root's counts
+    Str  folder;    // its project's folder, empty for none: only a root's
+                    // counts
     b32  archived;  // only a root's counts
     b32  trashed;   // in the Trash: only a root's counts
     b32  active;    // runs a turn
     b32  asks;      // waits for the user
+    b32  jobs;      // has background jobs running, whose ends start turns
     b32  shown;     // the session in view
+    b32  pick;      // the GUI lets it be picked (a root of its own)
     i64  at;        // its time to sort by (byat), on its host's clock
 };
 
@@ -90,12 +118,15 @@ struct SideHost {
 struct SideIn {
     Slice<SideSess> sess;    // each host's newest first
     b32             byat;    // roots by their subtrees' latest at
+    b32             byfolder;// live roots under folder headings, no groups
     Slice<SideHost> hosts;   // in order
     Slice<Str>      groups;  // in order, empty ones included
     Map<b32>       *folds;   // the user's choices: 1 folded, 0 open
     b32             heads;   // host headings shown
     b32             archive; // the Archived heading shown even if empty,
                              // as a place to drop a session
+    Slice<u64>      held;    // byfolder: the folder headings' keys, hashed,
+                             // in the order to hold them in, if any
 };
 
 struct SideRow {
@@ -104,6 +135,8 @@ struct SideRow {
     i32 host;     // SROW_HOST and SROW_SESSION: index into the hosts
     i32 sess;     // SROW_SESSION: index into the sessions, else -1
     Str group;    // SROW_GROUP: its name; else the group it is in, if any
+    Str folder;   // SROW_FOLDER: its path, empty for no folder
+    Str label;    // SROW_FOLDER: its name to show (sidelabel)
     b32 archived; // under the Archived heading, or it
     b32 trashed;  // under the Trash heading, or it
     Str key;      // its fold key, empty if it does not fold
@@ -125,8 +158,8 @@ struct SideTree {
     i32                      *size;     // sessions in its subtree
     b32                      *active;   // something in its subtree runs or asks
     b32                      *asks;     // something in its subtree asks
-    b32                      *keep;     // something in its subtree runs, asks
-                                        // or is in view: not finished
+    b32                      *keep;     // something in its subtree runs, asks,
+                                        // has jobs or is in view: not finished
     i64                      *at;       // the latest at in its subtree, on
                                         // its root's host
 };
@@ -151,7 +184,7 @@ static void sideplace(SideTree *t, i32 i, i32 root, i32 depth)
     t->size[i]   = 1;
     t->active[i] = s->active || s->asks;
     t->asks[i]   = s->asks;
-    t->keep[i]   = s->active || s->asks || s->shown;
+    t->keep[i]   = s->active || s->asks || s->jobs || s->shown;
     t->at[i]     = s->at;
     i32 host     = t->in->sess[root].host;
     Slice<i32> k = t->kids[i];
@@ -172,8 +205,8 @@ static void sideplace(SideTree *t, i32 i, i32 root, i32 depth)
     }
 }
 
-// A root and its subtree's time, to sort roots by (sort hands its
-// comparator no context).
+// A session and its subtree's time, to sort roots or finished
+// subagents by (sort hands its comparator no context).
 struct SideAt {
     i64 at;
     i32 root;
@@ -247,23 +280,88 @@ static void sideemit(SideTree *t, i32 i, i32 depth, Str group, i32 aside, i32 le
     f.count    = size;
     f.folded   = sidefolded(t->in, f.key, 1);
     t->rows = push(t->a, t->rows, f);
-    for (iz n = 0; !f.folded && n < k.len; n++) {
-        if (t->under[k[n]]==i && !t->keep[k[n]]) {
-            sideemit(t, k[n], depth+2, group, aside, level+1);
+    if (f.folded) {
+        return;
+    }
+    // Oldest first, or with byat by their subtrees' latest time, most
+    // recent first: those on another host than the root's, another
+    // clock, after them as they came
+    SideAt *by   = alloc<SideAt>(t->a, done);
+    i32     nby  = 0;
+    i32     host = t->in->sess[t->root[i]].host;
+    for (iz n = 0; n < k.len; n++) {
+        i32 c = k[n];
+        if (t->under[c]==i && !t->keep[c]) {
+            b32 here = t->in->sess[c].host == host;
+            by[nby++] = {here ? t->at[c] : (i64)((u64)1<<63), c};
         }
+    }
+    if (t->in->byat) {
+        sort(by, nby, sideatafter, *t->a);
+    }
+    for (i32 n = 0; n < nby; n++) {
+        sideemit(t, by[n].root, depth+2, group, aside, level+1);
     }
 }
 
 // Whether a root belongs to a section: a group's (SIDE_LIVE, group),
 // the ungrouped (SIDE_LIVE, group empty), the archived or the Trash.
-static b32 sidein(SideSess *s, i32 aside, Str group)
+static b32 sidein(SideIn *in, SideSess *s, i32 aside, Str group)
 {
     if (s->trashed) {
         return aside == SIDE_TRASH;
     } else if (s->archived) {
         return aside == SIDE_ARCHIVED;
     }
-    return aside==SIDE_LIVE && s->group==group;
+    return aside==SIDE_LIVE && (in->byfolder || s->group==group);
+}
+
+// The segments of a path, separated by / or \, empty ones left out.
+static Slice<Str> sidesegs(Arena *a, Str path)
+{
+    Slice<Str> r = {};
+    iz         b = 0;
+    for (iz i = 0; i <= path.len; i++) {
+        if (i==path.len || path[i]=='/' || path[i]=='\\') {
+            if (i > b) {
+                r = push(a, r, Str(path.data+b, i-b));
+            }
+            b = i + 1;
+        }
+    }
+    return r;
+}
+
+// The last n segments of a path, joined by its own separators.
+static Str sidetail(Str path, Slice<Str> segs, iz n)
+{
+    if (n > segs.len) {
+        return path;
+    }
+    Str first = segs[segs.len-n];
+    Str last  = segs[segs.len-1];
+    return Str(first.data, last.data+last.len-first.data);
+}
+
+// How folders[i] is shown: its last segment, with as many before it as
+// tell it apart from every other folder's as many, else the whole path.
+static Str sidelabel(Arena *a, Slice<Str> folders, iz i)
+{
+    Slice<Str> mine = sidesegs(a, folders[i]);
+    for (iz n = 1; n <= mine.len; n++) {
+        Str tail = sidetail(folders[i], mine, n);
+        b32 same = 0;
+        for (iz k = 0; !same && k < folders.len; k++) {
+            if (k != i) {
+                Slice<Str> segs = sidesegs(a, folders[k]);
+                same = segs.len>=n && sidetail(folders[k], segs, n)==tail;
+            }
+        }
+        if (!same) {
+            return tail;
+        }
+    }
+    return folders[i];
 }
 
 // A section's roots of one host (host >= 0) or of all, and what they
@@ -279,7 +377,7 @@ static SideSum sidesum(SideTree *t, Slice<i32> roots, i32 host, i32 aside, Str g
     SideSum r = {};
     for (iz n = 0; n < roots.len; n++) {
         SideSess *s = &t->in->sess[roots[n]];
-        if ((host<0 || s->host==host) && sidein(s, aside, group)) {
+        if ((host<0 || s->host==host) && sidein(t->in, s, aside, group)) {
             r.any    = 1;
             r.count += t->size[roots[n]];
             r.asks  |= t->asks[roots[n]];
@@ -305,6 +403,91 @@ static SideSum sidesums(SideTree *t, Slice<i32> roots, i32 h, i32 aside, Str gro
 }
 
 static void sidehost(SideTree *, Slice<i32>, i32, i32, i32, Str, Str, b32);
+
+static Str sidefolderkey(Arena *a, SideIn *in, i32 h, Str folder)
+{
+    return concat(a, concat(a, concat(a, "f:", in->hosts[h].key), ":"), folder);
+}
+
+// A host's folders, in the order of their first roots, put back in the
+// held order (SideIn.held) among the slots the held ones take.
+static void sidehold(SideTree *t, Slice<Str> folders, i32 h)
+{
+    SideIn *in = t->in;
+    if (!in->held.len || folders.len < 2) {
+        return;
+    }
+    i32 *slot = alloc<i32>(t->a, folders.len);  // where the held ones are, ascending
+    i32 *at   = alloc<i32>(t->a, folders.len);  // and their places in held
+    Str *str  = alloc<Str>(t->a, folders.len);
+    i32  n    = 0;
+    for (iz f = 0; f < folders.len; f++) {
+        u64 k = hash(sidefolderkey(t->a, in, h, folders[f]));
+        for (iz i = 0; i < in->held.len; i++) {
+            if (in->held[i] == k) {
+                slot[n] = (i32)f;
+                at[n]   = (i32)i;
+                str[n]  = folders[f];
+                n++;
+                break;
+            }
+        }
+    }
+    for (i32 i = 1; i < n; i++) {  // few: insertion sort by place in held
+        for (i32 k = i; k>0 && at[k-1]>at[k]; k--) {
+            i32 p = at[k-1];   at[k-1]  = at[k];   at[k]  = p;
+            Str x = str[k-1];  str[k-1] = str[k];  str[k] = x;
+        }
+    }
+    for (i32 i = 0; i < n; i++) {
+        folders[slot[i]] = str[i];
+    }
+}
+
+// A host's live roots under a heading for each folder, in the order of
+// their first roots.
+static void sidefolders(SideTree *t, Slice<i32> roots, i32 h, i32 depth)
+{
+    SideIn    *in      = t->in;
+    Slice<Str> folders = {};
+    for (iz n = 0; n < roots.len; n++) {
+        SideSess *s   = &in->sess[roots[n]];
+        b32       dup = s->host!=h || !sidein(in, s, SIDE_LIVE, {});
+        for (iz k = 0; !dup && k < folders.len; k++) {
+            dup = folders[k] == s->folder;
+        }
+        if (!dup) {
+            folders = push(t->a, folders, s->folder);
+        }
+    }
+    sidehold(t, folders, h);
+    for (iz f = 0; f < folders.len; f++) {
+        SideRow r = {};
+        r.kind   = SROW_FOLDER;
+        r.depth  = depth;
+        r.host   = h;
+        r.sess   = -1;
+        r.folder = folders[f];
+        r.label  = folders[f].len ? sidelabel(t->a, folders, f) : Str{};
+        r.key    = sidefolderkey(t->a, in, h, folders[f]);
+        for (iz n = 0; n < roots.len; n++) {
+            SideSess *s = &in->sess[roots[n]];
+            if (s->host==h && sidein(in, s, SIDE_LIVE, {}) && s->folder==folders[f]) {
+                r.count += t->size[roots[n]];
+                r.asks  |= t->asks[roots[n]];
+            }
+        }
+        r.forced = r.asks;
+        r.folded = sidefolded(in, r.key, 0) && !r.forced;
+        t->rows  = push(t->a, t->rows, r);
+        for (iz n = 0; !r.folded && n < roots.len; n++) {
+            SideSess *s = &in->sess[roots[n]];
+            if (s->host==h && sidein(in, s, SIDE_LIVE, {}) && s->folder==folders[f]) {
+                sideemit(t, roots[n], depth+1, {}, SIDE_LIVE, 0);
+            }
+        }
+    }
+}
 
 // A section's sessions, under host headings when there are any, a host
 // under another (SideHost.under) after that one's sessions, a level in.
@@ -348,10 +531,15 @@ static void sidehost(SideTree *t, Slice<i32> roots, i32 h, i32 depth, i32 aside,
                 return;
             }
         }
-        for (iz n = 0; n < roots.len; n++) {
-            SideSess *s = &in->sess[roots[n]];
-            if (s->host==h && sidein(s, aside, group)) {
-                sideemit(t, roots[n], depth + (in->heads ? 1 : 0), group, aside, 0);
+        i32 inner = depth + (in->heads ? 1 : 0);
+        if (in->byfolder && aside==SIDE_LIVE) {
+            sidefolders(t, roots, h, inner);
+        } else {
+            for (iz n = 0; n < roots.len; n++) {
+                SideSess *s = &in->sess[roots[n]];
+                if (s->host==h && sidein(in, s, aside, group)) {
+                    sideemit(t, roots[n], inner, group, aside, 0);
+                }
             }
         }
         for (i32 k = 0; k < (i32)in->hosts.len; k++) {
@@ -463,7 +651,7 @@ static Slice<SideRow> sidetree(Arena *a, SideIn *in)
             roots[r] = by[r].root;
         }
     }
-    for (iz i = 0; i < groups.len; i++) {
+    for (iz i = 0; !in->byfolder && i < groups.len; i++) {
         SideSum sum = sidesum(&t, roots, -1, SIDE_LIVE, groups[i]);
         SideRow r   = {};
         r.kind   = SROW_GROUP;
@@ -519,4 +707,36 @@ static Slice<SideRow> sidetree(Arena *a, SideIn *in)
         }
     }
     return t.rows;
+}
+
+// A Shift-click's picks: the rows from the anchor's (from) to the
+// clicked one's (to), both included, that may be picked (SideSess.pick)
+// and are in the clicked one's place, the Trash or not, as indices into
+// the sessions. With the anchor not among the rows, or in the other
+// place, the clicked one alone. Empty if the clicked one is not shown.
+static Slice<i32> sidepickrange(Arena *a, SideIn *in, Slice<SideRow> rows, i32 from, i32 to)
+{
+    iz i0 = -1;
+    iz i1 = -1;
+    for (iz i = 0; i < rows.len; i++) {
+        if (rows[i].kind == SROW_SESSION) {
+            i0 = rows[i].sess==from ? i : i0;
+            i1 = rows[i].sess==to   ? i : i1;
+        }
+    }
+    Slice<i32> r = {};
+    if (i1 < 0) {
+        return r;
+    } else if (i0<0 || !rows[i0].trashed!=!rows[i1].trashed) {
+        i0 = i1;
+    }
+    iz lo = i0<i1 ? i0 : i1;
+    iz hi = i0<i1 ? i1 : i0;
+    for (iz i = lo; i <= hi; i++) {
+        SideRow *w = &rows[i];
+        if (w->kind==SROW_SESSION && !w->trashed==!rows[i1].trashed && in->sess[w->sess].pick) {
+            r = push(a, r, w->sess);
+        }
+    }
+    return r;
 }

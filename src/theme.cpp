@@ -1,6 +1,5 @@
-// Color themes: the GUI's dark and light palettes, Gruvbox's dark one,
-// at hard contrast,
-// and the choice between them
+// Color themes: the GUI's dark and light palettes, and the choice
+// between them
 //
 // A palette holds every color the GUI draws itself: the transcript's
 // text, links, code spans and code blocks with their highlight classes
@@ -18,10 +17,15 @@
 // backgrounds it is drawn on, by the WCAG's measure: a contrast ratio of
 // at least 4.5 (AA for normal text).
 //
-// The setting, [ui] theme, is dark, light, gruvbox, or system, the
-// default, which follows the operating system's preference as the
-// platform reports it, at startup and whenever it changes (gui_systheme),
-// between dark and light.
+// The setting, [ui] theme, is dark, light, or system, the default, which
+// follows the operating system's preference as the platform reports it,
+// at startup and whenever it changes (gui_systheme). It may instead name
+// a [theme NAME] section, a theme of the configuration's: a base, dark
+// or light, whose palette it starts from, and colors laid over it by
+// key (themekeys), as #rgb or #rrggbb. A button or toggle given a color
+// of its own whose hover and pressed shades are left unset gets shades
+// that differ from it as the base's differ from its own (themebuild), as
+// do a field and a scrollbar. A tool's output, left unset, follows code.
 //
 // This is free and unencumbered software released into the public domain.
 
@@ -29,11 +33,10 @@ enum : i32 {
     THEME_SYSTEM,
     THEME_DARK,
     THEME_LIGHT,
-    THEME_GRUVBOX,
     THEME_COUNT,
 };
 
-static Str themenames[] = {"system", "dark", "light", "gruvbox"};
+static Str themenames[] = {"system", "dark", "light"};
 static_assert(countof(themenames) == THEME_COUNT);
 
 struct Palette {
@@ -43,7 +46,9 @@ struct Palette {
     u32 panel;      // window background
     u32 paneltext;
     u32 paneldim;   // disabled text and hints
-    u32 frame;      // fields, opaque
+    u32 frame;      // fields, opaque: at rest, under the mouse, active
+    u32 framehover;
+    u32 frameactive;
     u32 selrow;     // a selected row (the sidebar's session), opaque
     u32 rowhover;   // a row under the mouse, and pressed, opaque
     u32 rowpress;
@@ -53,17 +58,24 @@ struct Palette {
     u32 btnon;      // a toggle that is on, and it under the mouse: a toggle
     u32 btnonhover; // that is off has no fill, so on stands out from it
     u32 bar;        // progress bars, under paneltext
-    // ImGui's accents, the stock style's where 0: the focused window's
-    // title bar and selected tab, under paneltext; and checks, sliders,
-    // a selected tab's overline, separators dragged, the docking preview
-    u32 title;
-    u32 accent;
+    u32 tabbar;     // behind panes' tabs (and floating windows' titles)
+    u32 tabbaron;   // that of the pane with focus
+    u32 tab;        // a pane's tab, and the one selected, under paneltext
+    u32 tabsel;
+    u32 accent;     // check marks, sliders, the focused tab's line, a
+                    // splitter under the mouse, docking's preview
+    u32 border;     // borders and separators, opaque on panel
+    u32 scroll;     // scrollbars' grab: at rest, under the mouse, pressed
+    u32 scrollhover;
+    u32 scrollpress;
+    u32 scrolltrack; // behind the grab
+    u32 menubar;    // the main menu bar, under paneltext
     // The transcript, on panel
     u32 text;
     u32 dim;        // headers and secondary text
     u32 reasoning;  // reasoning and notes (STYLE_DIM)
     u32 link;
-    u32 code;       // code spans
+    u32 code;       // Markdown's code spans
     u32 codetext;   // plain text in code blocks, on codebg
     u32 codebg;
     u32 headerbg;   // table header rows
@@ -76,6 +88,7 @@ struct Palette {
     u32 toolbg;     // tool rows
     u32 askbg;      // ask cards
     u32 summary;    // a tool row's arguments, an ask's path
+    u32 tooltext;   // a tool's output as plain text, on toolbg
     u32 hl[HL_COUNT];  // code highlight classes on codebg (HL_PLAIN unused)
     // States, as text on panel, toolbg, askbg and selrow
     u32 ok;
@@ -102,6 +115,8 @@ static Palette themedark = {
     .paneltext = rgb(255, 255, 255),
     .paneldim  = rgb(153, 153, 153),
     .frame     = rgb( 30,  47,  74),
+    .framehover  = rgb( 48,  64,  79),
+    .frameactive = rgb( 54,  84, 120),
     .selrow    = rgb( 32,  58,  89),
     .rowhover  = rgb( 28,  46,  70),
     .rowpress  = rgb( 36,  54,  80),
@@ -111,6 +126,17 @@ static Palette themedark = {
     .btnon     = rgb( 24,  98, 184),
     .btnonhover= rgb( 36, 112, 204),
     .bar       = rgb( 52,  96, 170),
+    .tabbar    = rgb( 10,  10,  10),
+    .tabbaron  = rgb( 41,  74, 122),
+    .tab       = rgb( 45,  87, 144),
+    .tabsel    = rgb( 51, 105, 173),
+    .accent    = rgb( 66, 150, 250),
+    .border    = rgb( 62,  62,  72),
+    .scroll    = rgb( 79,  79,  79),
+    .scrollhover = rgb(105, 105, 105),
+    .scrollpress = rgb(130, 130, 130),
+    .scrolltrack = rgb( 10,  10,  10),
+    .menubar   = rgb( 36,  36,  36),
     .text      = rgb(222, 222, 222),
     .dim       = rgb(160, 170, 190),
     .reasoning = rgb(150, 150, 150),
@@ -128,6 +154,7 @@ static Palette themedark = {
     .toolbg    = rgb( 34,  36,  40),
     .askbg     = rgb( 48,  42,  30),
     .summary   = rgb(200, 200, 205),
+    .tooltext  = rgb(225, 190, 140),
     .hl = {
         0,
         rgb(118, 160, 115),  // comment
@@ -165,6 +192,8 @@ static Palette themelight = {
     .paneltext = rgb(  0,   0,   0),
     .paneldim  = rgb( 98,  98,  98),
     .frame     = rgb(255, 255, 255),
+    .framehover  = rgb(171, 204, 244),
+    .frameactive = rgb(124, 180, 247),
     .selrow    = rgb(186, 212, 243),
     .rowhover  = rgb(206, 224, 246),
     .rowpress  = rgb(190, 212, 240),
@@ -174,6 +203,17 @@ static Palette themelight = {
     .btnon     = rgb(100, 160, 240),
     .btnonhover= rgb( 84, 144, 228),
     .bar       = rgb(150, 190, 240),
+    .tabbar    = rgb(209, 209, 209),
+    .tabbaron  = rgb(255, 255, 255),
+    .tab       = rgb(237, 245, 255),
+    .tabsel    = rgb(180, 213, 253),
+    .accent    = rgb( 66, 150, 250),
+    .border    = rgb(153, 153, 153),
+    .scroll    = rgb(189, 189, 189),
+    .scrollhover = rgb(148, 148, 148),
+    .scrollpress = rgb(125, 125, 125),
+    .scrolltrack = rgb(245, 245, 245),
+    .menubar   = rgb(219, 219, 219),
     .text      = rgb( 32,  33,  36),
     .dim       = rgb( 80,  88, 100),
     .reasoning = rgb( 92,  92,  96),
@@ -191,6 +231,7 @@ static Palette themelight = {
     .toolbg    = rgb(230, 231, 234),
     .askbg     = rgb(252, 243, 220),
     .summary   = rgb( 52,  56,  64),
+    .tooltext  = rgb(150,  60,   0),
     .hl = {
         0,
         rgb( 89,  99, 110),  // comment
@@ -221,82 +262,167 @@ static Palette themelight = {
     .termcursor = rgb( 32,  33,  36),
 };
 
-// Gruvbox's dark palette at hard contrast (github.com/morhetz/gruvbox):
-// bg0_h for panels, bg0 for code blocks, fg1 for text, and its bright
-// accents, which read on its dark backgrounds. Where one does not, by
-// the measure above, it is lightened as little as it takes: red
-// (#fb4934), much for states, which must read on bg1, barely for code;
-// blue (#83a598) for links and running states, while code keeps it;
-// gray (#928374) for comments. Rows selected and under the mouse take
-// bg1 and bg0_s, as
-// bg2 is too light for the accents on it, and dim text fg3. Buttons
-// rest on bg1, so that one toggled on, in faded blue, stands apart. ImGui's own
-// blue accents give way to bg2 for title bars and tabs, yellow for the
-// rest.
-static Palette themegruvbox = {
-    .dark      = 1,
-    .clear     = rgb( 40,  40,  40),  // bg0
-    .panel     = rgb( 29,  32,  33),  // bg0_h
-    .paneltext = rgb(235, 219, 178),  // fg1
-    .paneldim  = rgb(189, 174, 147),  // fg3
-    .frame     = rgb( 60,  56,  54),  // bg1
-    .selrow    = rgb( 60,  56,  54),  // bg1
-    .rowhover  = rgb( 50,  48,  47),  // bg0_s
-    .rowpress  = rgb( 60,  56,  54),  // bg1
-    .btn       = rgb( 60,  56,  54),  // bg1
-    .btnhover  = rgb( 80,  73,  69),  // bg2
-    .btnpress  = rgb(102,  92,  84),  // bg3
-    .btnon     = rgb(  7, 102, 120),  // faded blue
-    .btnonhover= rgb(  6,  92, 108),  // faded blue, darker
-    .bar       = rgb(  7, 102, 120),  // faded blue
-    .title     = rgb( 80,  73,  69),  // bg2
-    .accent    = rgb(250, 189,  47),  // yellow
-    .text      = rgb(235, 219, 178),  // fg1
-    .dim       = rgb(189, 174, 147),  // fg3
-    .reasoning = rgb(168, 153, 132),  // fg4
-    .link      = rgb(136, 169, 156),  // blue, lightened
-    .code      = rgb(254, 128,  25),  // orange
-    .codetext  = rgb(235, 219, 178),  // fg1
-    .codebg    = rgb( 40,  40,  40),  // bg0
-    .headerbg  = rgb( 60,  56,  54),  // bg1
-    .quote     = rgb(102,  92,  84),  // bg3
-    .rule      = rgb( 80,  73,  69),  // bg2
-    .marker    = rgb(168, 153, 132),  // fg4
-    .sel       = rgb( 80,  73,  69),  // bg2
-    .seltext   = rgb(251, 241, 199),  // fg0
-    .userbg    = rgb( 60,  56,  54),  // bg1
-    .toolbg    = rgb( 50,  48,  47),  // bg0_s
-    .askbg     = rgb( 60,  52,  36),  // bg1 toward yellow
-    .summary   = rgb(213, 196, 161),  // fg2
-    .hl = {
-        0,
-        rgb(154, 140, 126),  // comment: gray, lightened
-        rgb(251,  83,  63),  // keyword: red, lightened
-        rgb(250, 189,  47),  // type: yellow
-        rgb(184, 187,  38),  // string: green
-        rgb(211, 134, 155),  // number: purple
-        rgb(142, 192, 124),  // preprocessor: aqua
-        rgb(131, 165, 152),  // variable: blue
-        rgb(184, 187,  38),  // function: green
-        rgb(184, 187,  38),  // diff inserted: green
-        rgb(251,  83,  63),  // diff deleted: red, lightened
-        rgb(131, 165, 152),  // diff header: blue
-    },
-    .ok        = rgb(184, 187,  38),  // green
-    .bad       = rgb(252, 123, 108),  // red, lightened
-    .amber     = rgb(250, 189,  47),  // yellow
-    .active    = rgb(136, 169, 156),  // blue, lightened
-    .stale     = rgb(254, 128,  25),  // orange
-    .ansi = {
-        rgb( 40,  40,  40), rgb(204,  36,  29), rgb(152, 151,  26), rgb(215, 153,  33),
-        rgb( 69, 133, 136), rgb(177,  98, 134), rgb(104, 157, 106), rgb(168, 153, 132),
-        rgb(146, 131, 116), rgb(251,  73,  52), rgb(184, 187,  38), rgb(250, 189,  47),
-        rgb(131, 165, 152), rgb(211, 134, 155), rgb(142, 192, 124), rgb(235, 219, 178),
-    },
-    .termfg     = rgb(235, 219, 178),  // fg1
-    .termbg     = rgb( 29,  32,  33),  // bg0_h
-    .termcursor = rgb(235, 219, 178),  // fg1
+// A [theme NAME] key and the palette color it sets, in config.cpp's
+// order there (theme_test checks the two lists agree).
+struct ThemeKey {
+    Str key;
+    iz  off;  // into Palette, of a u32
 };
+
+#define TK(k, f)     {k, __builtin_offsetof(Palette, f)}
+#define TKA(k, f, i) {k, __builtin_offsetof(Palette, f) + (i)*(iz)sizeof(u32)}
+static ThemeKey themekeys[] = {
+    TK("gap", clear),
+    TK("panel", panel),
+    TK("panel_text", paneltext),
+    TK("panel_dim", paneldim),
+    TK("field", frame),
+    TK("field_hover", framehover),
+    TK("field_active", frameactive),
+    TK("row_selected", selrow),
+    TK("row_hover", rowhover),
+    TK("row_pressed", rowpress),
+    TK("button", btn),
+    TK("button_hover", btnhover),
+    TK("button_pressed", btnpress),
+    TK("toggle_on", btnon),
+    TK("toggle_on_hover", btnonhover),
+    TK("progress", bar),
+    TK("tab_bar", tabbar),
+    TK("tab_bar_focused", tabbaron),
+    TK("tab", tab),
+    TK("tab_selected", tabsel),
+    TK("accent", accent),
+    TK("border", border),
+    TK("scrollbar", scroll),
+    TK("scrollbar_hover", scrollhover),
+    TK("scrollbar_pressed", scrollpress),
+    TK("scrollbar_track", scrolltrack),
+    TK("menu_bar", menubar),
+    TK("text", text),
+    TK("text_dim", dim),
+    TK("reasoning", reasoning),
+    TK("link", link),
+    TK("code", code),
+    TK("code_block", codebg),
+    TK("code_block_text", codetext),
+    TK("table_header", headerbg),
+    TK("quote", quote),
+    TK("rule", rule),
+    TK("list_marker", marker),
+    TK("selection", sel),
+    TK("selection_text", seltext),
+    TK("user_message", userbg),
+    TK("tool_row", toolbg),
+    TK("ask_card", askbg),
+    TK("tool_summary", summary),
+    TK("tool_output", tooltext),
+    TKA("syntax_comment", hl, 1),
+    TKA("syntax_keyword", hl, 2),
+    TKA("syntax_type", hl, 3),
+    TKA("syntax_string", hl, 4),
+    TKA("syntax_number", hl, 5),
+    TKA("syntax_preprocessor", hl, 6),
+    TKA("syntax_variable", hl, 7),
+    TKA("syntax_function", hl, 8),
+    TKA("diff_inserted", hl, 9),
+    TKA("diff_deleted", hl, 10),
+    TKA("diff_header", hl, 11),
+    TK("ok", ok),
+    TK("error", bad),
+    TK("waiting", amber),
+    TK("running", active),
+    TK("alarm", stale),
+    TKA("term_black", ansi, 0),
+    TKA("term_red", ansi, 1),
+    TKA("term_green", ansi, 2),
+    TKA("term_yellow", ansi, 3),
+    TKA("term_blue", ansi, 4),
+    TKA("term_magenta", ansi, 5),
+    TKA("term_cyan", ansi, 6),
+    TKA("term_white", ansi, 7),
+    TKA("term_bright_black", ansi, 8),
+    TKA("term_bright_red", ansi, 9),
+    TKA("term_bright_green", ansi, 10),
+    TKA("term_bright_yellow", ansi, 11),
+    TKA("term_bright_blue", ansi, 12),
+    TKA("term_bright_magenta", ansi, 13),
+    TKA("term_bright_cyan", ansi, 14),
+    TKA("term_bright_white", ansi, 15),
+    TK("term_text", termfg),
+    TK("term_background", termbg),
+    TK("term_cursor", termcursor),
+};
+#undef TK
+#undef TKA
+
+static u32 *themecolor(Palette *p, iz off)
+{
+    return (u32 *)((u8 *)p + off);
+}
+
+// Set a palette's color by its [theme NAME] key. Returns whether the key
+// names one and the value is a color: else the palette is unchanged.
+static b32 themeput(Palette *p, Str key, Str value)
+{
+    CfgColor c = cfgcolor(value);
+    for (iz i = 0; c.ok && i < countof(themekeys); i++) {
+        if (themekeys[i].key == key) {
+            *themecolor(p, themekeys[i].off) = rgb(c.r, c.g, c.b);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// A color moved as far, channel by channel, as from base to to.
+static u32 themeshift(u32 c, u32 from, u32 to)
+{
+    u32 r = 0xff000000u;
+    for (i32 s = 0; s < 24; s += 8) {
+        i32 x = (i32)(c>>s & 255) + (i32)(to>>s & 255) - (i32)(from>>s & 255);
+        x = x<0 ? 0 : x>255 ? 255 : x;
+        r |= (u32)x << s;
+    }
+    return r;
+}
+
+// A theme of the configuration's: its base (dark unless light), then
+// the colors get(key) gives, each key of themekeys asked, then the
+// shades of a button or toggle colored but not shaded (see the top).
+template<typename F>
+static Palette themebuild(Str base, F get)
+{
+    Palette const *b = base=="light" ? &themelight : &themedark;
+    Palette        p = *b;
+    b32            tooltext = 0;
+    for (iz i = 0; i < countof(themekeys); i++) {
+        b32 set = themeput(&p, themekeys[i].key, get(themekeys[i].key));
+        tooltext |= set && themekeys[i].key=="tool_output";
+    }
+    // A tool's output was drawn in code's color before it had its own,
+    // so a theme that sets only code keeps its look
+    p.tooltext = tooltext ? p.tooltext : p.code==b->code ? b->tooltext : p.code;
+    // Each color with its shades, as offsets into Palette
+    static constexpr iz shades[][3] = {
+        #define S(f) __builtin_offsetof(Palette, f)
+        {S(btn),    S(btnhover),    S(btnpress)},
+        {S(btnon),  S(btnonhover),  -1},
+        {S(frame),  S(framehover),  S(frameactive)},
+        {S(scroll), S(scrollhover), S(scrollpress)},
+        #undef S
+    };
+    for (iz i = 0; i < countof(shades); i++) {
+        u32 c = *themecolor(&p, shades[i][0]);
+        u32 o = *themecolor((Palette *)b, shades[i][0]);
+        for (iz k = 1; c!=o && k<3 && shades[i][k]>=0; k++) {
+            u32 *s  = themecolor(&p, shades[i][k]);
+            u32  bs = *themecolor((Palette *)b, shades[i][k]);
+            *s = *s==bs ? themeshift(c, o, bs) : *s;
+        }
+    }
+    return p;
+}
 
 // The setting's value from its name, or -1 if it names none.
 static i32 themeparse(Str s)
@@ -315,7 +441,6 @@ static Palette *themepalette(i32 setting, b32 sysdark)
     switch (setting) {
     case THEME_DARK:  return &themedark;
     case THEME_LIGHT: return &themelight;
-    case THEME_GRUVBOX: return &themegruvbox;
     }
     return sysdark ? &themedark : &themelight;
 }

@@ -30,7 +30,8 @@ static Str cliusage =
 "  -C DIR        working directory (default: the current one)\n"
 "  -e ENDPOINT   endpoint URL or configured name\n"
 "  -m MODEL      model name\n"
-"  -r ROLE       role, a [role] in the configuration (run only)\n"
+"  -r ROLE       role, a [role] in the configuration, '' for none (run only;\n"
+"                default: the configuration's role)\n"
 "  -c FILE       configuration file\n"
 "  --state DIR   session storage directory\n"
 "  --skillsdir DIR  more skills, in DIR (repeatable)\n"
@@ -175,9 +176,11 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
         Str     what = name=="shell" ? jsonstr(jsonget(rp.root, "command")) :
                        name=="task"  ? jsonstr(jsonget(rp.root, "description")) :
                        name=="skill" ? jsonstr(jsonget(rp.root, "name")) :
+                       name=="open_mcp_server" ? jsonstr(jsonget(rp.root, "server")) :
                        name=="send_message" ? jsonstr(jsonget(rp.root, "to")) :
                        name=="web_search" ? jsonstr(jsonget(rp.root, "query")) :
                        name=="web_fetch" ? jsonstr(jsonget(rp.root, "url")) :
+                       name=="read_terminal" ? jsonget(rp.root, "tab")->raw :
                        jsonstr(jsonget(rp.root, "path"));
         Json   *pt   = jsonget(rp.root, "patch");
         if (name=="edit" && pt->type==JSON_STRING) {
@@ -231,7 +234,9 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
     case EV_COMPACT: {
         prettyline(c);
         print(&b, "[compacted: ");
-        if (jsonstr(jsonget(j, "kind")) == "summary") {
+        if (jsonstr(jsonget(j, "why")) == "plan") {
+            print(&b, "context cleared for the approved plan");
+        } else if (jsonstr(jsonget(j, "kind")) == "summary") {
             print(&b, "older messages summarized by ");
             print(&b, jsonstr(jsonget(j, "model")));
         } else {
@@ -247,6 +252,15 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
         print(&b, " tokens");
         if (jsonstr(jsonget(j, "why")) == "overflow") {
             print(&b, ", since the server found the prompt too long");
+        }
+        if (jsonint(jsonget(j, "rebuilt"), 0)) {
+            print(&b, "; system prompt rebuilt");
+            Str sep = Str(", new ");
+            for (Json *x = jsonget(j, "changed")->child; x; x = x->next) {
+                print(&b, sep);
+                print(&b, jsonstr(x));
+                sep = Str(", ");
+            }
         }
         print(&b, "]\n");
     } break;
@@ -640,7 +654,9 @@ static i32 climain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs, b32 
         return 2;
     }
 
-    c.spare = os_reserve(os, sizeof(void *)==8 ? (iz)1<<32 : (iz)1<<27);
+    // The run's own log, for a resync: 64 MiB in a 32-bit build, where
+    // the address space is for sessions (newsession)
+    c.spare = os_reserve(os, sizeof(void *)==8 ? (iz)1<<32 : (iz)1<<26);
     c.out   = c.spare ? newmailbox(&perm, 4<<20, 0, 0) : 0;
     c.e   = c.out ? newengine(os, &perm, cfg, c.statedir, c.out, skills) : 0;
     if (!c.e || !enginestart(c.e)) {
@@ -687,6 +703,8 @@ static i32 climain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs, b32 
         putstr(&w.json, model);
         putkey(&w.json, "endpoint");
         putstr(&w.json, endpoint);
+        // Without -r, the configuration's default role, and -r '' none
+        role = role.data ? role : cfgdefaultrole(cfg);
         if (role.len) {
             putkey(&w.json, "role");
             putstr(&w.json, role);
@@ -973,8 +991,12 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
         return 2;
     }
 
-    i32  code = 0;
-    Buf  out(&scratch, 1<<12);
+    // The output in a carve of its own: each verb reads a reply into the
+    // scratch after it while out grows, which would otherwise grow in
+    // place over that reply
+    i32   code = 0;
+    Arena outa = carve(&scratch, 1<<24);
+    Buf   out(&outa, 1<<12);
     if (verb == "list") {
         Arena a = scratch;
         Json *r = mcpcliwait(&c, &a, mcpcmdline(&a, CMD_MCP, 1, {}), 1, 0);
@@ -984,6 +1006,7 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
                 print(&out, jsonstr(jsonget(s, "name")));
                 print(&out, ": settings for projects' servers of that name");
                 print(&out, jsonint(jsonget(s, "enabled"), 1) ? Str("") : Str(", turned off"));
+                print(&out, jsonint(jsonget(s, "lazy"), 0) ? Str(", lazy") : Str(""));
                 putbyte(&out, '\n');
                 continue;
             }
@@ -996,6 +1019,7 @@ static i32 mcpmain(Os *os, Arena perm, Arena scratch, Str *args, i32 nargs)
                 print(&out, jsonget(s, "approve")->child ? Str(", waits for approval") : Str(""));
             }
             print(&out, jsonstr(jsonget(s, "source"))=="project" ? Str(" (a project's)") : Str(""));
+            print(&out, jsonint(jsonget(s, "lazy"), 0) ? Str(" (lazy)") : Str(""));
             putbyte(&out, '\n');
         }
         os_print(os, 1, finish(&out));

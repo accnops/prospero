@@ -105,10 +105,21 @@ struct Read {
 };
 
 // Reserve address space for a growable arena (newarena), with the Region
-// header at its start. Returns null on failure.
-static Region *os_reserve(Os *, iz cap);
+// header at its start, linked into the region list (regionlink) under
+// the caller's file and line. Returns null on failure.
+static Region *os_reserve(Os *, iz cap, char const *file = __builtin_FILE(),
+                          i32 line = __builtin_LINE());
 // Release a reservation and everything allocated in it.
 static void    os_release(Os *, Region *);
+// The process's memory, for the memory report: its commit charge
+// (Windows only), and the private bytes it holds in memory (Task
+// Manager's Memory, Linux's RssAnon, macOS's footprint). Either is -1
+// where the system won't say.
+struct MemStat {
+    i64 commit;
+    i64 resident;
+};
+static MemStat os_memstat(Os *, Arena scratch);
 // Also: os_oom() and os_commit(), declared in base.cpp.
 
 // Monotonic clock in microseconds, only for measuring intervals.
@@ -136,8 +147,10 @@ static Dirent *os_list(Os *, Arena *, Str path);
 // List a directory for a person to pick from (path completion): as
 // os_list, but symlinks are what they name, a link to a directory one
 // too, only directories with dirs, and at most max entries, in no
-// particular order. Broken links are left out.
-static Listing os_listall(Os *, Arena *, Str path, b32 dirs, iz max);
+// particular order. Broken links are left out. beat, if any, is called
+// with ctx for each entry read, a heartbeat for a slow folder (fsbeat).
+static Listing os_listall(Os *, Arena *, Str path, b32 dirs, iz max,
+                          void (*beat)(void *) = 0, void *ctx = 0);
 // Type, size, and modification time of a path, following symlinks.
 static Stat    os_stat(Os *, Arena, Str path);
 // Rename a file, replacing any existing target.
@@ -152,6 +165,15 @@ static Str     os_getenv(Os *, Arena *, Str name);
 // is replaced, this names the replacement: exec /proc/self/exe to run
 // this same binary again.
 static Str     os_exepath(Os *, Arena *);
+// How this executable runs bash (builtin), `prospero --bash` (bashstate.cpp):
+// exe is empty when this build has no libunabashed.
+struct BashExe {
+    Str exe;      // what runs --bash (POSIX: os->exe, /proc/self/exe on Linux)
+    b32 exports;  // the library reports a run's own exports, which then carry
+};
+static BashExe os_bash(Os *, Arena *);
+// Whether a directory can be entered, as a process starting in it would.
+static b32     os_canenter(Os *, Arena, Str dir);
 
 // Listen at 127.0.0.1, on *port, or one the system picks (*port) when
 // it's 0, on a thread of its own, for an HTTP request for path (at most
@@ -177,6 +199,9 @@ static b32     os_logwrite(Os *, iz log, Str record);  // one write per record
 static b32     os_logsync(Os *, iz log);  // flush to stable storage
 static b32     os_logtrunc(Os *, iz log, i64 len);  // drop a torn tail
 static void    os_logclose(Os *, iz log);
+// Make the log readable by its owner only, as for one that holds what
+// the user typed. Windows' per-user ACLs already are: there, nothing.
+static b32     os_logprivate(Os *, iz log);
 
 // (M2) Read up to max bytes of a regular file starting at off. The size
 // is that of the whole file, and data is short only at its end.
@@ -240,6 +265,9 @@ struct Spawn {
                           // the programs the desktop helper starts do
     b32        holdin;    // Windows: input a pipe that sends nothing, held
                           // open until the Proc is freed, not NUL
+    b32        stopevent; // Windows: a soft stop sets the named event
+                          // Local\prospero-stop-PID, for a process with
+                          // no console to send Ctrl+Break to (bashhost)
 };
 // Null on failure, explained by os_lasterr. The process is not waited
 // for, and its records may arrive before this returns.
@@ -287,6 +315,26 @@ static Str     os_lasterr(Os *, Arena *);
 // junctions, where the system can tell; else only made absolute). Null
 // if missing, including a link to something missing.
 static Str     os_realpath(Os *, Arena *, Str path);
+// (M3) Does a link along an absolute path lead off this computer's
+// disks: on Windows to a UNC path, a device or a pipe, through a symlink
+// or junction, or past too many links to tell? Told without opening a
+// link's target, as os_stat and os_realpath would. Never elsewhere: a
+// stat there does not open what it reaches.
+static b32     os_linkfar(Os *, Arena, Str path);
+// (M3) Is a part of an absolute path from byte from on (each part ending
+// at a separator there or at its end) a symlink, or on Windows a
+// junction or other link? Told part by part without following any link,
+// so nothing a link names is touched; a part missing ends the walk (0).
+// For checks nobody asked for (inline code), which take no link at all.
+static b32     os_haslink(Os *, Arena, Str path, iz from);
+// The mount point of the network or FUSE file system (NFS, SMB, sshfs,
+// a mapped drive) that holds an absolute path, else empty: on a local
+// disk, or not known. Told from the mount table alone (Linux's
+// mountinfo, macOS's getfsstat without waiting, Windows' DOS device
+// names), never by touching the share, so it answers while the share
+// hangs. autofs is passed over for the mount beneath it. Windows
+// answers "X:/" or "//host/share/".
+static Str     os_farmount(Os *, Arena *, Str path);
 
 // This user's ids as UID:GID on Linux, for a container whose root would
 // be root here (ctruser); null elsewhere.
@@ -341,6 +389,11 @@ static b32     os_ptyresize(Os *, Proc *, PtySize);
 static b32     os_ptybusy(Os *, Proc *);
 // Whether os_ptyspawn can work here: on Windows, from 10 version 1809.
 static b32     os_ptyable(Os *);
+// How the terminal reads typing now, as its foreground program set it:
+// a password's way (lines, no echo), a shell's (lines, echoed), raw (a
+// line editor, a full-screen program), or unknown (ConPTY hides it).
+enum { PTY_UNKNOWN, PTY_RAW, PTY_ECHO, PTY_SECRET };
+static i32     os_ptymode(Os *, Proc *);
 #if defined(_WIN32)
 enum { PTY_MAC = 0, PTY_LINUX = 0 };
 #elif defined(__APPLE__)
@@ -354,8 +407,11 @@ enum { PTY_MAC = 0, PTY_LINUX = 0 };
 // A program started apart from this one, to outlive it, as a terminal
 // window is: neither waited for nor killed with it, its output nowhere,
 // in its own session (POSIX) or console (Windows). argv[0] is found on
-// env's PATH. Returns 0 on failure, explained by os_lasterr.
-static b32     os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> env);
+// env's PATH. Returns 0 on failure, explained by os_lasterr. On Windows
+// only: cmdline, if not empty, is the command line verbatim, argv[0]
+// its program; window 0 runs it with no console (CREATE_NO_WINDOW).
+static b32     os_launch(Os *, Arena scratch, Slice<Str> argv, Str cwd, Slice<Str> env,
+                         Str cmdline = {}, b32 window = 1);
 
 // (M3) Session locks: an exclusive lock on a file, created if missing,
 // held until os_unlockfile or until the process ends, by any means. The
@@ -475,14 +531,23 @@ static void    os_wake(Os *);
 // core may decline: the window stays until os_guiclose. gui_tray tells
 // of a pick from the tray icon's menu (TRAY_*), gui_placed of the
 // window moved, resized, maximized or restored (WinGeom, below), and
-// gui_drop of a file dropped on the window, by its path, or opened in
-// the application as a whole (macOS: Finder, the Dock, open -a), and
+// gui_drop of a file dropped on the window, by its path, at a point in
+// ImGui's units if the platform knows it, or opened in the application
+// as a whole (macOS: Finder, the Dock, open -a), the files of one drop
+// one after another at one point, gui_droptext of text dropped on the
+// window where the platform could not refuse it first, gui_dragover of
+// a drag over the window and of its leaving, which answers whether a
+// drop there would be refused, and
 // gui_toasted and gui_toastfail of a desktop notification clicked or
-// refused (os_guitoast).
+// refused (os_guitoast). gui_preedit tells of an input method's
+// composition as it changes (ime.cpp), and gui_composing whether one is
+// under way, so its keys are kept from ImGui.
 struct Gui;
+static void    gui_preedit(Gui *, Str text, i32 start, i32 count);
+static b32     gui_composing(Gui *);
 // Open the main window with ImGui's platform and renderer backends, or
 // open it again after os_guished. Returns 0 on failure.
-static b32     os_guiopen(Os *, Gui *, Str title);
+static b32     os_guiopen(Os *, Gui *, Arena scratch, Str title);
 // Wait up to us microseconds (forever if negative) for an event, then
 // dispatch every pending one. Returns 0 if the window is gone.
 static b32     os_guiwait(Os *, i64 us);
@@ -494,6 +559,9 @@ static void    os_guinewframe(Os *);
 static void    os_guipresent(Os *, b32 present, u32 clear);
 // The display's refresh period in microseconds.
 static i64     os_guirefresh(Os *);
+// The OS's key repeat, as the user set it: seconds from a key's press to
+// its first repeat, and between repeats.
+static void    os_guikeyrepeat(Os *, f32 *delay, f32 *interval);
 // Bring the window back for the user: restored if minimized, and raised
 // unless scripted (it would take the user's focus).
 static void    os_guiraise(Os *);
@@ -512,6 +580,32 @@ static b32     os_guitheme(Os *, b32 dark);
 // system's fonts, which may be tens of megabytes. Empty on failure.
 static Str     os_guimap(Os *, Arena scratch, Str path);
 static void    os_guiunmap(Os *, Str);
+// For the built-in model's pool of workers (builtin.cpp): this
+// computer's physical performance cores, the ones a busy worker each
+// should have (Apple's P cores, Intel's P cores), at least 1.
+static i32     os_guicores(Os *, Arena scratch);
+// Physical memory in bytes, or 0 if unknown.
+static i64     os_guiram(Os *);
+// Bytes this user may still write on the volume holding path, or -1 if
+// unknown.
+static i64     os_guidiskfree(Os *, Arena scratch, Str path);
+// Called by a worker thread computing for the user, which the system
+// must not slow to save power (Windows' EcoQoS). Elsewhere nothing.
+static void    os_guithreadfast(Os *);
+// While on, the process works for the user even with its window hidden:
+// macOS keeps App Nap away, Windows its power throttling. From one
+// thread at a time; on and off are not counted.
+static void    os_guibusy(Os *, b32 on);
+// While on, the system does not sleep for want of input, though the
+// display may ([ui] keep_awake): macOS's NSProcessInfo activity,
+// Windows' SetThreadExecutionState, a Linux desktop's portal Inhibit
+// (logind's idle inhibitor without one). Called from the GUI's thread,
+// on and off by turns. Returns why it cannot, else empty; a failure
+// found later, on Linux, comes back as gui_awakefail, why a literal.
+static Str     os_guiawake(Os *, b32 on);
+// Whether an arm64 processor has the dot product instructions (ARMv8.2
+// DotProd), which the built-in model's kernels need. Not asked on x86.
+static b32     os_guiarmdot(Os *);
 // A font file of the system's, and its face: by index, or in a
 // collection by PostScript name when psname is set (app.cpp, sysfonts).
 struct FontFile {
@@ -538,6 +632,7 @@ enum {
     TRAY_STOPALL,  // stop every session's work
     TRAY_QUIT,     // stop everything, and exit
     TRAY_SETTINGS, // not the tray's: macOS's application menu's Settings...
+    TRAY_CLOSEKEY, // nor this: macOS's Window menu's Close (Cmd+W)
 };
 static b32     os_trayopen(Os *, Str tip);
 static void    os_trayclose(Os *);
@@ -584,7 +679,7 @@ static b32     os_guialtgr(Os *);
 // to x by y.
 enum {
     GEV_MOVE,
-    GEV_BUTTON,  // button 0 left, 1 right
+    GEV_BUTTON,  // button 0 left, 1 right, 2 middle, 3 back (X1), 4 forward (X2)
     GEV_WHEEL,   // y notches, positive up
     GEV_KEY,     // key GKEY_*, with ctrl held if set
     GEV_TEXT,
@@ -598,7 +693,10 @@ enum {
                     // or back to what it really is (x -1)
     GEV_TRAY,       // the tray icon's menu item x (TRAY_*) is picked,
                     // tray or not, window or not
-    GEV_DROP,       // a file, its path the text, is dropped on the window
+    GEV_DROP,       // files are dropped on the window together, their
+                    // paths the text, each ending in a NUL (len counts
+                    // them all), at x, y if down is set, else at no
+                    // known point
     GEV_TOAST,      // toast x is clicked (y 0), or was refused (y 1),
                     // shown or not, by the platform's own path
     GEV_FLAGPASTE,  // macOS: Cmd+V as dictation apps post it, Cmd in V's
@@ -610,6 +708,26 @@ enum {
                     // one, as fast as it can; out, x the times it became
                     // key and y the pasteboard's changes seen, or x -1
                     // where there is no such path
+    GEV_CLIPOWN,    // macOS, hands off: down 0 marks the change counts of
+                    // the checklist's own pasteboard and the real one;
+                    // down 1 gives in x and y how far each moved since,
+                    // or x -1 where there is no own pasteboard
+    GEV_DRAG,       // a drag over the window, as the platform's own drags
+                    // come: button 0 leaves, 1 is over, 2 drops; key 1
+                    // holds the words text, else the paths text as for
+                    // GEV_DROP; at x, y if down is set, else over the
+                    // title bar. Out, x 1 if the platform was told to
+                    // take it, 0 to refuse it, -1 where it says nothing
+    GEV_EDITING,    // an input method's composition is the text, its
+                    // clause code points [x, x+y) (gui_preedit); empty
+                    // ends it; out, x -1 where there is no such path
+    GEV_NSTEXT,     // macOS: the text sent to the window's text input as
+                    // Dictation sends it (NSTextInputClient): x 0 inserted,
+                    // 1 marked, 2 unmarked, 3 each query asked once, 4
+                    // text input as it was before the first, 5 the window
+                    // and its view asked their role (NSAccessibility); out,
+                    // x -1 where there is no such path, -2 if text input
+                    // has no responder (5: no view)
 };
 enum {
     GKEY_TAB,
@@ -640,6 +758,17 @@ enum {
     GKEY_LEFT,
     GKEY_D,
     GKEY_K,
+    GKEY_O,
+    GKEY_W,
+    GKEY_F3,
+    GKEY_F10,    // Shift+F10: the keyboard's item's context menu
+    GKEY_Z,
+    GKEY_RIGHT,
+    GKEY_LBRACKET,
+    GKEY_RBRACKET,
+    GKEY_L,
+    GKEY_F1,     // Help
+    GKEY_DELETE, // forward delete (the Sessions pane's picks to the Trash)
 };
 struct GuiEvent {
     i32 kind;
@@ -730,16 +859,21 @@ static b32     os_guiopenurl(Os *, Arena scratch, Str url);
 // sets its place, and cannot leave being minimized by itself
 // (GUI_NOPLACE); it takes a new clipboard selection only with the serial
 // of a real input event newer than the last one's, which no synthetic
-// event has (GUI_NOSERIAL). The checklist allows for both.
+// event has (GUI_NOSERIAL). What a drag over the window holds may be
+// known only once it is dropped (GUI_NODRAGLOAD): Linux's drags never
+// say, while macOS reads a drag's pasteboard and Windows its data
+// object as it enters. The checklist allows for each.
 enum : u32 {
-    GUI_NOPLACE  = 1<<0,
-    GUI_NOSERIAL = 1<<1,
+    GUI_NOPLACE    = 1<<0,
+    GUI_NOSERIAL   = 1<<1,
+    GUI_NODRAGLOAD = 1<<2,
 };
 static u32     os_guilimits(Os *);
 #endif
 
 
 #include "json.cpp"
+#include "memreport.cpp"  // after json.cpp
 #include "sse.cpp"
 #include "ini.cpp"
 #include "web.cpp"
@@ -749,6 +883,7 @@ static u32     os_guilimits(Os *);
 #include "provider.cpp"
 #include "anthropic.cpp"
 #include "responses.cpp"  // after anthropic.cpp: anpartblock, anappend
+#include "price.cpp"      // after provider.cpp: Price, Usage, EP_*
 #include "edit.cpp"
 #include "png.cpp"
 #include "image.cpp"
@@ -760,18 +895,28 @@ static u32     os_guilimits(Os *);
 #include "delta.cpp"
 #include "desktop.cpp"
 #include "tools.cpp"
+#include "bashstate.cpp"  // after tools.cpp: envset, envdel
 #include "guard.cpp"
+#include "bashguard.cpp"  // after bashstate.cpp and guard.cpp
+#include "fswork.cpp"    // after guard.cpp and mailbox.cpp: normpath, mailpost
+#include "editjump.cpp"  // after tools.cpp and guard.cpp: basename, pathroot
 #include "search.cpp"
 #include "instructions.cpp"
 #include "memory.cpp"
 #include "skills.cpp"
+#include "command.cpp"  // after tools.cpp, guard.cpp, provider.cpp: toolnames, normpath, repairargs
 #include "config.cpp"
 #include "mcp.cpp"
 #include "admit.cpp"
 #include "compact.cpp"
+#include "fileref.cpp"  // after guard.cpp and mcp.cpp: normpath, hexval
 #include "help.cpp"   // after config.cpp and mcp.cpp: cfgkinds, hexval
 #include "engine.cpp"
 #include "relay.cpp"
+#include "../ariel/ariel.h"
+#include "termset.cpp"
+#include "termsecret.cpp"
+#include "termcmd.cpp"   // after edit.cpp and mcp.cpp: utf8head, hexval
 #include "ptyhost.cpp"  // after relay.cpp
 #include "git.cpp"
 #include "worktree.cpp"
