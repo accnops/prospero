@@ -778,6 +778,7 @@ static Str istr(Arena *a, i64 v)
 #include "test/fileref_test.cpp"
 #include "test/admit_test.cpp"
 #include "test/compact_test.cpp"
+#include "test/freehand_test.cpp"
 #include "test/search_test.cpp"
 #include "test/instructions_test.cpp"
 #include "test/memory_test.cpp"
@@ -891,6 +892,7 @@ int main()
     test_fileref(&t);
     test_admit(&t);
     test_compact(&t);
+    test_freehand(&t);
     test_search(&t);
     test_instructions(&t);
     test_memory(&t);

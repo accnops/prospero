@@ -236,6 +236,12 @@ static void prettyrecord(Cli *c, Arena scratch, EvRec *r)
         print(&b, "[compacted: ");
         if (jsonstr(jsonget(j, "why")) == "plan") {
             print(&b, "context cleared for the approved plan");
+        } else if (jsonstr(jsonget(j, "kind")) == "context") {
+            print(&b, "the agent edited its context, ");
+            print(&b, jsonint(jsonget(j, "from"), 0));
+            print(&b, " -> ");
+            print(&b, jsonint(jsonget(j, "to"), 0));
+            print(&b, " messages");
         } else if (jsonstr(jsonget(j, "kind")) == "summary") {
             print(&b, "older messages summarized by ");
             print(&b, jsonstr(jsonget(j, "model")));

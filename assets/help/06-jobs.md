@@ -61,7 +61,15 @@ once. Each runs in a role:
 - `general`, every tool, the default;
 - `explore`, which finds and reads code to answer a question, and
   changes nothing;
-- any `[role NAME]` in the configuration.
+- any `[role NAME]` in the configuration, but one with `freehand`.
+
+The built-in `freehand` role is for sessions of your own: picked in
+the New session dialog, its session runs as Microsoft's Freehand
+harness does, with a short prompt that sets no rules, the shell alone,
+a context the agent edits itself (`context.json` in the session's
+directory, written before each request and read back before the
+next), a meter line ending each request, and no compaction at a
+threshold. `freehand = yes` makes any role run so.
 
 A role's `tools` are read left to right: `*` is every tool, `default`
 those a role has when it names none (every tool but desktop), and

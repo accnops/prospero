@@ -3514,6 +3514,52 @@ def command_job(t):
     t.check(rc == 0, f"headless exit {rc}")
 
 
+@scenario(bound=30, posix=True)
+def freehand(t):
+    """The built-in freehand role (freehand.cpp): Freehand's prompt and
+    the shell alone, a meter ending each request, outside the history;
+    the model's edit of context.json taken up, with the step's own
+    response after it, logged, and kept when the session is resumed."""
+    h = t.headless()
+    try:
+        sid = h.call("new", cwd=t.work, model=t.model, endpoint="fake", role="freehand")["sid"]
+        h.send("prompt", sid=sid, text="go")
+        te = ended(h, sid, 1)
+        t.check(te["why"] == "done", f"done {te}")
+        ev = h.all("compact", sid)
+        t.check(len(ev) == 1 and ev[0]["kind"] == "context" and ev[0]["why"] == "edit" and
+                ev[0]["from"] == 5 and ev[0]["to"] == 3, f"the edit logged {ev}")
+    finally:
+        rc = h.close()
+    t.check(rc == 0, f"headless exit {rc}")
+
+    reqs = [x["body"] for x in t.requests()]
+    t.check(len(reqs) == 3, f"three requests, {len(reqs)}")
+    first = reqs[0]
+    system = first["messages"][0]["content"]
+    t.check(system.startswith("You are a coding agent in a minimal harness") and
+            "Tools: shell.\n" in system and "Guidelines" not in system,
+            f"Freehand's prompt: {system[:300]!r}")
+    t.check([x["function"]["name"] for x in first["tools"]] == ["shell"], "the shell alone")
+    for k, r in enumerate(reqs):
+        last = r["messages"][-1]
+        t.check(last["role"] == "user" and
+                f"[meter] step {k+1} | context " in str(last["content"]), f"meter {k}: {last}")
+    flat = json.dumps(reqs[2]["messages"])
+    t.check("MARKER-ONE" not in flat.replace("'MARK' + 'ER-ONE'", ""), "the edit took it out")
+    t.check("EDITED" in flat and "Your edit of context.json was loaded: 3 messages "
+            "became 1, and the 2 since follow them." in flat, f"told of it: {flat[-600:]}")
+    t.check(json.dumps(reqs[2]["messages"][1:]).count("[meter]") == 1, "one meter, the latest")
+    ctx = json.loads(t.host.read(t.host.join(t.state, "sessions", sid, "context.json")))
+    t.check([m["role"] for m in ctx["messages"]] == ["user", "assistant", "tool"],
+            f"context.json as sent: {ctx}")
+
+    r = t.run(prompt="again", resume=sid)
+    t.check(r.rc == 0 and r.text() == "Again.", f"resumed {r.rc} {r.stderr}")
+    again = json.dumps(t.requests()[-1]["body"]["messages"])
+    t.check("MARKER-ONE" not in again.replace("'MARK' + 'ER-ONE'", ""), "kept out on resume")
+
+
 @scenario(bound=20)
 def shell_profile(t):
     """[tools] shell names a [shell] section: commands find programs in
@@ -7098,14 +7144,15 @@ def role_words(t):
         h.call("hello", proto=0, client="scenarios")
         cfg = h.call("config.get")
         roles = {r["name"]: r for r in cfg.get("roles", [])}
-        t.check(list(roles) == ["explore", "general", "every", "gui", "lean", "odd", "planner",
-                                "asker"],
+        t.check(list(roles) == ["explore", "general", "freehand", "every", "gui", "lean", "odd",
+                                "planner", "asker"],
                 f"roles {list(roles)}")
         default = ["read", "write", "edit", "shell", "grep", "glob", "todo_write", "jobs",
                    "job_output", "job_kill", "task", "skill", "sessions", "send_message",
                    "memory", "web_search", "web_fetch", "read_terminal", "open_mcp_server"]
         every = default[:11] + ["desktop"] + default[11:]
         t.check(roles["general"]["tools"] == default, f"general {roles['general']}")
+        t.check(roles["freehand"]["tools"] == ["shell"], f"freehand {roles['freehand']}")
         t.check(roles["every"]["tools"] == every, f"* {roles['every']}")
         t.check(roles["gui"]["tools"] == every and
                 roles["gui"]["description"] == "Builds programs and looks at them",

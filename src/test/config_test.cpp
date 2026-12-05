@@ -567,6 +567,7 @@ static void testcfgvalidate(Test *t)
         {"role = review\n[role review]\n", "review", ""},
         {"role =  explore \n", "explore", ""},
         {"role = general\n", "general", ""},
+        {"role = freehand\n", "freehand", ""},
         {"", "", ""},
         {"role = nobody\n[role review]\n", "",
          "/c/role.ini:1:8: warning: no [role nobody], so new sessions have none"},

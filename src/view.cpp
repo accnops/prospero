@@ -366,8 +366,8 @@ struct ViewTool {
 // A compaction (kind "summary" or "prune") or a rewind, as a card, of
 // files (kind "rewind") or of the conversation (kind "cut").
 struct ViewCard {
-    Str  kind;       // summary, prune, rewind, cut
-    Str  why;        // threshold or overflow
+    Str  kind;       // summary, prune, context, rewind, cut
+    Str  why;        // threshold, overflow, manual, plan or edit
     i64  before;     // tokens, estimated
     i64  after;
     Str  model;      // the summary's
@@ -3496,11 +3496,13 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         Str       kind = jsonstr(jsonget(j, "kind"));
         ViewCard *c    = alloc<ViewCard>(&v->aux);
         v->compactseq = r->seq;
-        c->kind   = kind=="summary" ? Str("summary") : Str("prune");
+        c->kind   = kind=="summary" ? Str("summary") :
+                    kind=="context" ? Str("context") : Str("prune");
         Str why   = jsonstr(jsonget(j, "why"));
         c->why    = why=="overflow" ? Str("overflow") :
                     why=="manual"   ? Str("manual")   :
-                    why=="plan"     ? Str("plan")     : Str("threshold");
+                    why=="plan"     ? Str("plan")     :
+                    why=="edit"     ? Str("edit")     : Str("threshold");
         c->before = jsonint(jsonget(j, "before"), 0);
         c->after  = jsonint(jsonget(j, "after"), 0);
         c->model  = clone(&v->aux, jsonstr(jsonget(j, "model")));
@@ -3509,7 +3511,19 @@ static b32 viewrecord(View *v, Arena scratch, EvRec *r)
         v->work.compact += c->ms>0 ? c->ms : 0;
         v->turnwork     += c->ms>0 ? c->ms : 0;
         Str text  = {};
-        if (kind == "summary") {
+        if (kind == "context") {
+            // A freehand model's edit of its context.json (freehand.cpp)
+            i64 from = jsonint(jsonget(j, "from"), 0);
+            i64 to   = jsonint(jsonget(j, "to"), 0);
+            c->count = (i32)to;
+            Buf b(&scratch, 128);
+            print(&b, "The agent edited its context, context.json: ");
+            print(&b, from);
+            print(&b, from==1 ? Str(" message became ") : Str(" messages became "));
+            print(&b, to);
+            print(&b, ". This transcript still shows them all.");
+            text = finish(&b);
+        } else if (kind == "summary") {
             i64 cut = jsonint(jsonget(j, "cutseq"), v->cutseq);
             for (iz i = 0; i < v->msgs.len; i++) {
                 ViewMsg *m    = &v->msgs[i];

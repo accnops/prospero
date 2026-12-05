@@ -5866,6 +5866,28 @@ def sc_an_calls(model, n, req):
         yield from an_answer(model, req, "Done.")
 
 
+def sc_freehand(model, n, req):
+    # A freehand session (freehand.cpp): a command whose output it then
+    # takes out of its context.json, named in the system prompt, by
+    # editing the file; then an answer, and another on a turn after
+    system = str(req["messages"][0].get("content") or "")
+    found = re.search(r"is the file (\S+context\.json),", system)
+    path = found.group(1) if found else "context.json"
+    out = last_tool_result(req)
+    if any(str(m.get("content")).startswith("again") for m in req["messages"]):
+        yield from answer(model, "Again.")
+    elif not out:
+        yield from tool(model, n, "shell", {"command": "echo MARKER-ONE"})
+    elif "MARKER-ONE" in out:
+        prog = ("import json; p = %r; d = json.load(open(p)); "
+                "m = 'MARK' + 'ER-ONE'; "
+                "d['messages'] = [x for x in d['messages'] if m not in json.dumps(x)]; "
+                "json.dump(d, open(p, 'w')); print('EDITED')" % path)
+        yield from tool(model, n, "shell", {"command": "python3 -c \"%s\"" % prog})
+    else:
+        yield from answer(model, "Done.")
+
+
 sc_read_pdf_more = sc_read_pdf_bigimgs = sc_calls
 sc_an_read_pdf_edge = sc_an_read_pdf_reqbytes = sc_an_calls
 

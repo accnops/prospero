@@ -449,6 +449,8 @@ struct Msg {
     Str          imgmime;  // and imgb64's type as its bytes say (image/png
                            // if null)
     i32          floor;   // FLOOR_*: a cache breakpoint just before it
+    b32          transient;  // in one request alone, never cached: the
+                             // freehand meter (freehand.cpp)
     Slice<MsgImage> images;  // user messages: those attached; tool
                              // messages: a result's several images
     Slice<MsgFile>  files;   // and the text files

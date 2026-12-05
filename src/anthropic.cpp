@@ -467,9 +467,14 @@ static Slice<AnPart> anadds(Arena *a, ChatReq *r, Slice<AnPart> parts,
     return out;
 }
 
-// Whether a request part may hold a cache breakpoint: reasoning may not.
+// Whether a request part may hold a cache breakpoint: reasoning may not,
+// nor what the next request will not have (transient), whose prefix
+// would then miss what this one wrote.
 static b32 ancacheable(AnPart *p)
 {
+    if (p->msg && p->msg->transient) {
+        return 0;
+    }
     return !p->block || (p->block->type!=BLOCK_THINK &&
                          p->block->type!=BLOCK_REDACTED);
 }

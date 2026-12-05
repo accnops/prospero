@@ -297,8 +297,41 @@ host's from its own configuration, and a session made without the
 dialog, with no folder or by `prospero DIR`, and `prospero run`
 without `-r` (`-r ''` for none) are in it too. Subagents, side chats
 and imports are not. A name that is neither a `[role NAME]` nor a
-built-in role (`explore`, `general`) is warned of, and sessions start
-in none.
+built-in role (`explore`, `general`, `freehand`) is warned of, and
+sessions start in none.
+
+### Freehand
+
+A role with `freehand = yes` runs its sessions the way Microsoft's
+[Freehand](https://github.com/microsoft/FreeHand) harness does, which
+leaves the decisions to the model. The built-in `freehand` role is one,
+with the shell alone (`tools = shell`); `role = freehand` at the top
+makes it every new session's. In such a session:
+
+- The system prompt is a short description of the harness, with no
+  rules, in place of Prospero's own. The role's `prompt` and the
+  instruction files (`AGENTS.md`) follow it.
+- The model keeps its own context. Before each request the engine
+  writes the conversation to `context.json` in the session's directory
+  (`sessions/SID/` under the state directory), one message to a line,
+  and the prompt names it. If the model changed the file when the next
+  request goes, its version is the conversation from then on, with
+  what came since the file was written after it. Unchanged reasoning
+  keeps its signature, and reasoning it rewrote is left out, as only
+  the server can sign it. Results are paired with their calls again.
+  A file that does not make sense is not taken, and the model is told
+  why. The transcript still shows everything, with a "Context edited"
+  card where an edit was taken.
+- Each request ends with a meter line, which the conversation does not
+  keep: the step, the context's size, the session's tokens and cost,
+  and the time the turn has taken. It holds no cache breakpoint, so the
+  prompt cache keeps hitting.
+- There is no compaction at a threshold. A prompt the server rejects as
+  too long is still compacted, and `/compact` still works.
+
+The task tool never offers a freehand role. Freehand pays off with
+frontier models; with smaller ones a session of Prospero's own usually
+does better.
 
 A `[model NAME]` section applies wherever an endpoint lists NAME. Where
 two endpoints list the same model, `[model ENDPOINT/MODEL]` sets it on

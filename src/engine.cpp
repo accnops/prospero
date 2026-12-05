@@ -253,10 +253,11 @@ enum : i32 {
     CW_OVERFLOW,  // the server rejected the prompt as too long
     CW_MANUAL,    // the user asked for one (compact)
     CW_PLAN,      // a plan approved with a clean context (planclear)
+    CW_EDIT,      // a freehand model edited its context (fhsync)
     CW_COUNT,
 };
 
-static Str cwnames[] = {"threshold", "overflow", "manual", "plan"};
+static Str cwnames[] = {"threshold", "overflow", "manual", "plan", "edit"};
 static_assert(countof(cwnames) == CW_COUNT);
 
 enum : i32 {
@@ -1063,6 +1064,14 @@ struct Session {
     // Roles and subagents
     Str          role;       // the role's name, empty if none
     Str          rolepr;     // its prompt, in the system prompt
+    // Freehand (freehand.cpp)
+    b32          freehand;   // its role's freehand: the session runs so
+    u64          fhhash;     // of the context.json it last wrote, 0 if none
+    iz           fhlen;      // the history's length then
+    Str          fhnote;     // what became of the model's edit, for the meter
+    Usage        fhused;     // the session's tokens, for the meter
+    i64          fhctx;      // the last chat request's prompt tokens
+    i64          fhturnat;   // epoch ms its turn began
     Str          loadskills; // skills loaded in its prefix, by name (skillsload)
     Str          loadwarn;   // those not loaded, and why (buildprefix)
     Slice<Str>   loaddirs;   // the loaded ones' directories, to grant
@@ -1895,6 +1904,9 @@ static void putusage(Session *s, JsonOut *w, Usage *u, i64 microusd, i64 bytes)
     putintkey(w, "in", u->in);
     putintkey(w, "out", u->out);
     putintkey(w, "cached", u->cached);
+    s->fhused.in     += u->in;  // for the freehand meter
+    s->fhused.out    += u->out;
+    s->fhused.cached += u->cached;
     if (u->written) {
         putintkey(w, "written", u->written);
     }
@@ -1990,6 +2002,9 @@ static void replayspend(Session *s, i32 ev, Json *j, b32 gone)
     (void)gone;
     Json *u = jsonget(j, "usage");
     if (u->type == JSON_OBJECT) {
+        s->fhused.in     += jsonint(jsonget(u, "in"), 0);
+        s->fhused.out    += jsonint(jsonget(u, "out"), 0);
+        s->fhused.cached += jsonint(jsonget(u, "cached"), 0);
         Json *usd = jsonget(u, "microusd");
         if (usd->type == JSON_NUMBER) {
             s->spent.usd += jsonint(usd, 0);
@@ -3224,6 +3239,27 @@ static ChatReq turnreq(Session *s, Arena *scratch, ModelConf *mc)
     req.base      = s->toolsbase;
     req.adds      = s->tooladds;
     req.inlineok  = inlineok(s, &s->ep, mc);
+    if (s->freehand && s->purpose==REQ_CHAT) {
+        // The meter, after the conversation, in this request alone
+        Spend   sp = spendall(s);
+        FhMeter m  = {};
+        m.step     = s->steps;
+        m.context  = estimate(s);
+        m.window   = s->mc.ctx;
+        m.in       = s->fhused.in;
+        m.cached   = s->fhused.cached;
+        m.out      = s->fhused.out;
+        m.microusd = sp.usd;
+        m.unpriced = sp.unpriced;
+        m.ms       = s->fhturnat ? os_time(s->e->os) - s->fhturnat : 0;
+        m.note     = s->fhnote;
+        Msg meter = {};
+        meter.role      = ROLE_USER;
+        meter.text      = fhmeter(scratch, &m);
+        meter.transient = 1;
+        req.history.cap = req.history.len;  // a copy: it may be the history
+        req.history     = push(scratch, req.history, meter);
+    }
     return req;
 }
 
@@ -3389,6 +3425,76 @@ static void takesteers(Session *s, Arena scratch)
     }
 }
 
+static void countbytes(Session *);
+static void compactevent(Session *, EvOut *, Str kind, i32 why, i64 before);
+
+// A freehand session's context.json (freehand.cpp): the model's edit of
+// it taken up, if it made one since the file was written, with what came
+// since after it, and logged for replays; then the file written anew, as
+// the request about to go has the conversation. A file gone, or not
+// readable, is no edit.
+static void fhsync(Session *s, Arena scratch)
+{
+    Engine *e    = s->e;
+    Str     path = join(&scratch, s->dir, "context.json");
+    if (s->fhhash && s->fhlen<=s->history.len) {
+        Read rd = os_read(e->os, &scratch, path, FH_MAXFILE);
+        if (rd.err==READ_OK && hash(rd.data)!=s->fhhash) {
+            Slice<Msg> was  = s->history;
+            Slice<Msg> old  = was;
+            old.len = old.cap = s->fhlen;
+            Slice<Msg> tail = {};
+            tail.data = was.data + s->fhlen;
+            tail.len  = tail.cap = was.len - s->fhlen;
+            FhLoad r = fhloadtext(&s->perm, scratch, rd.data, old, tail);
+            Buf    b(&s->perm, 256 + r.err.len);
+            if (r.err.len) {
+                print(&b, "context.json was edited, but not loaded: ");
+                print(&b, r.err);
+                print(&b, ". The conversation goes on as it was.");
+                s->fhnote = finish(&b);
+                note(s, scratch, "warn", s->fhnote);
+            } else {
+                i64 before = estimate(s);
+                s->history = r.msgs;
+                countbytes(s);
+                print(&b, "Your edit of context.json was loaded: ");
+                print(&b, (i64)s->fhlen);
+                print(&b, " messages became ");
+                print(&b, (i64)(r.msgs.len - tail.len));
+                if (tail.len) {
+                    print(&b, ", and the ");
+                    print(&b, (i64)tail.len);
+                    print(&b, " since follow them");
+                }
+                if (r.repaired) {
+                    print(&b, "; ");
+                    print(&b, (i64)r.repaired);
+                    print(&b, " tool results were dropped or added, to pair each call with one");
+                }
+                if (r.dropped) {
+                    print(&b, "; ");
+                    print(&b, (i64)r.dropped);
+                    print(&b, " reasoning blocks were left out, as only the server can sign them");
+                }
+                print(&b, ".");
+                s->fhnote = finish(&b);
+                Buf   lb(&scratch, 4096);
+                EvOut w = sbegin(s, &lb, EV_COMPACT);
+                compactevent(s, &w, "context", CW_EDIT, before);
+                putintkey(&w.json, "from", (i64)was.len);
+                putintkey(&w.json, "to", (i64)s->history.len);
+                fhputlog(&w.json, s->history, was);
+                ssend(s, &w);
+            }
+        }
+    }
+    Str text = fhcontext(&scratch, s->history);
+    os_write(e->os, scratch, path, text);
+    s->fhhash = hash(text);
+    s->fhlen  = s->history.len;
+}
+
 // Carry on toward the step's request: the model's listing first, then
 // room in the context, then its turn at the endpoint.
 static void proceed(Session *s, Arena scratch)
@@ -3411,7 +3517,8 @@ static void proceed(Session *s, Arena scratch)
         compact(s, scratch, 0, goal, CW_MANUAL);
         return;
     }
-    if (s->purpose==REQ_CHAT && s->mc.ctx) {
+    if (s->purpose==REQ_CHAT && s->mc.ctx && !s->freehand) {
+        // A freehand model keeps its own context (freehand.cpp)
         i64 at = compactat(s->mc.ctx);
         if (estimate(s) >= at) {
             compact(s, scratch, at*COMPACT_PRUNETO/100, at*4/5, CW_THRESHOLD);
@@ -3423,6 +3530,9 @@ static void proceed(Session *s, Arena scratch)
         // compaction, say, which can take many minutes: else this
         // request goes without them, and they wait for the next (#76)
         takesteers(s, scratch);
+        if (s->freehand) {
+            fhsync(s, scratch);
+        }
     }
     request(s, scratch);
 }
@@ -18748,7 +18858,8 @@ static void prepare(Session *s, Arena scratch)
     if (!s->cancelled && pausehold(s)) {
         return;  // continue goes on, or a steer
     }
-    s->asis = 0;
+    s->asis   = 0;
+    s->fhnote = {};  // told of once, at the step after the edit
     takesteers(s, scratch);
     if (s->cancelled) {
         endturn(s, scratch, "cancel", {});
@@ -18871,6 +18982,7 @@ static void beginturn(Session *s, Arena scratch, Str via)
     s->msgsent   = 0;
     s->turncompact = via=="compact";
     s->turn++;
+    s->fhturnat  = os_time(s->e->os);  // the freehand meter's clock
     {
         Arena a = scratch;
         Buf   b(&a, 128);
@@ -20738,6 +20850,28 @@ static void buildprefix(Session *s, Arena scratch)
         s->system = concat(&s->perm, s->system, mem);
     }
     s->memsys = s->memseen;
+    if (s->freehand) {
+        // All of the above but its tools gives way to Freehand's prompt,
+        // then the role's own, the worktree's line, and the instructions
+        Str path  = join(&scratch, s->dir, "context.json");
+        s->system = fhprompt(&s->perm, path, &s->te, s->cwd, s->nofolder);
+        if (s->wt.name.len) {
+            s->system = concat(&s->perm, s->system, wtpromptline(s, &scratch));
+        }
+        if (s->rolepr.len) {
+            s->system = concat(&s->perm, s->system, "\n");
+            s->system = concat(&s->perm, s->system, s->rolepr);
+            s->system = concat(&s->perm, s->system, "\n");
+        }
+        if (s->instr.len) {
+            s->system = concat(&s->perm, s->system,
+                               "\n# Instructions\n\nThe user and the project "
+                               "gave these instructions. Where they "
+                               "disagree, a file in a deeper directory wins "
+                               "over those above it.");
+            s->system = concat(&s->perm, s->system, s->instr);
+        }
+    }
     // No MCP tools yet, none joined, and no request has used it (mcpgate)
     s->mcptools  = {};
     s->tooladds  = {};
@@ -21192,6 +21326,9 @@ static void logsession(Session *s, Arena scratch)
     if (s->rolepr.len) {
         putstrkey(&w.json, "prompt", s->rolepr);
     }
+    if (s->freehand) {
+        putintkey(&w.json, "freehand", 1);
+    }
     if (s->loadskills.len) {
         putstrkey(&w.json, "load_skills", s->loadskills);
     }
@@ -21250,6 +21387,7 @@ struct Role {
     Str mcp;       // the tools it names, null if none: MCP tools by name
     Str edits;     // a tools list editing no list, which for a subagent
                    // edits its parent's filter, as no list inherits it
+    b32 freehand;  // its sessions run as Freehand's (freehand.cpp)
     b32 ok;
 };
 
@@ -21259,6 +21397,7 @@ static struct {
     Str desc;
     Str prompt;
     Str tools;     // null for every tool
+    b32 freehand;
 } builtinroles[] = {
     {
         "explore",
@@ -21269,12 +21408,23 @@ static struct {
         "found, with file paths and line numbers. You can only read: you "
         "cannot change files or use the shell.",
         "read grep glob skill",
+        0,
     },
     {
         "general",
         "Does any task, with every tool",
         "",
         {},
+        0,
+    },
+    {
+        "freehand",
+        "Leaves the decisions to the model: a short descriptive prompt, "
+        "the shell alone, a context it edits itself, and a meter; for "
+        "frontier models",
+        "",
+        "shell",
+        1,
     },
 };
 
@@ -21310,6 +21460,8 @@ static Role findrole(Engine *e, Arena *a, Str name)
     r.deny     = tooldeny(tools);
     r.mcp      = own.data || base.data ? tools : Str{};
     r.edits    = own.data && !base.data && tools.data!=own.data ? own : Str{};
+    Str fh     = cfgown(c, "role", name, "freehand");
+    r.freehand = fh.data ? cfgbool(trim(fh))==1 : b>=0 && builtinroles[b].freehand;
     r.ok       = 1;
     return r;
 }
@@ -21394,8 +21546,14 @@ static void putroles(Engine *e, JsonOut *w)
 // enum.
 static void taskroles(Engine *e, Arena *perm, Arena scratch, ToolEnv *te)
 {
-    Slice<Str> names = rolenames(e, &scratch);
+    Slice<Str> all   = rolenames(e, &scratch);
     Slice<Str> cmds  = cfgcommands(&scratch, e->cfg->user);
+    Slice<Str> names = {};  // but freehand roles, for sessions of their own
+    for (iz i = 0; i < all.len; i++) {
+        if (!findrole(e, &scratch, all[i]).freehand) {
+            names = push(&scratch, names, all[i]);
+        }
+    }
 
     Buf text(&scratch, 1024);
     for (iz i = 0; i < names.len; i++) {
@@ -21516,7 +21674,9 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     Block  *c    = &p->calls[k];
     Str     name = args->role.len ? args->role : Str("general");
     Role    r    = findrole(e, &scratch, name);
-    if (!r.ok) {
+    if (!r.ok || r.freehand) {
+        // A freehand role is for sessions of their own: its context file
+        // and meter are for a person's task, not a parent's (taskroles)
         Buf b(&p->perm, 256);
         print(&b, "No role is named \"");
         print(&b, name);
@@ -21600,6 +21760,7 @@ static Session *newchild(Session *p, Arena scratch, iz k, Args *args, Str *err,
     s->te.edit = s->mc.edit;
     s->role    = clone(&s->perm, r.name);
     s->rolepr  = roleprompt(e, &s->perm, scratch, r);
+    s->freehand = r.freehand;
     s->depth   = p->depth + 1;
     s->te.deny = r.deny | (s->depth>=TASK_DEPTH ? (u32)1<<TOOL_TASK : 0) |
                  deskdeny(e, scratch, 1) | skilldeny(e) | webdeny(e) |
@@ -23661,6 +23822,7 @@ static void cmdnew(Engine *e, Arena scratch, i64 id, Json *j)
     s->attended   = jsonflag(jsonget(j, "attended"), 0);
     s->role       = clone(&s->perm, role.name);
     s->rolepr     = roleprompt(e, &s->perm, scratch, role);
+    s->freehand   = role.freehand;
     s->te.deny    = role.deny | (tools.data ? tooldeny(tools) : 0) |
                     deskdeny(e, scratch, role.ok) | skilldeny(e) | webdeny(e);
     if (task.ok) {
@@ -24054,6 +24216,7 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             // Its role and place among subagents, as it began
             s->role   = clone(&s->perm, jsonstr(jsonget(j, "role")));
             s->rolepr = clone(&s->perm, jsonstr(jsonget(j, "prompt")));
+            s->freehand = jsonint(jsonget(j, "freehand"), 0) != 0;
             // load_skills; role_skills as 00cf19d recorded it, a role's alone
             Json *ls = jsonget(j, "load_skills");
             ls = ls->type==JSON_STRING ? ls : jsonget(j, "role_skills");
@@ -24244,6 +24407,15 @@ static Session *loadsession(Engine *e, Arena scratch, Str sid, Str model,
             }
             break;
         case EV_COMPACT: {
+            if (jsonstr(jsonget(j, "kind")) == "context") {
+                // A freehand model's edit, as it left the conversation
+                FhLoad fl = fhload(&s->perm, jsonget(j, "messages"), s->history, {});
+                if (!fl.err.len) {
+                    s->history = fl.msgs;
+                    countbytes(s);
+                }
+                break;
+            }
             // As compacting rewrote the history then
             for (Json *x = jsonget(j, "elided")->child; x; x = x->next) {
                 Str text = clone(&s->perm, jsonstr(jsonget(x, "text")));

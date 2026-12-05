@@ -1505,7 +1505,9 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
         ViewCard *c = m->card;
         Buf b(&a, 128);
         b32 plan = c->why == "plan";
-        pen(p, plan ? Str("Context cleared") : Str("Compacted"), STYLE_BOLD, dim);
+        b32 edit = c->kind == "context";
+        pen(p, plan ? Str("Context cleared") : edit ? Str("Context edited") : Str("Compacted"),
+            STYLE_BOLD, dim);
         print(&b, "  ");
         printgrouped(&b, c->before);
         print(&b, " to ");
@@ -1519,6 +1521,11 @@ static ImVec2 drawheader(Gui *g, Pen *p, View *v, ViewMsg *m, i64 nowms)
             print(&b, (i64)c->count);
             print(&b, c->count==1 ? Str(" message") : Str(" messages"));
             print(&b, " gave way to the approved plan");
+        } else if (edit) {
+            // A freehand model's own edit (freehand.cpp)
+            print(&b, "  by the agent, to ");
+            print(&b, (i64)c->count);
+            print(&b, c->count==1 ? Str(" message") : Str(" messages"));
         } else if (c->kind == "summary") {
             print(&b, "  summary of ");
             print(&b, (i64)c->count);

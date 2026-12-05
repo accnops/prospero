@@ -486,6 +486,12 @@ static CfgKey cfgschema[] = {
      "read left to right: NAME adds one and -NAME takes one away, as in "
      "\"-notes review\"; each one's instructions go in the system "
      "prompt, so the agent need not call for them"},
+    {"role", "freehand", CFG_BOOL, "false", {}, {}, "role",
+     "Run the role's sessions as Microsoft's Freehand harness does: a "
+     "short descriptive system prompt in place of Prospero's, a context "
+     "the model edits itself (context.json in the session's directory), "
+     "a meter after each request, and no compaction at a threshold; the "
+     "built-in role freehand has it, with the shell alone"},
     {"role", "endpoint", CFG_STRING, "", {}, {}, "role",
      "Endpoint for the role, by default the session's, or a subagent's parent's"},
     {"role", "model", CFG_STRING, "", {}, {}, "role",
@@ -3074,7 +3080,8 @@ static b32 cfgnotoverlay(Str key)
 // of the engine's built-in roles (builtinroles).
 static b32 cfgisrole(Ini *ini, Str name)
 {
-    return name=="explore" || name=="general" || inisection(ini, "role", name);
+    return name=="explore" || name=="general" || name=="freehand" ||
+           inisection(ini, "role", name);
 }
 
 // The default role for a new session you start, trimmed, else empty,

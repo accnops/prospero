@@ -97,7 +97,7 @@ static void testcmdroles(Test *t)
         print(&got, " ");
     }
     expect(t, "roles' commands", finish(&got),
-           "explore=[\"rg\"] general=[\"rg\",\"ctags\"] finder=[\"rg\"] "
+           "explore=[\"rg\"] general=[\"rg\",\"ctags\"] freehand=[] finder=[\"rg\"] "
            "norg=[\"ctags\"] open=[\"rg\",\"ctags\"] lean=[\"rg\"] ");
     expect(t, "an edited list over explore's",
            roletools(&a, "read grep glob skill", "+rg -skill"),
