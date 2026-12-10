@@ -2080,6 +2080,7 @@ struct Gui {
     Str                fontsset;   // [ui] fonts, at startup
     Slice<FontFile>    sysfonts;   // found, merged before the next frame
     Str                terminal;   // [ui] terminal
+    Str                quickset;   // [ui] quick_responses
     Str                termline;   // the latest terminal's launch, then << and a
                                    // script's command (macOS), as the
                                    // checklist sees it: argv by spaces
@@ -5866,6 +5867,8 @@ static void loadcfg(Gui *g, Arena scratch, Str line)
             setcfgstr(g, &g->edremote, r);
         } else if (r.kind=="ui" && r.key=="terminal") {
             setcfgstr(g, &g->terminal, r);
+        } else if (r.kind=="ui" && r.key=="quick_responses") {
+            setcfgstr(g, &g->quickset, r);
         } else if (r.kind=="terminal" && r.key=="scrollback") {
             g->termscroll = termscrollparse(r.valid && r.value.len ? r.value : r.dflt);
         } else if (r.kind=="terminal" && r.key=="copy_on_select") {
@@ -15929,6 +15932,7 @@ enum : i32 {
     CHK_PLACED,
     CHK_GEOMKEPT,
     CHK_PROMPT,       // the compose box holds text
+    CHK_PROMPTPRE,    // the compose box's text begins with text
     CHK_HIST,         // it recalls history entry text ("N/M"), "" if none
     CHK_DRAFTFILE,    // the marked session's draft sidecar holds text
     CHK_CARET,        // the caret: "0", "end", "first" or "second" line
@@ -16392,6 +16396,7 @@ static Str chknames[] = {
     "a window saved on a display gone since is centered on the primary",
     "the window is where it was",
     "the compose box holds what it should",
+    "the compose box begins as it should",
     "history mode as it should be",
     "the engine keeps the draft it should",
     "the caret is where it should be",
@@ -18175,6 +18180,21 @@ static DriveOp m3ops[] = {
     {OP_UP, 0, 0, 0, 300, ""},
     {OP_WAIT, W_SAID, 0, 0, 10000, "The second job was killed."},
     {OP_CHECK, CHK_JOBKILLED, 0, 0, 0, ""},
+    // The Quote button by a selection: the code block quoted in the
+    // prompt box, the caret under it to reply; then the box emptied
+    {OP_SELCODE, 0, 0, 0, 300, ""},
+    {OP_SHOWCODE, 0, 0, 0, 300, ""},
+    {OP_SHOT, 0, 0, 0, 300, "quote-button"},
+    {OP_MOVE, T_NAMED, 0, 0, 100, "quote selection"},
+    {OP_DOWN, 0, 0, 0, 60, ""},
+    {OP_UP, 0, 0, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPTPRE, 0, 0, 0, "> "},
+    {OP_CHECK, CHK_CARET, 0, 0, 0, "end"},
+    {OP_SHOT, 0, 0, 0, 300, "quote-quoted"},
+    CMDKEY(GKEY_A, 100),
+    {OP_KEYDOWN, 0, GKEY_BACKSPACE, 0, 50, ""},
+    {OP_KEYUP, 0, GKEY_BACKSPACE, 0, 300, ""},
+    {OP_CHECK, CHK_PROMPT, 0, 0, 0, ""},
     // A side chat while a turn runs: over a code block selected, from
     // the transcript's menu, a new session under this one, shown and
     // idle, the selection quoted in its box; its link leads back, where
@@ -28326,6 +28346,10 @@ static b32 composecheck(Gui *g, i32 chk, DriveOp *op)
         got = promptstr(g);
         ok  = got == want;
         break;
+    case CHK_PROMPTPRE:
+        got = promptstr(g);
+        ok  = startswith(got, want);
+        break;
     case CHK_HIST: {
         Buf b(&a, 32);
         if (s->hist) {
@@ -29105,6 +29129,7 @@ static b32 drivecheck(Gui *g, i32 chk)
                cx-dx<=4 && dx-cx<=4 && g->geom.box.x==w.box.x && g->geom.box.y==w.box.y;
     }
     case CHK_PROMPT:
+    case CHK_PROMPTPRE:
     case CHK_HIST:
     case CHK_DRAFTFILE:
     case CHK_CARET:
@@ -32782,6 +32807,7 @@ static void readconfig(Gui *g, Arena scratch)
     g->edjumpfmt  = clone(&g->perm, cfgget(cfg, "ui", "", "editor_line", 0));
     g->edremote   = clone(&g->perm, cfgget(cfg, "ui", "", "editor_remote", 0));
     g->terminal   = clone(&g->perm, cfgget(cfg, "ui", "", "terminal", 0));
+    g->quickset   = clone(&g->perm, cfgget(cfg, "ui", "", "quick_responses", 0));
     g->notify     = notifyparse(cfgget(cfg, "ui", "", "notify", 0));
     g->nomentions = cfgbool(cfgget(cfg, "ui", "", "mentions", 0)) == 0;
     g->keepawake  = cfgbool(cfgget(cfg, "ui", "", "keep_awake", 0)) == 1;

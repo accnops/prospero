@@ -5779,6 +5779,108 @@ static void sideitem(Gui *g, Arena scratch, View *v, b32 sep)
     }
 }
 
+// Why the transcript's selection cannot be quoted in the session's
+// prompt box now, or empty if it can.
+static Str quotewhy(Gui *g, GuiSession *s, View *v)
+{
+    if (!s || s->view!=v) {
+        return "Open the session first";
+    } else if (selempty(&v->sel)) {
+        return "Select some text first";
+    } else if (s->readonly) {
+        return "This session is open read-only";
+    } else if (g->edsess == s) {
+        return "The draft is in the editor";
+    }
+    return {};
+}
+
+// The transcript's selection quoted in the session's prompt box, each
+// line after "> " (sidequote), below what the draft holds already, the
+// caret under it to write a reply, and the selection let go.
+static void quotesel(Gui *g, Arena a, GuiSession *s, View *v)
+{
+    Str q = sidequote(&a, copysel(v, &a, COPY_MARKDOWN));
+    if (!q.len) {
+        return;
+    }
+    Str d = draftstr(s);
+    if (d.len) {
+        iz nl = 0;
+        for (iz i = d.len-1; i>=0 && d[i]=='\n' && nl<2; i--) {
+            nl++;
+        }
+        d = concat(&a, d, nl==2 ? Str("") : nl==1 ? Str("\n") : Str("\n\n"));
+    }
+    setdraft(g, s, concat(&a, d, q));
+    g->promptfocus = 1;
+    g->promptend   = 1;
+    v->sel.active  = 0;
+}
+
+// The Quote button by the transcript's selection, once the mouse let go
+// of it: after where it ends, inside the text's width. It quotes the
+// selection in the prompt box (quotesel), as the text menu's Quote in
+// Reply does.
+static void drawselquote(Gui *g, Arena a, GuiSession *s, View *v, ImVec2 wpos,
+                         f64 scrolly, f32 winh, f32 width, f32 pad, f32 head)
+{
+    if (g->dragging || quotewhy(g, s, v).len) {
+        return;
+    }
+    Range r = selrange(&v->sel);
+    i32   i = r.end.msg;
+    if (i<0 || i>=v->msgs.len || v->msgs[i].collapsed || msghidden(v, &v->msgs[i])) {
+        return;
+    }
+    // At the end's row, but a selection ending at a line's start ends on
+    // the row before, where its last character is
+    ViewMsg   *m   = &v->msgs[i];
+    MsgLayout *ml  = msglayout(v, i, &g->measure, width, g->scale);
+    i32        off = r.end.off>0 && !poseq(r.beg, r.end) ? r.end.off - 1 : r.end.off;
+    MsgRow     row = msgrowat(&g->measure, msgdoc(v, i), ml, off);
+    f32        sc  = g->scale;
+    f32        top = wpos.y;
+    f32        bot = wpos.y + winh;
+    f32        x   = wpos.x + pad;
+    f32        y   = wpos.y + (f32)(m->top - scrolly) + head + row.y;
+    char const *label = ICON_QUOTE " Quote";
+    ImGuiStyle &st = ImGui::GetStyle();
+    f32 bw = ImGui::CalcTextSize(label).x + 2*st.FramePadding.x;
+    f32 bh = ImGui::GetFrameHeight();
+    // Past its last character on the same row where there is room, so
+    // that it covers no text; else below the row, or above it near the
+    // window's foot
+    MsgRow end = msgrowat(&g->measure, msgdoc(v, i), ml, r.end.off);
+    f32    ex  = end.y==row.y ? end.x : row.x;
+    f32    bx  = x + ex + 8*sc;
+    f32    by  = y + (row.h - bh)/2;
+    if (bx + bw > x + width) {
+        bx = x + row.x - bw/2;
+        bx = bx>x + width - bw ? x + width - bw : bx;
+        bx = bx<x ? x : bx;
+        by = y + row.h + 4*sc;
+        if (by + bh > bot) {
+            by = y - bh - 4*sc;
+        }
+    }
+    if (by<top || by+bh>bot) {
+        return;  // its row is out of view
+    }
+    ImGui::SetCursorScreenPos(v2(bx, by));
+    ImGui::PushStyleColor(ImGuiCol_Button, g->pal->panel);
+    ImGui::PushStyleColor(ImGuiCol_Border, g->pal->active);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, sc);
+    b32 click = ImGui::Button(label);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+    itemnamed(g, "quote selection");
+    itemtip("Quote the selection in the prompt box, to reply to it");
+    if (click) {
+        quotesel(g, a, s, v);
+    }
+}
+
 // Messages sent to the turn at work that wait to be taken in: a tail
 // below the last message, of dim user bubbles, oldest first, each with
 // a Withdraw that puts it back in the draft (guiunqueue), unless it was
@@ -6589,6 +6691,14 @@ static void drawtranscript(Gui *g)
         if (ImGui::MenuItem("Copy Message", 0, false, onmsg)) {
             copymessage(g, g->menumsg);
         }
+        {
+            Str   qwhy = quotewhy(g, g->sess, v);
+            Arena qa   = g->frame;
+            if (menutip(g, &qa, "Quote in Reply", qwhy,
+                        "The selection quoted in the prompt box, to reply to it", 0)) {
+                quotesel(g, qa, g->sess, v);
+            }
+        }
         // A right-click inside a code block the Run button runs
         Arena   t  = g->frame;
         CodeRun cr = {};
@@ -6837,6 +6947,7 @@ static void drawtranscript(Gui *g)
         ImGui::PopID();
     }
     sp->Merge(dl);
+    drawselquote(g, g->frame, gs, v, wpos, scrolly, winh, width, pad, head);
     if (shows.len && gs->view==v && gs->view->queue.len>=shows.len) {
         // The session measured, which a click above may have made no
         // longer the current one
@@ -8210,6 +8321,53 @@ static void promptsend(Gui *g, Arena a, GuiSession *s, Str req, Str decision)
     }
 }
 
+// Quick responses ([ui] quick_responses): a row of buttons over the
+// prompt box, wrapped to its width, each sending its text with a click
+// as Send would: a prompt, a steer while the turn works, and with a plan
+// waiting, a message that keeps planning (planwith). The draft is left
+// as it is.
+static void drawquick(Gui *g, Arena a, GuiSession *s, View *v, b32 can)
+{
+    Slice<Quick> qs = quickparse(&a, g->quickset);
+    if (!qs.len || !g->sess || !v) {
+        return;
+    }
+    ImGuiStyle &st    = ImGui::GetStyle();
+    f32         right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    ImGui::BeginDisabled(!can);
+    for (iz i = 0; i < qs.len; i++) {
+        Str   lab = qs[i].label;
+        char *c   = cstr0(&a, lab);
+        f32   w   = ImGui::CalcTextSize(c).x + 2*st.FramePadding.x;
+        if (i && ImGui::GetItemRectMax().x + st.ItemSpacing.x + w <= right) {
+            ImGui::SameLine();
+        }
+        ImGui::PushID((i32)i);
+        b32 click = ImGui::SmallButton(c);
+        ImGui::PopID();
+        itemnamed(g, concat(&a, "quick ", qs[i].text));
+        if (can) {
+            Str tip = concat(&a, concat(&a, "Send \xe2\x80\x9c", qs[i].text), "\xe2\x80\x9d");
+            if (v->busy && planask(v) >= 0) {
+                tip = concat(&a, tip, ": a plan waits, and like Send it keeps planning; "
+                                      "approve the plan on its card");
+            } else if (v->busy) {
+                tip = concat(&a, tip, ": the agent reads it at its next step");
+            }
+            itemtip("%s\n\nQuick responses are [ui] quick_responses", cstr0(&a, tip));
+        }
+        if (click && can) {
+            i32 pk = v->busy ? planask(v) : -1;
+            Str pr = pk>=0 ? clone(&a, v->msgs[pk].tool->req) : Str{};
+            guiprompt(g, qs[i].text);
+            if (pr.len) {
+                planwith(g, s, pr, "deny");
+            }
+        }
+    }
+    ImGui::EndDisabled();
+}
+
 static void drawprompt(Gui *g)
 {
     View       *v   = g->view;
@@ -8241,6 +8399,7 @@ static void drawprompt(Gui *g)
     // mentionpath and mentionquery are not reset here: they are how the
     // next fill re-finds the pick among the rows it makes (below)
     drawstrip(g, a);
+    drawquick(g, a, s, v, can && !editing);
     ImGui::Dummy(v2(0, 2*g->scale));  // its lists apart from the box below
 
     // A line for the editor at work, else the latest command's outcome,

@@ -143,6 +143,48 @@ static Slash parseslash(Str text)
     return r;
 }
 
+// A quick response ([ui] quick_responses): its button's label, and the
+// text a click sends.
+struct Quick {
+    Str label;
+    Str text;
+};
+
+// The quick responses of the setting: items separated by |, blank ones
+// left out, each its button's label, and the text it sends, the label
+// but a first word of no ASCII letter or digit and not all ASCII (an
+// emoji or symbol), which is the button's alone. "none" is none.
+static Slice<Quick> quickparse(Arena *a, Str set)
+{
+    Slice<Quick> r = {};
+    if (trim(set) == "none") {
+        return r;
+    }
+    for (Str rest = set;;) {
+        Cut c    = cut(rest, '|');
+        Str item = trim(c.head);
+        if (item.len) {
+            Quick q = {item, item};
+            iz    w = 0;
+            b32   plain = 0, wide = 0;
+            for (; w<item.len && item[w]!=' '; w++) {
+                plain |= item[w]<0x80 && alnum(item[w]);
+                wide  |= item[w] >= 0x80;
+            }
+            Str text = trim(cuthead(item, w));
+            if (!plain && wide && text.len) {
+                q.text = text;
+            }
+            r = push(a, r, q);
+        }
+        if (!c.ok) {
+            break;
+        }
+        rest = c.tail;
+    }
+    return r;
+}
+
 // A side chat's first draft from the text selected: each line quoted
 // with "> " (an empty one ">"), then a blank line to write below.
 // Nothing selected, nothing.
