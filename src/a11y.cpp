@@ -549,6 +549,7 @@ static struct { Str glyph, name; } const axicons[] = {
     {ICON_NEWFOLDER,  "New folder"},
     {ICON_TREE,       "Tree"},
     {ICON_SHIELD,     "Permissions"},
+    {ICON_QUOTE,      "Quote"},
 };
 
 // The name of an icon's code point, or empty for one unknown.

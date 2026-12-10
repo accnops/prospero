@@ -146,6 +146,19 @@ runs, and so does <kbd>Esc</kbd>, once nothing is left for it to close: from the
 prompt box, the first <kbd>Esc</kbd> leaves the box, and the second stops the
 turn.
 
+Below the status line, quick responses send a message with one click,
+as Send would, leaving your draft as it is: 👍 Sounds good, proceed,
+👀 Progress?, 🛑 Stop that, 🤔 Why? and 🧪 Test it. While the agent
+works, one is a steer it reads at its next step (🛑 Stop that does not
+stop a command that runs: Stop does). `[ui] quick_responses` sets your
+own, separated by `|`, an emoji first being the button's alone; `none`
+hides them.
+
+Text you select in the transcript gets a Quote button below it, as the
+right-click menu has Quote in Reply: the selection goes into the prompt
+box, each line after `> `, below what the box holds, with the caret
+under it to write your reply.
+
 Pause holds the agent before its next model request, without ending
 the turn: a response under way stops at once (its text so far is kept,
 its reasoning is not), while a running command, a question waiting for

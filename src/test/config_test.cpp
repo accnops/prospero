@@ -1215,6 +1215,8 @@ static void testcfgjson(Test *t)
         "ui//mentions=true*\n"
         "ui//accessibility=auto*\n"
         "ui//notify=allow done*\n"
+        "ui//quick_responses=\xf0\x9f\x91\x8d Sounds good, proceed | \xf0\x9f\x91\x80 Progress? | "
+        "\xf0\x9f\x9b\x91 Stop that | \xf0\x9f\xa4\x94 Why? | \xf0\x9f\xa7\xaa Test it*\n"
         "ui//keep_awake=false*\n"
         "terminal//shell=*\n"
         "terminal//scrollback=10000*\n"

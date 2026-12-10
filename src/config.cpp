@@ -808,6 +808,13 @@ static CfgKey cfgschema[] = {
      "ask waits for you (a permission, a plan to approve, the agent's "
      "questions), done when a session stops by itself "
      "(finished, failed or out of budget); none for neither"},
+    {"ui", "quick_responses", CFG_STRING,
+     // 👍 👀 🛑 🤔 🧪, which the GUI's fonts have (fontemojiused)
+     "\xf0\x9f\x91\x8d Sounds good, proceed | \xf0\x9f\x91\x80 Progress? | \xf0\x9f\x9b\x91 Stop that | \xf0\x9f\xa4\x94 Why? | \xf0\x9f\xa7\xaa Test it",
+     {}, {}, "ui",
+     "Quick responses, the buttons above the prompt box that send their "
+     "text with a click, as Send would (an emoji or symbol first is the "
+     "button's alone), separated by |; none for no row of them"},
     {"ui", "keep_awake", CFG_BOOL, "false", {}, {}, "ui",
      "Whether the system is kept from sleeping for want of input while a "
      "session open in the window works; not while it waits for your answer "

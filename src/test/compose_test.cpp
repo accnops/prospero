@@ -126,6 +126,26 @@ static void test_compose(Test *t)
     expect(t, "side.quote", sidequote(&a, "one\n\ntwo\n"), "> one\n>\n> two\n\n");
     expect(t, "side.crlf", sidequote(&a, "a\r\nb"), "> a\n> b\n\n");
     expect(t, "side.empty", sidequote(&a, "\n"), "");
+
+    // Quick responses: an emoji or symbol first is the button's alone
+    {
+        Slice<Quick> q = quickparse(&a, "\xf0\x9f\x91\x8d Sounds good, proceed |"
+                                        " \xe2\x8f\xb3 Progress? || Plain one|C++ rocks|"
+                                        "\xf0\x9f\x9b\x91|");
+        Buf b(&a, 256);
+        for (iz i = 0; i < q.len; i++) {
+            print(&b, q[i].label);
+            print(&b, "=");
+            print(&b, q[i].text);
+            print(&b, ";");
+        }
+        expect(t, "quick.parse", finish(&b),
+               "\xf0\x9f\x91\x8d Sounds good, proceed=Sounds good, proceed;"
+               "\xe2\x8f\xb3 Progress?=Progress?;Plain one=Plain one;C++ rocks=C++ rocks;"
+               "\xf0\x9f\x9b\x91=\xf0\x9f\x9b\x91;");
+        expect(t, "quick.none", istr(&a, quickparse(&a, " none ").len), "0");
+        expect(t, "quick.empty", istr(&a, quickparse(&a, "").len), "0");
+    }
     expect(t, "slash.empty", slashstr(&a, ""), "text|");
 
     // Completion while the first word is typed
