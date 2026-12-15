@@ -965,6 +965,18 @@ static u32 livecolor(Palette *p, i32 state)
     return p->active;
 }
 
+// A state's color on a sidebar row's second line: livecolor's, but a
+// quiet state in session_detail and a busy one in session_status
+static u32 sesscolor(Palette *p, i32 state)
+{
+    u32 c = livecolor(p, state);
+    switch (state) {
+    case LIVE_IDLE:
+    case LIVE_CLOSED: return p->sessdetail;
+    }
+    return c==p->active ? p->sessstatus : c;
+}
+
 static u32 jobcolor(Palette *p, ViewJob *j)
 {
     switch (j->status) {
@@ -3361,8 +3373,10 @@ static f32 gaugewidth(Gui *g, View *v)
 }
 
 // The bar itself, bh high from (x, y), w wide: the session bar's, and
-// thinner, a sidebar row's. Returns whether it is near compaction.
-static b32 gaugebar(Gui *g, ImDrawList *dl, View *v, f32 x, f32 y, f32 w, f32 bh, f32 tick)
+// thinner, a sidebar row's, filled in fill, amber near compaction.
+// Returns whether it is near compaction.
+static b32 gaugebar(Gui *g, ImDrawList *dl, View *v, f32 x, f32 y, f32 w, f32 bh, f32 tick,
+                    u32 fill)
 {
     Palette *pal   = g->pal;
     i64      scale = v->ctx>0 ? v->ctx : v->compactat;
@@ -3370,7 +3384,7 @@ static b32 gaugebar(Gui *g, ImDrawList *dl, View *v, f32 x, f32 y, f32 w, f32 bh
     f32      frac  = (f32)v->tokens / (f32)scale;
     frac = frac>1 ? 1 : frac;
     dl->AddRectFilled(v2(x, y), v2(x+w, y+bh), pal->codebg, bh/2);
-    dl->AddRectFilled(v2(x, y), v2(x+w*frac, y+bh), near ? pal->amber : pal->active, bh/2);
+    dl->AddRectFilled(v2(x, y), v2(x+w*frac, y+bh), near ? pal->amber : fill, bh/2);
     if (v->compactat>0 && v->compactat<scale) {
         f32 tx = x + w*(f32)v->compactat/(f32)scale;
         dl->AddLine(v2(tx, y-tick), v2(tx, y+bh+tick), pal->dim, 1.5f*g->scale);
@@ -3601,7 +3615,7 @@ static void drawgauge(Gui *g, Arena scratch, View *v, f32 w)
     if (gaugescaled(v)) {
         f32 bh   = 5*sc;
         b32 near = gaugebar(g, ImGui::GetWindowDrawList(), v, p0.x, p0.y + (h - bh)/2,
-                            w, bh, 2*sc);
+                            w, bh, 2*sc, g->pal->active);
         g->gaugeshown = 1 + near;
     } else {
         Buf b(&a, 32);
@@ -11275,41 +11289,41 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     f32 x = dx + 11*sc;
 
     Pen t = {dl, &g->fonts, x, p.y + 2*sc, p.x + w - boxw, g->fonts.size};
-    pen(&t, sesstitle(s), unread ? STYLE_BOLD : 0, g->pal->text);
+    pen(&t, sesstitle(s), unread ? STYLE_BOLD : 0, g->pal->sesstitle);
     s->boldrow = unread;
     if (r->folded) {
         Buf k(&a, 32);
         print(&k, "  +");
         print(&k, (i64)(r->count - 1));
-        pen(&t, finish(&k), 0, g->pal->dim);
+        pen(&t, finish(&k), 0, g->pal->sessdetail);
     }
     Pen b = {dl, &g->fonts, x, p.y + 2*sc + lineh, p.x + w - boxw, small};
     if (sessparent(s).len && v && v->role.len) {
-        pen(&b, v->role, 0, g->pal->dim);
-        pen(&b, "  ", 0, g->pal->dim);
+        pen(&b, v->role, 0, g->pal->sessdetail);
+        pen(&b, "  ", 0, g->pal->sessdetail);
     } else if (sessremote(s) && !sessup(g, s)) {
-        pen(&b, "subagent", STYLE_BOLD, g->pal->dim);
-        pen(&b, "  ", 0, g->pal->dim);
+        pen(&b, "subagent", STYLE_BOLD, g->pal->sessdetail);
+        pen(&b, "  ", 0, g->pal->sessdetail);
     } else if (!sessparent(s).len && sessside(s).len) {
-        pen(&b, "side", STYLE_BOLD, g->pal->dim);
-        pen(&b, "  ", 0, g->pal->dim);
+        pen(&b, "side", STYLE_BOLD, g->pal->sessdetail);
+        pen(&b, "  ", 0, g->pal->sessdetail);
     }
     if (r->away) {
-        pen(&b, concat(&a, "on ", s->host->name), STYLE_BOLD, g->pal->active);
-        pen(&b, "  ", 0, g->pal->dim);
+        pen(&b, concat(&a, "on ", s->host->name), STYLE_BOLD, g->pal->sessstatus);
+        pen(&b, "  ", 0, g->pal->sessdetail);
     }
     if (s->host->kind == GH_LOCAL) {
-        pen(&b, "background", STYLE_BOLD, g->pal->active);
-        pen(&b, "  ", 0, g->pal->dim);
+        pen(&b, "background", STYLE_BOLD, g->pal->sessstatus);
+        pen(&b, "  ", 0, g->pal->sessdetail);
         g->bgbadge += s == g->sess;
     }
     if (s->host->kind!=GH_ENGINE && !s->host->up) {
         // Its link comes back by itself, or not at all
         b32 back = s->host->r && !s->host->closing;
         pen(&b, back ? Str("reconnecting") : Str("disconnected"), STYLE_BOLD,
-            back ? g->pal->amber : g->pal->dim);
+            back ? g->pal->amber : g->pal->sessdetail);
     } else if (r->trashed) {
-        pen(&b, trashleft(g, &a, sessroot(g, s), nowms), 0, g->pal->dim);
+        pen(&b, trashleft(g, &a, sessroot(g, s), nowms), 0, g->pal->sessdetail);
     } else if (ro) {
         pen(&b, "read-only", STYLE_BOLD, g->pal->amber);
     } else if (asks) {
@@ -11318,14 +11332,14 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         pen(&b, "a subagent needs an answer", STYLE_BOLD, g->pal->amber);
         g->kidaskshown |= s == g->sess;
     } else {
-        pen(&b, livelabel(v, state), STYLE_BOLD, livecolor(g->pal, state));
+        pen(&b, livelabel(v, state), STYLE_BOLD, sesscolor(g->pal, state));
         if (v && state==LIVE_QUEUED && v->queuepos) {
             Buf q(&a, 32);
             print(&q, " ");
             print(&q, (i64)v->queuepos);
             print(&q, " of ");
             print(&q, (i64)(v->queuelen>v->queuepos ? v->queuelen : v->queuepos));
-            pen(&b, finish(&q), 0, g->pal->dim);
+            pen(&b, finish(&q), 0, g->pal->sessdetail);
         }
     }
     i64 jobs = v ? v->jobsrun : s->jobs;
@@ -11334,7 +11348,7 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         print(&q, "  ");
         print(&q, jobs);
         print(&q, jobs==1 ? Str(" job") : Str(" jobs"));
-        pen(&b, finish(&q), STYLE_BOLD, g->pal->active);
+        pen(&b, finish(&q), STYLE_BOLD, g->pal->sessstatus);
     }
     Str where = sesswhere(&a, s);
     if (g->sideview==SIDEVIEW_FOLDERS && !r->archived && !r->trashed) {
@@ -11349,12 +11363,13 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         }
     }
     if (where.len) {
-        pen(&b, "  ", 0, g->pal->dim);
-        pen(&b, where, 0, g->pal->dim);
+        pen(&b, "  ", 0, g->pal->sessdetail);
+        pen(&b, where, 0, g->pal->sessdetail);
     }
     // Its context gauge, thin along the row's foot, where a view has it
     if (v && gaugescaled(v) && p.x+w-4*sc-x >= 8) {
-        gaugebar(g, dl, v, x, r1.y - 3*sc, p.x + w - 4*sc - x, 2*sc, sc);
+        gaugebar(g, dl, v, x, r1.y - 3*sc, p.x + w - 4*sc - x, 2*sc, sc,
+                 g->pal->sessstatus);
     }
     if (acts) {
         rowactions(g, a, r, s, r0, r1, held, boxw);

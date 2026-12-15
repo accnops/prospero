@@ -101,6 +101,12 @@ struct Palette {
     u32 termfg;
     u32 termbg;
     u32 termcursor;
+    // The sidebar's session rows, on panel and selrow: the title, the
+    // line under it (path, role, a quiet status), and its busy states
+    // with the context gauge's fill; unset, text, dim and active
+    u32 sesstitle;
+    u32 sessdetail;
+    u32 sessstatus;
 };
 
 static constexpr u32 rgb(i32 r, i32 g, i32 b)
@@ -183,6 +189,9 @@ static Palette themedark = {
     .termfg     = rgb(222, 222, 222),
     .termbg     = rgb( 15,  15,  16),
     .termcursor = rgb(230, 230, 230),
+    .sesstitle  = rgb(222, 222, 222),
+    .sessdetail = rgb(160, 170, 190),
+    .sessstatus = rgb(110, 170, 240),
 };
 
 static Palette themelight = {
@@ -260,6 +269,9 @@ static Palette themelight = {
     .termfg     = rgb( 32,  33,  36),
     .termbg     = rgb(255, 255, 255),
     .termcursor = rgb( 32,  33,  36),
+    .sesstitle  = rgb( 32,  33,  36),
+    .sessdetail = rgb( 80,  88, 100),
+    .sessstatus = rgb(  0,  80, 176),
 };
 
 // A [theme NAME] key and the palette color it sets, in config.cpp's
@@ -352,6 +364,9 @@ static ThemeKey themekeys[] = {
     TK("term_text", termfg),
     TK("term_background", termbg),
     TK("term_cursor", termcursor),
+    TK("session_title", sesstitle),
+    TK("session_detail", sessdetail),
+    TK("session_status", sessstatus),
 };
 #undef TK
 #undef TKA
@@ -396,10 +411,20 @@ static Palette themebuild(Str base, F get)
     Palette const *b = base=="light" ? &themelight : &themedark;
     Palette        p = *b;
     b32            tooltext = 0;
+    u32            sessset  = 0;  // session_title, _detail, _status set
     for (iz i = 0; i < countof(themekeys); i++) {
-        b32 set = themeput(&p, themekeys[i].key, get(themekeys[i].key));
-        tooltext |= set && themekeys[i].key=="tool_output";
+        Str key = themekeys[i].key;
+        b32 set = themeput(&p, key, get(key));
+        tooltext |= set && key=="tool_output";
+        sessset  |= set * (key=="session_title"  ? 1u :
+                           key=="session_detail" ? 2u :
+                           key=="session_status" ? 4u : 0u);
     }
+    // The session rows follow the transcript's text, dim and running
+    // colors unless set, so a theme that sets only those keeps its look
+    p.sesstitle  = sessset&1 ? p.sesstitle  : p.text;
+    p.sessdetail = sessset&2 ? p.sessdetail : p.dim;
+    p.sessstatus = sessset&4 ? p.sessstatus : p.active;
     // A tool's output was drawn in code's color before it had its own,
     // so a theme that sets only code keeps its look
     p.tooltext = tooltext ? p.tooltext : p.code==b->code ? b->tooltext : p.code;

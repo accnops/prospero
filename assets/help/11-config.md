@@ -106,7 +106,10 @@ link = #82aaff
 Colors are `#rgb` or `#rrggbb`. A theme starts from the built-in theme
 its `base` names, `dark` (the default) or `light`, so it sets only the
 colors it changes. Hover and pressed shades of buttons, fields and
-scrollbars follow their color unless set too. The Settings pane lists every color of
+scrollbars follow their color unless set too, as the sidebar's session
+rows follow the transcript's: `session_title` (text), `session_detail`
+(text_dim: a session's folder, role and a quiet status) and
+`session_status` (running: a busy status and the context gauge). The Settings pane lists every color of
 a theme with a swatch, the base's color as the hint, and a change there
 recolors the window at once. `system`, `dark` and `light` name the
 built-in themes and cannot be reused.

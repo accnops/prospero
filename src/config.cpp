@@ -904,6 +904,9 @@ static CfgKey cfgschema[] = {
     {"theme", "term_text", CFG_COLOR, "", {}, {}, "theme", "The terminal's text"},
     {"theme", "term_background", CFG_COLOR, "", {}, {}, "theme", "The terminal's background"},
     {"theme", "term_cursor", CFG_COLOR, "", {}, {}, "theme", "The terminal's cursor"},
+    {"theme", "session_title", CFG_COLOR, "", {}, {}, "theme", "A session's title in the sidebar; unset, text"},
+    {"theme", "session_detail", CFG_COLOR, "", {}, {}, "theme", "The line under a session's title in the sidebar: its folder, role, and a quiet status; unset, text_dim"},
+    {"theme", "session_status", CFG_COLOR, "", {}, {}, "theme", "A session's busy status in the sidebar, and its context gauge; unset, running"},
 
     {"terminal", "shell", CFG_STRING, "", {}, {}, "terminal",
      "The program a terminal tab runs, with its arguments, a \"quoted\" "

@@ -90,6 +90,10 @@ static void test_theme(Test *t)
         P(paneltext, tab), P(paneltext, tabsel), P(paneltext, tabbar),
         P(paneltext, tabbaron), P(paneltext, menubar),
         P(paneltext, framehover), P(paneltext, frameactive),
+        // The sidebar's session rows, selected or not
+        P(sesstitle, panel), P(sessdetail, panel), P(sessstatus, panel),
+        P(sesstitle, selrow), P(sessdetail, selrow), P(sessstatus, selrow),
+        P(sesstitle, rowhover), P(sessdetail, rowhover), P(sessstatus, rowhover),
         #undef P
     };
     // The shipped Gruvbox, included as a user's configuration would, held
@@ -243,6 +247,22 @@ static void test_theme(Test *t)
         });
         expect(t, "theme.build.tooltext.own", istr(&a, o.tooltext), istr(&a, rgb(0x40, 0x50, 0x60)));
         expect(t, "theme.build.tooltext.code", istr(&a, o.code), istr(&a, rgb(0x10, 0x20, 0x30)));
+
+        // The session rows follow text, text_dim and running unless set
+        Palette r = themebuild("dark", [](Str key) {
+            return key=="text" ? Str("#102030") : key=="text_dim" ? Str("#203040") :
+                   key=="running" ? Str("#304050") : key=="session_detail" ? Str("#405060") : Str{};
+        });
+        expect(t, "theme.build.sess.title", istr(&a, r.sesstitle), istr(&a, rgb(0x10, 0x20, 0x30)));
+        expect(t, "theme.build.sess.detail", istr(&a, r.sessdetail), istr(&a, rgb(0x40, 0x50, 0x60)));
+        expect(t, "theme.build.sess.status", istr(&a, r.sessstatus), istr(&a, rgb(0x30, 0x40, 0x50)));
+        expect(t, "theme.build.sess.dim", istr(&a, r.dim), istr(&a, rgb(0x20, 0x30, 0x40)));
+        expect(t, "theme.build.sess.builtin", istr(&a, themedark.sesstitle==themedark.text &&
+                                                      themedark.sessdetail==themedark.dim &&
+                                                      themedark.sessstatus==themedark.active &&
+                                                      themelight.sesstitle==themelight.text &&
+                                                      themelight.sessdetail==themelight.dim &&
+                                                      themelight.sessstatus==themelight.active), "1");
 
         expect(t, "theme.shift.clamp", istr(&a, themeshift(rgb(250, 5, 128), rgb(0, 10, 0), rgb(10, 0, 0))),
                istr(&a, rgb(255, 0, 128)));
