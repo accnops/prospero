@@ -95,6 +95,27 @@ and the Trash are as before. Your groups are kept, just not shown, and
 a session can't be dragged into or out of one in this view. The window
 remembers the choice.
 
+## Your turn and Working
+
+Above the list, two sections pin the sessions that need a look:
+
+- **Your turn**: the sessions waiting for you, those that asked
+  something (or whose subagent did), and those whose turn ended since
+  you last looked (unread, also in bold in the list). Each says why:
+  "finished 4 min ago", or "needs an answer". **Mark all read** marks
+  every one read; one that asks stays until you answer it.
+- **Working**: the sessions at work, running a turn, or between turns
+  with background jobs or subagents running, each saying which.
+
+Each pinned session is in the list below too, where it lives; a click
+on either opens it, and its menu is the same. A section shows only with
+something in it, and while the pointer is over the sidebar its entries
+hold still, as the rows do. In the list, an unread session's dot is
+amber, and a theme can make quiet rows, with nothing at work, asking or
+unread, recede (`session_quiet`, see [Color themes](help:config#color-themes)).
+The view button's **Your turn and Working** shows or hides the sections,
+and the window remembers the choice.
+
 ## Going to a session
 
 Session → Go to... (<kbd>Ctrl+K</kbd>, <kbd>Cmd+K</kbd> on macOS) opens a palette over the

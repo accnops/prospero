@@ -94,6 +94,7 @@ static void test_theme(Test *t)
         P(sesstitle, panel), P(sessdetail, panel), P(sessstatus, panel),
         P(sesstitle, selrow), P(sessdetail, selrow), P(sessstatus, selrow),
         P(sesstitle, rowhover), P(sessdetail, rowhover), P(sessstatus, rowhover),
+        P(sessquiet, panel), P(sessquietdetail, panel),
         #undef P
     };
     // The shipped Gruvbox, included as a user's configuration would, held
@@ -262,7 +263,15 @@ static void test_theme(Test *t)
                                                       themedark.sessstatus==themedark.active &&
                                                       themelight.sesstitle==themelight.text &&
                                                       themelight.sessdetail==themelight.dim &&
-                                                      themelight.sessstatus==themelight.active), "1");
+                                                      themelight.sessstatus==themelight.active &&
+                                                      themedark.sessquiet==themedark.text &&
+                                                      themedark.sessquietdetail==themedark.dim &&
+                                                      themelight.sessquiet==themelight.text &&
+                                                      themelight.sessquietdetail==themelight.dim), "1");
+        // The quiet pair follows the session pair, set or not
+        expect(t, "theme.build.sess.quiet", istr(&a, r.sessquiet), istr(&a, rgb(0x10, 0x20, 0x30)));
+        expect(t, "theme.build.sess.quietdetail", istr(&a, r.sessquietdetail),
+               istr(&a, rgb(0x40, 0x50, 0x60)));
 
         expect(t, "theme.shift.clamp", istr(&a, themeshift(rgb(250, 5, 128), rgb(0, 10, 0), rgb(10, 0, 0))),
                istr(&a, rgb(255, 0, 128)));

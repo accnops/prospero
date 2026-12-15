@@ -109,7 +109,9 @@ colors it changes. Hover and pressed shades of buttons, fields and
 scrollbars follow their color unless set too, as the sidebar's session
 rows follow the transcript's: `session_title` (text), `session_detail`
 (text_dim: a session's folder, role and a quiet status) and
-`session_status` (running: a busy status and the context gauge). The Settings pane lists every color of
+`session_status` (running: a busy status and the context gauge), and a
+quiet row (nothing at work, asking or unread) recedes to
+`session_quiet` and `session_quiet_detail`, which follow the first two. The Settings pane lists every color of
 a theme with a swatch, the base's color as the hint, and a change there
 recolors the window at once. `system`, `dark` and `light` name the
 built-in themes and cannot be reused.

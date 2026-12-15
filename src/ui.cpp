@@ -10759,7 +10759,7 @@ static void drawheading(Gui *g, Arena a, SideRow *r, GuiHost *h, Str remote, i64
         c.len = 0;
         print(&c, (i64)r->count);
         print(&c, " finished");
-        pen(&t, finish(&c), 0, g->pal->dim);
+        pen(&t, finish(&c), 0, g->pal->sessquietdetail);
         break;
     case SROW_HOST: {
         if (rt) {
@@ -11110,6 +11110,8 @@ static void pickbox(Gui *g, Arena a, GuiSession *s, ImVec2 r0, ImVec2 r1, f32 bo
     win->DC.CursorMaxPos = maxp;
 }
 
+#include "sidepinsgui.cpp"
+
 static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, i64 nowms)
 {
     f32         sc    = g->scale;
@@ -11280,50 +11282,56 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     }
 
     // A dot in the color of its state, amber when it, or a subagent
-    // below it, waits for the user
+    // below it, waits for the user, or it is unread
     b32 ro    = s->readonly || (!v && s->locked);
     b32 asks  = v && v->asks;
-    s->kidask = r->asks && !asks;
-    u32 color = ro || asks || s->kidask ? g->pal->amber : livecolor(g->pal, state);
+    s->kidask = r->asks && !asks;  // before quiet, which it counts
+    // Quiet (nothing at work, asking or unread, nor under it), it
+    // recedes: its title, line and dot in the quiet colors
+    b32 quiet = sessquiet(s, unread) && !s->kidask;
+    u32 det   = quiet ? g->pal->sessquietdetail : g->pal->sessdetail;
+    u32 color = ro || asks || s->kidask || unread ? g->pal->amber
+              : quiet ? det : livecolor(g->pal, state);
     folddot(g, dl, v2(dx, p.y + 2*sc + lineh/2), color, r->kids && r->folded);
     f32 x = dx + 11*sc;
 
     Pen t = {dl, &g->fonts, x, p.y + 2*sc, p.x + w - boxw, g->fonts.size};
-    pen(&t, sesstitle(s), unread ? STYLE_BOLD : 0, g->pal->sesstitle);
+    pen(&t, sesstitle(s), unread ? STYLE_BOLD : 0,
+        quiet ? g->pal->sessquiet : g->pal->sesstitle);
     s->boldrow = unread;
     if (r->folded) {
         Buf k(&a, 32);
         print(&k, "  +");
         print(&k, (i64)(r->count - 1));
-        pen(&t, finish(&k), 0, g->pal->sessdetail);
+        pen(&t, finish(&k), 0, det);
     }
     Pen b = {dl, &g->fonts, x, p.y + 2*sc + lineh, p.x + w - boxw, small};
     if (sessparent(s).len && v && v->role.len) {
-        pen(&b, v->role, 0, g->pal->sessdetail);
-        pen(&b, "  ", 0, g->pal->sessdetail);
+        pen(&b, v->role, 0, det);
+        pen(&b, "  ", 0, det);
     } else if (sessremote(s) && !sessup(g, s)) {
-        pen(&b, "subagent", STYLE_BOLD, g->pal->sessdetail);
-        pen(&b, "  ", 0, g->pal->sessdetail);
+        pen(&b, "subagent", STYLE_BOLD, det);
+        pen(&b, "  ", 0, det);
     } else if (!sessparent(s).len && sessside(s).len) {
-        pen(&b, "side", STYLE_BOLD, g->pal->sessdetail);
-        pen(&b, "  ", 0, g->pal->sessdetail);
+        pen(&b, "side", STYLE_BOLD, det);
+        pen(&b, "  ", 0, det);
     }
     if (r->away) {
         pen(&b, concat(&a, "on ", s->host->name), STYLE_BOLD, g->pal->sessstatus);
-        pen(&b, "  ", 0, g->pal->sessdetail);
+        pen(&b, "  ", 0, det);
     }
     if (s->host->kind == GH_LOCAL) {
         pen(&b, "background", STYLE_BOLD, g->pal->sessstatus);
-        pen(&b, "  ", 0, g->pal->sessdetail);
+        pen(&b, "  ", 0, det);
         g->bgbadge += s == g->sess;
     }
     if (s->host->kind!=GH_ENGINE && !s->host->up) {
         // Its link comes back by itself, or not at all
         b32 back = s->host->r && !s->host->closing;
         pen(&b, back ? Str("reconnecting") : Str("disconnected"), STYLE_BOLD,
-            back ? g->pal->amber : g->pal->sessdetail);
+            back ? g->pal->amber : det);
     } else if (r->trashed) {
-        pen(&b, trashleft(g, &a, sessroot(g, s), nowms), 0, g->pal->sessdetail);
+        pen(&b, trashleft(g, &a, sessroot(g, s), nowms), 0, det);
     } else if (ro) {
         pen(&b, "read-only", STYLE_BOLD, g->pal->amber);
     } else if (asks) {
@@ -11332,14 +11340,14 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         pen(&b, "a subagent needs an answer", STYLE_BOLD, g->pal->amber);
         g->kidaskshown |= s == g->sess;
     } else {
-        pen(&b, livelabel(v, state), STYLE_BOLD, sesscolor(g->pal, state));
+        pen(&b, livelabel(v, state), STYLE_BOLD, quiet ? det : sesscolor(g->pal, state));
         if (v && state==LIVE_QUEUED && v->queuepos) {
             Buf q(&a, 32);
             print(&q, " ");
             print(&q, (i64)v->queuepos);
             print(&q, " of ");
             print(&q, (i64)(v->queuelen>v->queuepos ? v->queuelen : v->queuepos));
-            pen(&b, finish(&q), 0, g->pal->sessdetail);
+            pen(&b, finish(&q), 0, det);
         }
     }
     i64 jobs = v ? v->jobsrun : s->jobs;
@@ -11363,13 +11371,13 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
         }
     }
     if (where.len) {
-        pen(&b, "  ", 0, g->pal->sessdetail);
-        pen(&b, where, 0, g->pal->sessdetail);
+        pen(&b, "  ", 0, det);
+        pen(&b, where, 0, det);
     }
     // Its context gauge, thin along the row's foot, where a view has it
     if (v && gaugescaled(v) && p.x+w-4*sc-x >= 8) {
         gaugebar(g, dl, v, x, r1.y - 3*sc, p.x + w - 4*sc - x, 2*sc, sc,
-                 g->pal->sessstatus);
+                 quiet ? det : g->pal->sessstatus);
     }
     if (acts) {
         rowactions(g, a, r, s, r0, r1, held, boxw);
@@ -12070,6 +12078,15 @@ static void drawsessions(Gui *g)
         itemnamed(g, "view folders");
         itemtip("A heading for each project folder: the git repository a "
                 "session works in, else its folder");
+        ImGui::Separator();
+        if (ImGui::MenuItem("Your turn and Working", 0, !g->sidenopins)) {
+            g->sidenopins = !g->sidenopins;
+            g->sidedirty  = 1;
+            scheddirty(&g->sched);
+        }
+        itemnamed(g, "view pins");
+        itemtip("Above the list, the sessions waiting for you (unread, or asking) "
+                "and those at work, each in the list too");
         if (g->sideview != was) {
             resync       = 1;
             g->sidedirty = 1;
@@ -12227,6 +12244,7 @@ static void drawsessions(Gui *g)
         g->sidelen = t.len<(iz)SIDEDUMP_MAX ? t.len : (iz)SIDEDUMP_MAX;
         copybytes(g->sidedump, t.data, g->sidelen);
     }
+    drawpins(g, a, sess, hold && !resync, nowms);
     Slice<RowAt> at = {};
     at.data = alloc<RowAt>(&a, rows.len);
     at.len  = rows.len;

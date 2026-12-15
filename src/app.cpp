@@ -74,6 +74,7 @@
 #include "pathpick.cpp"
 #include "filewalk.cpp"
 #include "sidebar.cpp"
+#include "sidepins.cpp"
 #include "dock.cpp"
 #include "fileset.cpp"
 #include "palette.cpp"
@@ -671,6 +672,8 @@ struct GuiSession {
     i64          openid;    // the open in flight, 0 if none
     i32          depth;     // under its parent in the sidebar, this frame
     b32          kidask;    // a subagent below it needs an answer, this frame
+    i32          kidsbusy;  // subagents below it at work, this frame (pincount)
+    i32          kidsasking;// and asking
     // Its compose box (compose.cpp): the draft, in a reservation of its
     // own made as it is first needed, committed as its text needs
     Region      *dregion;
@@ -1793,6 +1796,9 @@ struct Gui {
                                    //   with the layout; 0 for none
     i32                sidesort;   // SIDESORT_*: the sidebar's order, kept with the layout
     i32                sideview;   // SIDEVIEW_*: and what it is under, likewise
+    b32                sidenopins; // the pinned sections hidden, likewise
+    PinHeld            pinheld[PIN_HELDMAX];  // the pinned entries last shown
+    i32                pinheldlen;
     i64                sideframe;  // the frame the sidebar last drew, to tell
                                    // when it shows again
     u64                sideheld[SIDE_HELDMAX]; // its folder headings' keys, hashed,
@@ -14403,6 +14409,8 @@ static void iniline(ImGuiContext *, ImGuiSettingsHandler *h, void *entry, char c
             g->sidesort = kv.tail=="created" ? SIDESORT_CREATED : SIDESORT_ACTIVITY;
         } else if (kv.head == "View") {
             g->sideview = kv.tail=="folders" ? SIDEVIEW_FOLDERS : SIDEVIEW_GROUPS;
+        } else if (kv.head == "Pins") {
+            g->sidenopins = kv.tail == "off";
         } else if (kv.head=="Group" && kv.tail.len) {
             addgroup(g, kv.tail);
             g->sidedirty = 0;  // as the file has it
@@ -14491,13 +14499,17 @@ static void iniwrite(ImGuiContext *, ImGuiSettingsHandler *h, ImGuiTextBuffer *o
         out->appendf("Maximized=%d\n", w->max ? 1 : 0);
         out->appendf("Fullscreen=%d\n\n", w->full ? 1 : 0);
     }
-    if (g->groups.len || g->folds || g->seenacts || g->sidesort || g->sideview) {
+    if (g->groups.len || g->folds || g->seenacts || g->sidesort || g->sideview ||
+            g->sidenopins) {
         out->append("[Prospero][Sidebar]\n");
         if (g->sidesort == SIDESORT_CREATED) {
             out->append("Sort=created\n");
         }
         if (g->sideview == SIDEVIEW_FOLDERS) {
             out->append("View=folders\n");
+        }
+        if (g->sidenopins) {
+            out->append("Pins=off\n");
         }
         for (iz i = 0; i < g->groups.len; i++) {
             Str n = g->groups[i];

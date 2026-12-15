@@ -821,6 +821,7 @@ static Str istr(Arena *a, i64 v)
 #  include "filewalk.cpp"
 #  include "pathpick.cpp"
 #  include "sidebar.cpp"
+#  include "sidepins.cpp"
 #  include "dock.cpp"
 #  include "fileset.cpp"
 #  include "palette.cpp"
@@ -842,6 +843,7 @@ static Str istr(Arena *a, i64 v)
 #  include "test/filewalk_test.cpp"
 #  include "test/pathpick_test.cpp"
 #  include "test/sidebar_test.cpp"
+#  include "test/sidepins_test.cpp"
 #  include "test/dock_test.cpp"
 #  include "test/fileset_test.cpp"
 #  include "test/palette_test.cpp"
@@ -964,6 +966,7 @@ int main()
     test_filewalk(&t);
     test_pathpick(&t);
     test_sidebar(&t);
+    test_sidepins(&t);
     test_dock(&t);
     test_fileset(&t);
     test_filekeep(&t);

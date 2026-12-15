@@ -103,10 +103,14 @@ struct Palette {
     u32 termcursor;
     // The sidebar's session rows, on panel and selrow: the title, the
     // line under it (path, role, a quiet status), and its busy states
-    // with the context gauge's fill; unset, text, dim and active
+    // with the context gauge's fill; unset, text, dim and active. A
+    // quiet row (nothing at work, asking or unread) recedes to the quiet
+    // pair, its title and its line; unset, the first two
     u32 sesstitle;
     u32 sessdetail;
     u32 sessstatus;
+    u32 sessquiet;
+    u32 sessquietdetail;
 };
 
 static constexpr u32 rgb(i32 r, i32 g, i32 b)
@@ -192,6 +196,8 @@ static Palette themedark = {
     .sesstitle  = rgb(222, 222, 222),
     .sessdetail = rgb(160, 170, 190),
     .sessstatus = rgb(110, 170, 240),
+    .sessquiet  = rgb(222, 222, 222),
+    .sessquietdetail = rgb(160, 170, 190),
 };
 
 static Palette themelight = {
@@ -272,6 +278,8 @@ static Palette themelight = {
     .sesstitle  = rgb( 32,  33,  36),
     .sessdetail = rgb( 80,  88, 100),
     .sessstatus = rgb(  0,  80, 176),
+    .sessquiet  = rgb( 32,  33,  36),
+    .sessquietdetail = rgb( 80,  88, 100),
 };
 
 // A [theme NAME] key and the palette color it sets, in config.cpp's
@@ -367,6 +375,8 @@ static ThemeKey themekeys[] = {
     TK("session_title", sesstitle),
     TK("session_detail", sessdetail),
     TK("session_status", sessstatus),
+    TK("session_quiet", sessquiet),
+    TK("session_quiet_detail", sessquietdetail),
 };
 #undef TK
 #undef TKA
@@ -418,13 +428,17 @@ static Palette themebuild(Str base, F get)
         tooltext |= set && key=="tool_output";
         sessset  |= set * (key=="session_title"  ? 1u :
                            key=="session_detail" ? 2u :
-                           key=="session_status" ? 4u : 0u);
+                           key=="session_status" ? 4u :
+                           key=="session_quiet"  ? 8u :
+                           key=="session_quiet_detail" ? 16u : 0u);
     }
     // The session rows follow the transcript's text, dim and running
     // colors unless set, so a theme that sets only those keeps its look
     p.sesstitle  = sessset&1 ? p.sesstitle  : p.text;
     p.sessdetail = sessset&2 ? p.sessdetail : p.dim;
     p.sessstatus = sessset&4 ? p.sessstatus : p.active;
+    p.sessquiet  = sessset&8 ? p.sessquiet : p.sesstitle;
+    p.sessquietdetail = sessset&16 ? p.sessquietdetail : p.sessdetail;
     // A tool's output was drawn in code's color before it had its own,
     // so a theme that sets only code keeps its look
     p.tooltext = tooltext ? p.tooltext : p.code==b->code ? b->tooltext : p.code;
