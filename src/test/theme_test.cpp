@@ -60,8 +60,13 @@ static void test_theme(Test *t)
     printfloat(&k, contrast(0xffffffff, 0xff000000), 2);
     expect(t, "theme.contrast.max", finish(&k), "21");
 
-    struct { Str name; iz fg, bg; } pairs[] = {
-        #define P(f, b) {#f " on " #b, __builtin_offsetof(Palette, f), __builtin_offsetof(Palette, b)}
+    // Each pair at AA, 4.5:1, but the session list's secondary text at
+    // 3:1 (WCAG's floor for text that only supports), so that a theme can
+    // set it back from the titles: a quiet row's only on panel, since a
+    // row selected or under the pointer never recedes
+    struct { Str name; iz fg, bg; f64 min; } pairs[] = {
+        #define P(f, b) {#f " on " #b, __builtin_offsetof(Palette, f), __builtin_offsetof(Palette, b), 4.5}
+        #define Q(f, b) {#f " on " #b, __builtin_offsetof(Palette, f), __builtin_offsetof(Palette, b), 3.0}
         P(paneltext, panel), P(paneldim, panel), P(paneltext, frame),
         P(paneldim, frame), P(paneltext, bar), P(paneltext, selrow),
         P(text, panel), P(dim, panel), P(reasoning, panel), P(link, panel),
@@ -91,11 +96,12 @@ static void test_theme(Test *t)
         P(paneltext, tabbaron), P(paneltext, menubar),
         P(paneltext, framehover), P(paneltext, frameactive),
         // The sidebar's session rows, selected or not
-        P(sesstitle, panel), P(sessdetail, panel), P(sessstatus, panel),
-        P(sesstitle, selrow), P(sessdetail, selrow), P(sessstatus, selrow),
-        P(sesstitle, rowhover), P(sessdetail, rowhover), P(sessstatus, rowhover),
-        P(sessquiet, panel), P(sessquietdetail, panel),
+        P(sesstitle, panel), Q(sessdetail, panel), P(sessstatus, panel),
+        P(sesstitle, selrow), Q(sessdetail, selrow), P(sessstatus, selrow),
+        P(sesstitle, rowhover), Q(sessdetail, rowhover), P(sessstatus, rowhover),
+        Q(sessquiet, panel), Q(sessquietdetail, panel),
         #undef P
+        #undef Q
     };
     // The shipped Gruvbox, included as a user's configuration would, held
     // to the built-in themes' contrast
@@ -121,7 +127,7 @@ static void test_theme(Test *t)
             u32 bg = *(u32 *)((byte *)pal + pairs[i].bg);
             f64 r  = contrast(fg, bg);
             Buf b(&a, 16);
-            if (r < 4.5) {
+            if (r < pairs[i].min) {
                 printfloat(&b, r, 2);
             } else {
                 print(&b, "AA");

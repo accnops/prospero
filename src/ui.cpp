@@ -11287,8 +11287,11 @@ static void drawsessrow(Gui *g, Arena a, SideRow *r, GuiSession *s, b32 *other, 
     b32 asks  = v && v->asks;
     s->kidask = r->asks && !asks;  // before quiet, which it counts
     // Quiet (nothing at work, asking or unread, nor under it), it
-    // recedes: its title, line and dot in the quiet colors
-    b32 quiet = sessquiet(s, unread) && !s->kidask;
+    // recedes: its title, line and dot in the quiet colors, unless
+    // selected or under the pointer, where it reads as any row
+    b32 hot   = ImGui::IsMouseHoveringRect(r0, r1) &&
+                ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+    b32 quiet = sessquiet(s, unread) && !s->kidask && !sel && !hot;
     u32 det   = quiet ? g->pal->sessquietdetail : g->pal->sessdetail;
     u32 color = ro || asks || s->kidask || unread ? g->pal->amber
               : quiet ? det : livecolor(g->pal, state);
